@@ -182,6 +182,21 @@ body,
 .katex-display .katex {
   font-size: 1.21em;
 }
+/* Keep display equations inside their card/column on narrow screens instead of expanding the page horizontally. */
+.app-math-display {
+  display: block;
+  max-width: 100%;
+  box-sizing: border-box;
+  overflow-x: auto;
+  overflow-y: hidden;
+  -webkit-overflow-scrolling: touch;
+  scrollbar-width: thin;
+}
+.app-math-display .katex-display {
+  margin: 0;
+  width: max-content;
+  min-width: 100%;
+}
 [data-theme="dark"] .katex {
   -webkit-font-smoothing: auto;
   color: var(--v2-ink-1);
@@ -843,6 +858,7 @@ body,
 .v2-body {
   flex: 1;
   min-height: 0;
+  overflow-x: hidden;
   overflow-y: auto;
   transition: padding-right 240ms cubic-bezier(0.22, 1, 0.36, 1);
 }
@@ -1912,7 +1928,9 @@ button.v2-rail-row:focus-visible,
 /* ---------- Drill View (Micro-Production Flow) ---------- */
 .v2-drill-stage {
   box-sizing: border-box;
+  width: 100%;
   max-width: 660px;
+  min-width: 0;
   margin: 0 auto;
   padding: 24px 24px calc(64px + env(safe-area-inset-bottom, 0px));
   display: flex;
@@ -2281,11 +2299,15 @@ button.v2-rail-row:focus-visible,
   display: flex;
   flex-direction: column;
   gap: 34px;
+  min-width: 0;
+  max-width: 100%;
 }
 .v2-beat {
   display: flex;
   flex-direction: column;
   gap: 12px;
+  min-width: 0;
+  max-width: 100%;
   animation: v2-in 220ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 .v2-beat-user {
@@ -2293,6 +2315,9 @@ button.v2-rail-row:focus-visible,
   display: flex;
   flex-direction: column;
   gap: 8px;
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: break-word;
   padding: 0 2px 0 14px;
 }
 .v2-beat-edit-btn {
@@ -2640,6 +2665,9 @@ button.v2-rail-row:focus-visible,
   display: flex;
   flex-direction: column;
   gap: 12px;
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
 }
 .v2-beat-coach.is-pass {
   background: var(--v2-success-soft);
@@ -2836,8 +2864,13 @@ button.v2-rail-row:focus-visible,
 .v2-drill-stage .myl-math.app-math-display {
   display: block;
   border-radius: 8px;
-  padding: 6px 8px;
-  margin: 6px -8px;
+  padding: 6px 4px;
+  margin: 6px 0;
+  max-width: 100%;
+  overflow-x: auto;
+  overflow-y: hidden;
+  -webkit-overflow-scrolling: touch;
+  scrollbar-width: thin;
 }
 .v2-drill-stage .myl-math.app-math-display:first-child {
   margin-top: 0;
@@ -3927,6 +3960,9 @@ button.v2-rail-row:focus-visible,
   display: flex;
   flex-direction: column;
   gap: 8px;
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
   animation: v2-in 220ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 .v2-verdict.is-pass {
@@ -3945,11 +3981,17 @@ button.v2-rail-row:focus-visible,
   margin: 0;
   font: var(--v2-type-body);
   text-wrap: pretty;
-  max-width: 68ch;
+  max-width: min(68ch, 100%);
+  min-width: 0;
+  overflow-wrap: break-word;
   color: var(--v2-ink-2);
   display: flex;
   flex-direction: column;
   gap: 14px;
+}
+.v2-verdict-body > * {
+  min-width: 0;
+  max-width: 100%;
 }
 .v2-verdict-body p {
   margin: 0;
@@ -4556,6 +4598,13 @@ button.v2-rail-row:focus-visible,
     padding: 10px 14px 8px;
   }
   .v2-drill-stage { padding: 20px 16px 40px; }
+  .katex {
+    font-size: 1.05em;
+  }
+  .app-math-display .katex,
+  .katex-display .katex {
+    font-size: 1.08em;
+  }
 }
 
 /* ---------- Bounded MCQ option card: one tap answers (Fable 5.2 spec) ---------- */
