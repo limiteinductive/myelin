@@ -23,8 +23,8 @@ export function blocks(text: string): Block[] {
       if (code) out.push({ kind: "code", text: code });
       return;
     }
-    // Next split multi-line display math blocks ($$ ... $$ on their own lines).
-    const mathParts = part.split(/(?:^|\n)\$\$\n?([\s\S]*?)\n?\$\$(?=\n|$)/);
+    // Next split standalone display math blocks ($$ ... $$ on their own lines, allowing indentation inside lists).
+    const mathParts = part.split(/(?:^|\n)[ \t]*\$\$\n?([\s\S]*?)\n?[ \t]*\$\$(?=[ \t]*(?:\n|$))/);
     mathParts.forEach((seg, j) => {
       if (j % 2 === 1) {
         const tex = seg.trim();
@@ -118,7 +118,7 @@ export function inline(text: string, depth = 0): JSX.Element[] {
         out.push(<code class={inlineCodeClass(code)}>{code}</code>);
       } else if (piece.startsWith("$$")) {
         const tex = piece.slice(2, -2).trim();
-        out.push(<span class="myl-math app-math-display" data-tex={tex} innerHTML={mathHtml(tex, true)} />);
+        out.push(<MathBlock tex={tex} />);
       } else if (piece.startsWith("$")) {
         const tex = piece.slice(1, -1);
         out.push(<span class="myl-math" data-tex={tex} innerHTML={mathHtml(tex, false)} />);
@@ -172,6 +172,71 @@ function CodeBlock(props: { text: string }) {
   );
 }
 
+const MIN_MATH_FIT = 0.82;
+
+function MathBlock(props: { tex: string }) {
+  let el: HTMLDivElement | undefined;
+  let lastW = -1;
+  const [overflowLeft, setOverflowLeft] = createSignal(false);
+  const [overflowRight, setOverflowRight] = createSignal(false);
+
+  const syncEdges = () => {
+    if (!el) return;
+    const maxScroll = el.scrollWidth - el.clientWidth;
+    if (maxScroll <= 2) {
+      setOverflowLeft(false);
+      setOverflowRight(false);
+      return;
+    }
+    setOverflowLeft(el.scrollLeft > 2);
+    setOverflowRight(el.scrollLeft < maxScroll - 2);
+  };
+
+  const fit = () => {
+    if (!el || el.clientWidth <= 0 || el.clientWidth === lastW) return;
+    lastW = el.clientWidth;
+    el.style.setProperty("--math-fit", "1");
+    const scale = Math.max(MIN_MATH_FIT, Math.min(1, (el.clientWidth / Math.max(1, el.scrollWidth)) * 0.995));
+    el.style.setProperty("--math-fit", scale.toFixed(3));
+    syncEdges();
+  };
+
+  onSettled(() => {
+    fit();
+    let cancelled = false;
+    if (typeof document !== "undefined" && document.fonts?.ready) {
+      void document.fonts.ready.then(() => {
+        if (cancelled) return;
+        lastW = -1;
+        fit();
+      });
+    }
+    if (!el || typeof ResizeObserver === "undefined") {
+      return () => {
+        cancelled = true;
+      };
+    }
+    const ro = new ResizeObserver(fit);
+    ro.observe(el);
+    return () => {
+      cancelled = true;
+      ro.disconnect();
+    };
+  });
+
+  return (
+    <div
+      ref={el}
+      class="myl-math app-math-display"
+      data-tex={props.tex}
+      data-overflow-left={overflowLeft() ? "true" : undefined}
+      data-overflow-right={overflowRight() ? "true" : undefined}
+      onScroll={syncEdges}
+      innerHTML={mathHtml(props.tex, true)}
+    />
+  );
+}
+
 export function Body(props: { text: string }) {
   return (
     <>
@@ -180,7 +245,7 @@ export function Body(props: { text: string }) {
           case "code":
             return <CodeBlock text={b.text} />;
           case "math":
-            return <div class="myl-math app-math-display" data-tex={b.tex} innerHTML={mathHtml(b.tex, true)} />;
+            return <MathBlock tex={b.tex} />;
           case "h":
             return <h3 class="v2-msg-heading">{inline(b.text)}</h3>;
           case "quote":

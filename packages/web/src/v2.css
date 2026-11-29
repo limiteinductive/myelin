@@ -23,6 +23,8 @@
   --v2-warn-soft: rgba(180, 83, 9, 0.08);
   --v2-danger: #be123c;
   --v2-radius: 13px;
+  --v2-measure: 576px;
+  --v2-stage-w: 760px;
   --v2-font-sans: "Inter Variable", "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
   --v2-font-mono: "JetBrains Mono Variable", "JetBrains Mono", ui-monospace, "SFMono-Regular", Menlo, monospace;
 
@@ -180,10 +182,12 @@ body,
 }
 .app-math-display .katex,
 .katex-display .katex {
-  font-size: 1.21em;
+  font-size: calc(1.13em * var(--math-fit, 1));
 }
 /* Keep display equations inside their card/column on narrow screens instead of expanding the page horizontally. */
 .app-math-display {
+  --ml: 0px;
+  --mr: 0px;
   display: block;
   max-width: 100%;
   box-sizing: border-box;
@@ -191,11 +195,24 @@ body,
   overflow-y: hidden;
   -webkit-overflow-scrolling: touch;
   scrollbar-width: thin;
+  scrollbar-color: transparent transparent;
+  -webkit-mask-image: linear-gradient(to right, transparent, #000 var(--ml), #000 calc(100% - var(--mr)), transparent);
+  mask-image: linear-gradient(to right, transparent, #000 var(--ml), #000 calc(100% - var(--mr)), transparent);
+}
+.app-math-display[data-overflow-left="true"] {
+  --ml: 28px;
+}
+.app-math-display[data-overflow-right="true"] {
+  --mr: 28px;
+}
+.app-math-display:hover,
+.app-math-display:focus-within {
+  scrollbar-color: color-mix(in srgb, var(--v2-fg) 18%, transparent) transparent;
 }
 .app-math-display .katex-display {
   margin: 0;
   width: max-content;
-  min-width: 100%;
+  min-width: min(100%, var(--v2-measure));
 }
 [data-theme="dark"] .katex {
   -webkit-font-smoothing: auto;
@@ -713,11 +730,15 @@ body,
 .v2-briefing-body {
   font: var(--v2-type-body);
   text-wrap: pretty;
-  max-width: 68ch;
+  max-width: 100%;
+  min-width: 0;
   color: var(--v2-ink-2);
   display: flex;
   flex-direction: column;
   gap: 14px;
+}
+.v2-briefing-body > :is(p, ul, ol, h3, blockquote) {
+  max-width: var(--v2-measure);
 }
 .v2-briefing-body p {
   margin: 0;
@@ -1929,7 +1950,7 @@ button.v2-rail-row:focus-visible,
 .v2-drill-stage {
   box-sizing: border-box;
   width: 100%;
-  max-width: 660px;
+  max-width: var(--v2-stage-w);
   min-width: 0;
   margin: 0 auto;
   padding: 24px 24px calc(64px + env(safe-area-inset-bottom, 0px));
@@ -2642,7 +2663,7 @@ button.v2-rail-row:focus-visible,
 .v2-beat-code.is-prose {
   font: var(--v2-type-body);
   text-wrap: pretty;
-  max-width: 68ch;
+  max-width: var(--v2-measure);
   color: var(--v2-ink-2);
 }
 .v2-beat-code .myl-math {
@@ -2860,6 +2881,9 @@ button.v2-rail-row:focus-visible,
   -webkit-box-decoration-break: clone;
   box-decoration-break: clone;
   transition: background-color 80ms ease;
+}
+.v2-drill-stage .myl-math:not(.app-math-display) {
+  white-space: normal;
 }
 .v2-drill-stage .myl-math.app-math-display {
   display: block;
@@ -3462,11 +3486,15 @@ button.v2-rail-row:focus-visible,
   padding: 6px 18px 16px;
   font: var(--v2-type-body);
   text-wrap: pretty;
-  max-width: 68ch;
+  max-width: 100%;
+  min-width: 0;
   color: var(--v2-ink-1);
   display: flex;
   flex-direction: column;
   gap: 14px;
+}
+.v2-explore-q-body > :is(p, ul, ol, h3, blockquote) {
+  max-width: var(--v2-measure);
 }
 .v2-explore-q-body p {
   margin: 0;
@@ -3507,7 +3535,7 @@ button.v2-rail-row:focus-visible,
 .v2-beat-cite-text {
   line-height: 26px;
   text-wrap: pretty;
-  max-width: 68ch;
+  max-width: var(--v2-measure);
 }
 /* One uniform muted voice inside quoted citations: math and inline code inherit the quote's ink and weight */
 .v2-beat-cite-text .katex,
@@ -3531,7 +3559,7 @@ button.v2-rail-row:focus-visible,
   color: var(--v2-ink-2);
   font: var(--v2-type-body);
   text-wrap: pretty;
-  max-width: 68ch;
+  max-width: var(--v2-measure);
   padding-left: 0;
 }
 .v2-post-follow:focus-within,
@@ -3981,7 +4009,7 @@ button.v2-rail-row:focus-visible,
   margin: 0;
   font: var(--v2-type-body);
   text-wrap: pretty;
-  max-width: min(68ch, 100%);
+  max-width: 100%;
   min-width: 0;
   overflow-wrap: break-word;
   color: var(--v2-ink-2);
@@ -3992,6 +4020,12 @@ button.v2-rail-row:focus-visible,
 .v2-verdict-body > * {
   min-width: 0;
   max-width: 100%;
+}
+.v2-verdict-body > :is(p, ul, ol, h3, blockquote) {
+  max-width: var(--v2-measure);
+}
+.v2-verdict-body .myl-math:not(.app-math-display) {
+  white-space: normal;
 }
 .v2-verdict-body p {
   margin: 0;
@@ -4603,7 +4637,7 @@ button.v2-rail-row:focus-visible,
   }
   .app-math-display .katex,
   .katex-display .katex {
-    font-size: 1.08em;
+    font-size: calc(1.08em * var(--math-fit, 1));
   }
 }
 
