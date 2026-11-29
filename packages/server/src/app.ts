@@ -972,6 +972,12 @@ export function createApp({ registry, stores, webRoot, tutors, sandbox, keys, fi
         if (cal) {
           // Keep RWKV's fine-grained p_imm for within-due priority ordering, while using
           // calibrated FSRS-6 (R=0.85, Build-gear-aware, >=4h floor) for due/next_in_ms spacing.
+          // When implicit DAG credit or standalone MCQ refreshed a unit more recently than its last
+          // direct production probe, reconcile p_imm with calibrated FSRS recall so refreshed
+          // foundations don't trigger phantom `shaky` badges or false `hasWeakPrereq` blocks.
+          if (cal.refreshed_via_implicit_or_mcq && cal.next_in_ms > 0) {
+            s.p_imm = Math.max(s.p_imm, cal.fsrs_recall);
+          }
           s.next_in_ms = cal.next_in_ms;
           s.reviews = cal.reviews;
           s.scheduled_interval_ms = cal.scheduled_interval_ms;
@@ -1014,13 +1020,19 @@ export function createApp({ registry, stores, webRoot, tutors, sandbox, keys, fi
 
   /**
    * DAG-aware ranker layered on top of RWKV-Instant recall probabilities:
-   * Any unit that rests on an unmastered/weak prerequisite (reviews === 0 or p_imm < 0.85)
-   * sorts after unblocked foundations, so learners build the ground floor before compound units.
+   * - Unblocked foundations always sort before compound units with weak prerequisites.
+   * - Among unblocked due units with review history, adds a FIRe-style compression tie-breaker
+   *   favoring units whose clean pass refreshes currently-due `rests_on` ancestors.
    */
   function rankDrillCandidates(candidates: Unit[], state: State, scores: Map<string, RwkvUnitScore>): Unit[] {
     const isWeak = (u: Unit): boolean => {
       const s = scores.get(u.id);
       return !s || s.reviews === 0 || s.p_imm < 0.85;
+    };
+    const isDueUnit = (u: Unit): boolean => {
+      const s = scores.get(u.id);
+      if (!s) return true;
+      return s.reviews === 0 || (s.next_in_ms !== null ? s.next_in_ms <= 0 : s.p_imm < 0.85);
     };
     const hasWeakPrereq = (u: Unit, seen = new Set<string>()): boolean => {
       if (seen.has(u.id)) return false;
@@ -1032,17 +1044,96 @@ export function createApp({ registry, stores, webRoot, tutors, sandbox, keys, fi
       }
       return false;
     };
+    const dueAncestorCredit = (u: Unit): number => {
+      let count = 0;
+      for (const pid of u.rests_on) {
+        const p = state.units[pid];
+        if (!p || p.status !== "active" || p.observe_only) continue;
+        const ps = scores.get(p.id);
+        if (ps && ps.reviews > 0 && isDueUnit(p)) count++;
+      }
+      return count;
+    };
     const blocked = new Map<string, number>();
-    for (const u of candidates) blocked.set(u.id, hasWeakPrereq(u) ? 1 : 0);
+    const compression = new Map<string, number>();
+    for (const u of candidates) {
+      const isBlocked = hasWeakPrereq(u) ? 1 : 0;
+      blocked.set(u.id, isBlocked);
+      compression.set(u.id, isBlocked === 0 ? dueAncestorCredit(u) : 0);
+    }
     return [...candidates].sort((a, b) => {
       const ba = blocked.get(a.id) ?? 0;
       const bb = blocked.get(b.id) ?? 0;
       if (ba !== bb) return ba - bb;
+      // Slightly prefer units that compress due ancestors when recall urgency is comparable (within 0.08).
       const sa = scores.get(a.id)?.p_imm ?? 0;
       const sb = scores.get(b.id)?.p_imm ?? 0;
-      if (sa !== sb) return sa - sb;
+      const ca = compression.get(a.id) ?? 0;
+      const cb = compression.get(b.id) ?? 0;
+      const effA = sa - Math.min(2, ca) * 0.04;
+      const effB = sb - Math.min(2, cb) * 0.04;
+      if (effA !== effB) return effA - effB;
       return a.found_at - b.found_at;
     });
+  }
+
+  /**
+   * Discriminative interleaving for due review items (`reviews >= 1`): greedily spaces out
+   * adjacent units that share the same normalized topic (within a small lookahead window)
+   * so siblings don't leak context back-to-back, while preserving topological order for new units.
+   */
+  function interleaveDueCandidates(
+    ordered: Unit[],
+    scores: Map<string, RwkvUnitScore>,
+    dueIds: ReadonlySet<string>,
+  ): Unit[] {
+    const dueReview: Unit[] = [];
+    const dueNew: Unit[] = [];
+    const notDue: Unit[] = [];
+    for (const u of ordered) {
+      if (!dueIds.has(u.id)) {
+        notDue.push(u);
+      } else if ((scores.get(u.id)?.reviews ?? 0) === 0) {
+        dueNew.push(u);
+      } else {
+        dueReview.push(u);
+      }
+    }
+    if (dueReview.length <= 2) return ordered;
+    const normTopic = (u: Unit) => (u.topic ?? "").trim().toLowerCase();
+    const pool = [...dueReview];
+    const interleaved: Unit[] = [];
+    let prevTopic = "";
+    while (pool.length > 0) {
+      let pickIdx = 0;
+      if (prevTopic && prevTopic !== "general") {
+        const limit = Math.min(pool.length, 12);
+        for (let i = 0; i < limit; i++) {
+          const t = normTopic(pool[i]!);
+          if (t !== prevTopic) {
+            pickIdx = i;
+            break;
+          }
+        }
+      }
+      const [chosen] = pool.splice(pickIdx, 1);
+      interleaved.push(chosen!);
+      prevTopic = normTopic(chosen!);
+    }
+    // Preserve relative placement of `dueNew` vs `dueReview` from `ordered` by refilling `dueReview` slots.
+    let ri = 0;
+    let ni = 0;
+    const out: Unit[] = [];
+    for (const u of ordered) {
+      if (!dueIds.has(u.id)) {
+        out.push(u);
+      } else if ((scores.get(u.id)?.reviews ?? 0) === 0) {
+        out.push(dueNew[ni++]!);
+      } else {
+        out.push(interleaved[ri++]!);
+      }
+    }
+    return out;
   }
 
   const normUnitText = (s: string) => s.toLowerCase().replace(/[^a-z0-9\s]+/g, " ").replace(/\s+/g, " ").trim();
@@ -1264,10 +1355,16 @@ export function createApp({ registry, stores, webRoot, tutors, sandbox, keys, fi
           ...exp.turns.flatMap((t) => (t.added ?? []).map((u) => u.text)),
         ];
         const habits = activeHabits(state).map((h) => h.text);
+        const existingUnitsWithIds = Object.values(state.units)
+          .filter((u) => u.status === "active" && !u.observe_only)
+          .sort((a, b) => b.found_at - a.found_at)
+          .slice(0, 60)
+          .map((u) => ({ id: u.id, text: u.text }));
         const meta = await judge.crystallizeExploration({
           title: exp.title,
           turns: exp.turns.map((t) => ({ user: t.user, coach: t.coach })),
           existingUnits,
+          existingUnitsWithIds,
           alreadyCrystallized,
           activeHabits: habits,
           learnerMemory: learnerMemoryOf(store),
@@ -1294,10 +1391,22 @@ export function createApp({ registry, stores, webRoot, tutors, sandbox, keys, fi
           .filter((u) => u.status === "active")
           .map((u) => u.text);
         const added_units: { unit_id: string; text: string; kind: string; observe_only: boolean }[] = [];
+        const warmQueue: { unit: { id: string; text: string; kind: string; topic: string }; restsOn: string[]; depth: Depth }[] = [];
         for (const [idx, u] of meta.suggested_units.entries()) {
           if (isNearDuplicate(u.text, currentActiveTexts)) continue;
           currentActiveTexts.push(u.text);
           const unit_id = uuidv7(now + idx);
+          const validRestsOn = u.observe_only
+            ? []
+            : Array.from(
+                new Set(
+                  (u.rests_on ?? []).filter((pid) => {
+                    const target = store.state.units[pid];
+                    return Boolean(target && target.status === "active" && !target.observe_only && pid !== unit_id);
+                  }),
+                ),
+              ).slice(0, 3);
+          const unitTopic = meta.title || liveBeforeCommit.title;
           store.append([
             makeEvent(
               "unit.found",
@@ -1305,8 +1414,8 @@ export function createApp({ registry, stores, webRoot, tutors, sandbox, keys, fi
                 unit_id,
                 text: u.text,
                 kind: u.kind || (u.observe_only ? "thinking move" : "move"),
-                topic: meta.title || liveBeforeCommit.title,
-                rests_on: [],
+                topic: unitTopic,
+                rests_on: validRestsOn,
                 origin: u.observe_only ? "observed" : "need",
                 told: Boolean(u.told),
                 observe_only: u.observe_only,
@@ -1316,17 +1425,16 @@ export function createApp({ registry, stores, webRoot, tutors, sandbox, keys, fi
             ),
           ]);
           added_units.push({ unit_id, text: u.text, kind: u.kind, observe_only: u.observe_only });
+          if (!u.observe_only) {
+            warmQueue.push({
+              unit: { id: unit_id, text: u.text, kind: u.kind, topic: unitTopic },
+              restsOn: validRestsOn.map((pid) => store.state.units[pid]?.text ?? pid),
+              depth: validRestsOn.length > 0 ? "rebuild" : "recall",
+            });
+          }
         }
-        if (added_units.length > 0) {
-          judge.warmPrompts(
-            added_units
-              .filter((u) => !u.observe_only)
-              .map((u) => ({
-                unit: { id: u.unit_id, text: u.text, kind: u.kind, topic: meta.title || liveBeforeCommit.title },
-                restsOn: [],
-                depth: "recall" as Depth,
-              })),
-          );
+        if (warmQueue.length > 0) {
+          judge.warmPrompts(warmQueue);
         }
         const updated = store.updateExplorationCrystallization(
           explorationId,
@@ -1896,7 +2004,7 @@ export function createApp({ registry, stores, webRoot, tutors, sandbox, keys, fi
     const state = store.state;
     const now = Date.now();
     const { scheduler, scores } = scoreAll(state, store.scheduler, now, store.listUnitDueOverrides());
-    const candidates = rankDrillCandidates(
+    const rankedRaw = rankDrillCandidates(
       Object.values(state.units).filter((u) => u.status === "active" && !u.observe_only),
       state,
       scores,
@@ -1914,7 +2022,7 @@ export function createApp({ registry, stores, webRoot, tutors, sandbox, keys, fi
     let totalDue = 0;
     let earliestFutureMs: number | null = null;
     const dueIds = new Set<string>();
-    for (const u of candidates) {
+    for (const u of rankedRaw) {
       const s = scores.get(u.id);
       const reviews = s?.reviews ?? 0;
       const nextIn = s?.next_in_ms ?? null;
@@ -1926,6 +2034,7 @@ export function createApp({ registry, stores, webRoot, tutors, sandbox, keys, fi
         earliestFutureMs = nextIn;
       }
     }
+    const candidates = interleaveDueCandidates(rankedRaw, scores, dueIds);
 
     const page = candidates.slice(0, 100);
     if (includeIds && includeIds.size > 0) {

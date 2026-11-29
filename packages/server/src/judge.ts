@@ -243,6 +243,7 @@ export interface ExploreUnitSuggestion {
   kind: string;
   observe_only: boolean;
   told?: boolean | undefined;
+  rests_on?: string[] | undefined;
 }
 
 export interface ExploreRepFix {
@@ -429,7 +430,7 @@ const CHAT_URL = "https://openrouter.ai/api/v1/chat/completions";
 const DEFAULT_JEV = "typesafe/jev-1.14";
 const DEFAULT_LLM = "google/gemini-4-neon";
 const DEFAULT_EFFORT = "medium";
-export const PROMPT_POLICY_VERSION = "v7";
+export const PROMPT_POLICY_VERSION = "v8";
 
 function isAgySpec(spec: string): boolean {
   return spec === "agy" || spec.startsWith("agy/");
@@ -1062,10 +1063,29 @@ export class AgyJudgeWorker {
   }
 }
 
-export function inferGrade(latencyMs: number | null, hintsUsed: number, clarity?: number): Grade {
+export function isHedgedAttempt(raw?: string | null): boolean {
+  const t = (raw ?? "").trim();
+  if (!t) return false;
+  if (t.endsWith("?")) return true;
+  return /\b(maybe|i think|guess|not sure|unsure|probably|might be|i believe|possibly)\b/i.test(t);
+}
+
+export function inferGrade(
+  latencyMs: number | null,
+  hintsUsed: number,
+  clarity?: number,
+  attemptText?: string | null,
+): Grade {
   if (hintsUsed > 0) return "hard";
-  if (latencyMs !== null && latencyMs <= 18_000 && (clarity === undefined || clarity >= 0.65)) return "easy";
   if (latencyMs !== null && latencyMs >= 90_000) return "hard";
+  if (
+    !isHedgedAttempt(attemptText) &&
+    latencyMs !== null &&
+    latencyMs <= 18_000 &&
+    (clarity === undefined || clarity >= 0.65)
+  ) {
+    return "easy";
+  }
   return "good";
 }
 
@@ -1649,9 +1669,16 @@ export class FastJudge {
     }
 
     // System 1 fast-pass: high-confidence clean text rep with no sketch to inspect visually.
-    if (jev && !hasSketch && jev.demonstrated >= this.passThreshold && jev.cot_gap <= this.gapCeiling) {
-      const grade = inferGrade(input.latencyMs, input.hintsUsed, jev.clarity);
-      const verb = input.depth === "rebuild" ? "Clean rebuild" : input.depth === "explain" ? "Clear explanation" : input.depth === "use" ? "Applied cleanly" : "Solid recall";
+    // Bypass Jev fast-pass on `explain` reps so causal explanations always get System-2 completeness checking.
+    if (
+      jev &&
+      !hasSketch &&
+      input.depth !== "explain" &&
+      jev.demonstrated >= this.passThreshold &&
+      jev.cot_gap <= this.gapCeiling
+    ) {
+      const grade = inferGrade(input.latencyMs, input.hintsUsed, jev.clarity, input.attempt);
+      const verb = input.depth === "rebuild" ? "Clean rebuild" : input.depth === "use" ? "Applied cleanly" : "Solid recall";
       const habitBit = jev.habit_applied ? ` · move spotted: ${jev.habit_applied}` : "";
       this.emitPerf(
         this.buildPerf(t0, "check", jev.model, "jev", true, { jevMs, jevPass: true }),
@@ -1851,8 +1878,10 @@ export class FastJudge {
           ? "again"
           : qualityGrade ??
             (parsed.grade && ["again", "hard", "good", "easy"].includes(parsed.grade)
-              ? parsed.grade
-              : inferGrade(input.latencyMs, input.hintsUsed, jev?.clarity))
+              ? parsed.grade === "easy" && isHedgedAttempt(input.attempt)
+                ? "good"
+                : parsed.grade
+              : inferGrade(input.latencyMs, input.hintsUsed, jev?.clarity, input.attempt))
         : "again";
       const missingPrereqs = this.parsePrereqs(parsed.missing_prereqs);
       const annotations = this.parseAnnotations(parsed.annotations, input.attempt);
@@ -2804,6 +2833,7 @@ Answer directly with ZERO tool calls. Return ONLY valid JSON: {"title": string}`
     title: string;
     turns: { user: string; coach: string }[];
     existingUnits: string[];
+    existingUnitsWithIds?: { id: string; text: string }[] | undefined;
     alreadyCrystallized: string[];
     activeHabits: string[];
     learnerMemory?: string | null | undefined;
@@ -2821,14 +2851,16 @@ Rules:
 - ZERO DUPLICATES OR OVERLAPS: Never emit anything already covered by "Already crystallized from this thread" or "Existing units in Map". If two candidate ideas test the same underlying mechanism, merge them into one.
 - ZERO UNITS IS A GREAT ANSWER: Return "suggested_units": [] if the thread was pure notation/clarification chat, already covered by existing units, or didn't land a durable new insight.
 - STATE REAL ASSUMPTIONS ACCURATELY: Do not overclaim approximate identities as exact (e.g. note $\\epsilon \\to 0$ when a scaling/sphere identity relies on it).
+- LINK REAL PREREQUISITES: If a suggested unit genuinely builds on 1-3 existing Map units listed with \`[id]\`, include their exact IDs in "rests_on" (otherwise []). Only link true conceptual prerequisites, never unrelated units.
 - Set "told": true if the coach explained/corrected it, false if the learner reconstructed it themselves. Set observe_only=true ONLY for a meta-cognitive Thinking Move.
 - Answer directly with ZERO tool calls. Return ONLY valid JSON:
-{"title": string|null, "suggested_units": [{"text": string, "kind": string, "observe_only": boolean, "told": boolean}]}`;
+{"title": string|null, "suggested_units": [{"text": string, "kind": string, "observe_only": boolean, "told": boolean, "rests_on": string[]}]}`;
 
     const transcript = input.turns
       .slice(-36)
       .map((t, i) => `Turn ${i + 1}:\nLearner: ${t.user.slice(0, 700)}\nCoach: ${t.coach.slice(0, 900)}`)
       .join("\n\n");
+    const existingWithIds = (input.existingUnitsWithIds ?? []).slice(-60);
     const recentExisting = input.existingUnits.slice(-60);
     const mem = trimLearnerMemory(input.learnerMemory);
     const user = [
@@ -2837,9 +2869,11 @@ Rules:
       input.alreadyCrystallized.length > 0
         ? `Already crystallized from this thread (DO NOT duplicate or re-slice):\n- ${input.alreadyCrystallized.join("\n- ")}`
         : "",
-      recentExisting.length > 0
-        ? `Existing units in Map (DO NOT duplicate):\n- ${recentExisting.join("\n- ")}`
-        : "",
+      existingWithIds.length > 0
+        ? `Existing units in Map (DO NOT duplicate; reference exact [id] in rests_on ONLY when genuinely prerequisite):\n${existingWithIds.map((u) => `- [${u.id}] ${u.text}`).join("\n")}`
+        : recentExisting.length > 0
+          ? `Existing units in Map (DO NOT duplicate):\n- ${recentExisting.join("\n- ")}`
+          : "",
       input.activeHabits.length > 0 ? `Active thinking moves:\n- ${input.activeHabits.slice(0, 8).join("\n- ")}` : "",
       `Full exploration transcript:\n${transcript}`,
     ]
@@ -2889,23 +2923,33 @@ Rules:
       }
       const parsed = parseJudgeJson<{
         title?: string | null;
-        suggested_units?: { text?: string; kind?: string; observe_only?: boolean; told?: boolean }[];
+        suggested_units?: { text?: string; kind?: string; observe_only?: boolean; told?: boolean; rests_on?: unknown }[];
       }>(raw);
       if (!parsed || !Array.isArray(parsed.suggested_units)) {
         throw new Error(`invalid crystallization JSON (raw=${raw.slice(0, 120)})`);
       }
+      const validIds = new Set((input.existingUnitsWithIds ?? []).map((u) => u.id));
       const suggested = parsed.suggested_units
         .filter(
-          (u): u is { text: string; kind?: string; observe_only?: boolean; told?: boolean } =>
+          (u): u is { text: string; kind?: string; observe_only?: boolean; told?: boolean; rests_on?: unknown } =>
             typeof u?.text === "string" && u.text.trim().length > 4,
         )
         .slice(0, 2)
-        .map((u) => ({
-          text: u.text.trim(),
-          kind: typeof u.kind === "string" && u.kind.trim() ? u.kind.trim() : u.observe_only ? "thinking move" : "move",
-          observe_only: Boolean(u.observe_only),
-          told: Boolean(u.told),
-        }));
+        .map((u) => {
+          const restsOnIds = Array.isArray(u.rests_on)
+            ? u.rests_on
+                .filter((id): id is string => typeof id === "string" && validIds.has(id.trim()))
+                .map((id) => id.trim())
+                .slice(0, 3)
+            : [];
+          return {
+            text: u.text.trim(),
+            kind: typeof u.kind === "string" && u.kind.trim() ? u.kind.trim() : u.observe_only ? "thinking move" : "move",
+            observe_only: Boolean(u.observe_only),
+            told: Boolean(u.told),
+            ...(restsOnIds.length > 0 ? { rests_on: restsOnIds } : {}),
+          };
+        });
       const title = typeof parsed.title === "string" && parsed.title.trim() ? parsed.title.trim().slice(0, 60) : undefined;
       this.perf?.record(
         this.buildPerf(t0, "sidecar", this.sidecarModel, workerKind, true, {
@@ -3625,8 +3669,25 @@ Rules:
 - Return ONLY valid JSON: {"prompt": string, "expected_crux": string, "starter": string|null}`;
     const prior = (opts.priorPrompts ?? []).filter(Boolean).slice(-3);
     const mem = trimLearnerMemory(opts.learnerMemory);
+    const REGISTER_ROTATION = [
+      "Representational register (v0 — Symbolic/Mechanistic): Ask for the exact mathematical/structural invariant or derivation step.",
+      "Representational register (v1 — Code/Tensor Translation): If this unit has a natural computational or tensor/code form, ask the learner to express or apply it in 1-2 lines of code/index operations; otherwise test an algorithmic or operational step.",
+      "Representational register (v2 — Limiting-Case / Boundary Behavior): Probe a sharp limit or boundary case (e.g. parameter -> 0 or infinity, rank-1, unit variance, degenerate input) where the mechanism simplifies or breaks.",
+      "Representational register (v3 — Concrete Tiny Sanity Trace): Give tiny concrete numbers or a 2x2 / N=2 input and ask for the exact sign, scaling, or resulting value cold.",
+    ] as const;
+    const isTechnicalUnit =
+      ["move", "mechanism", "result", "rule"].includes(unit.kind.trim().toLowerCase()) ||
+      /\b(gradient|vjp|jacobian|norm|softmax|attention|einsum|broadcast|variance|covariance|matrix|tensor|loss|derivative|limit|complexity|bound)\b/i.test(
+        unit.text,
+      );
+    const registerCue =
+      modality === "direct" && isTechnicalUnit && (depth === "use" || depth === "rebuild" || variant > 0)
+        ? REGISTER_ROTATION[Math.abs(variant) % REGISTER_ROTATION.length]
+        : "";
+
     const promptUser = [
       goalByDepth[depth],
+      registerCue,
       mem
         ? `Learner profile (use ONLY to match background level and notation style—NEVER spoil the answer):\n${mem}`
         : "",

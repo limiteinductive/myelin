@@ -2,7 +2,7 @@ import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { AgyJudgeWorker, extractStreamingJsonMessage, FastJudge, parseJudgeJson } from "../src/judge.js";
+import { AgyJudgeWorker, extractStreamingJsonMessage, FastJudge, inferGrade, isHedgedAttempt, parseJudgeJson } from "../src/judge.js";
 
 describe("FastJudge System 1 (Jev) -> System 2 cascade", () => {
   it("fast-passes on high-confidence Jev decision without calling System 2", async () => {
@@ -844,5 +844,82 @@ for await (const line of rl) {
     ]);
     expect(dreamed.retire_ids).toEqual(["u_old"]);
     expect(dreamed.links).toEqual([{ unit_id: "u_child", rests_on: ["u_p1"] }]);
+  });
+
+  it("caps hedged attempts in inferGrade, rotates representational registers v0..v3, and validates rests_on on crystallization", async () => {
+    expect(isHedgedAttempt("sigma**2 / n?")).toBe(true);
+    expect(isHedgedAttempt("I think it divides by D")).toBe(true);
+    expect(isHedgedAttempt("sigma**2 / n")).toBe(false);
+    expect(inferGrade(6_000, 0, 0.9, "sigma**2 / n")).toBe("easy");
+    expect(inferGrade(6_000, 0, 0.9, "sigma**2 / n?")).toBe("good");
+    expect(inferGrade(6_000, 0, 0.9, "maybe sigma**2 / n")).toBe("good");
+
+    const promptBodies: string[] = [];
+    const mockFetch: typeof fetch = async (_url, init) => {
+      const b = String(init?.body ?? "");
+      promptBodies.push(b);
+      if (b.includes("thread-level knowledge consolidator")) {
+        return new Response(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  content: JSON.stringify({
+                    title: "Welford Update",
+                    suggested_units: [
+                      {
+                        text: "Welford updates M2 via (x_k - mu_{k-1})(x_k - mu_k) to absorb the mean shift of k-1 old points.",
+                        kind: "mechanism",
+                        observe_only: false,
+                        told: true,
+                        rests_on: ["u_mean_shift", "u_nonexistent_id"],
+                      },
+                    ],
+                  }),
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          choices: [
+            {
+              message: {
+                content: JSON.stringify({
+                  prompt: "Test prompt for register",
+                  expected_crux: "Test crux",
+                  starter: null,
+                }),
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    };
+
+    const judge = new FastJudge({ apiKey: "test-key", fetchFn: mockFetch });
+    const unit = { id: "u_reg", text: "RMSNorm backward projects grad_x_hat onto x_hat via mean(-1).", kind: "mechanism" };
+    for (let v = 0; v < 4; v++) {
+      await judge.promptEntryFor(unit, [], "use", { variant: v, modality: "direct" });
+    }
+    expect(promptBodies[0]).toContain("Symbolic/Mechanistic");
+    expect(promptBodies[1]).toContain("Code/Tensor Translation");
+    expect(promptBodies[2]).toContain("Limiting-Case");
+    expect(promptBodies[3]).toContain("Concrete Tiny Sanity Trace");
+
+    const cryst = await judge.crystallizeExploration({
+      title: "Welford",
+      turns: [{ user: "Why (x_k - mu_{k-1})(x_k - mu_k)?", coach: "Because shifting the mean adds (k-1)(mu_k - mu_{k-1})^2." }],
+      existingUnits: ["Shifting mean changes sum of squares"],
+      existingUnitsWithIds: [{ id: "u_mean_shift", text: "Shifting mean changes sum of squares" }],
+      alreadyCrystallized: [],
+      activeHabits: [],
+    });
+    expect(cryst.suggested_units).toHaveLength(1);
+    expect(cryst.suggested_units[0]!.rests_on).toEqual(["u_mean_shift"]);
   });
 });

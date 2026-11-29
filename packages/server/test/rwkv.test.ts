@@ -142,35 +142,43 @@ print(json.dumps(out))
     expect(tGood).toBeLessThan(tEasy);
   });
 
-  it("propagates downward rests_on credit, bundles synthesis clusters, and selects adaptive rep modalities", () => {
+  it("guards & discounts FIRe downward rests_on credit, steps depth down on lapse, and rotates mature use modalities", () => {
     const t0 = 1_790_000_000_000;
     const uBase = uuidv7(t0);
-    const uDerived = uuidv7(t0 + 1);
-    const uSibling = uuidv7(t0 + 2);
-    const uUnrelated = uuidv7(t0 + 3);
-    const uDef = uuidv7(t0 + 4);
+    const uUntestedBase = uuidv7(t0 + 1);
+    const uDerived = uuidv7(t0 + 2);
+    const uSibling = uuidv7(t0 + 3);
+    const uUnrelated = uuidv7(t0 + 4);
+    const uDef = uuidv7(t0 + 5);
     const events = [
       makeEvent("unit.found", { unit_id: uBase, text: "Linear attention replaces softmax with a kernel map phi(q)^T phi(k).", kind: "mechanism", topic: "Linear Attention", rests_on: [], origin: "need", told: false, observe_only: false, message_id: null }, { id: uuidv7(t0), device_id: "server:drill", ts: t0, seq: 1 }),
-      makeEvent("unit.found", { unit_id: uDerived, text: "Causal linear attention maintains a d_k x d_v recurrent state matrix S_t = S_{t-1} + phi(k_t) v_t^T.", kind: "mechanism", topic: "Linear Attention", rests_on: [uBase], origin: "need", told: false, observe_only: false, message_id: null }, { id: uuidv7(t0 + 1), device_id: "server:drill", ts: t0 + 1, seq: 2 }),
-      makeEvent("unit.found", { unit_id: uSibling, text: "Additive linear attention hits fixed-capacity memory interference across keys phi(k).", kind: "mechanism", topic: "Linear Attention", rests_on: [], origin: "need", told: false, observe_only: false, message_id: null }, { id: uuidv7(t0 + 2), device_id: "server:drill", ts: t0 + 2, seq: 3 }),
-      makeEvent("unit.found", { unit_id: uUnrelated, text: "Borzoi uses dilated convolutions across genomic windows.", kind: "result", topic: "Genomics", rests_on: [], origin: "need", told: false, observe_only: false, message_id: null }, { id: uuidv7(t0 + 3), device_id: "server:drill", ts: t0 + 3, seq: 4 }),
-      makeEvent("unit.found", { unit_id: uDef, text: "Homoscedasticity means constant error variance.", kind: "definition", topic: "Stats", rests_on: [], origin: "need", told: false, observe_only: false, message_id: null }, { id: uuidv7(t0 + 4), device_id: "server:drill", ts: t0 + 4, seq: 5 }),
-      // Passing uDerived cleanly should also refresh its rests_on prerequisite uBase via downward DAG credit!
-      makeEvent("unit.probed", { unit_id: uDerived, depth: "rebuild", slot: "seam", prompt: "Derive S_t", answer_message_id: null, grade: "good", corrected_grade: null, hints: 0, latency_ms: 20_000, scheduler: "rwkv", predicted_recall: 0.5 }, { id: uuidv7(t0 + 5000), device_id: "server:drill", ts: t0 + 5000, seq: 6 }),
+      makeEvent("unit.found", { unit_id: uUntestedBase, text: "Associativity of matrix multiplication reorders (QK^T)V to Q(K^TV).", kind: "mechanism", topic: "Linear Attention", rests_on: [], origin: "need", told: false, observe_only: false, message_id: null }, { id: uuidv7(t0 + 1), device_id: "server:drill", ts: t0 + 1, seq: 2 }),
+      makeEvent("unit.found", { unit_id: uDerived, text: "Causal linear attention maintains a d_k x d_v recurrent state matrix S_t = S_{t-1} + phi(k_t) v_t^T.", kind: "mechanism", topic: "Linear Attention", rests_on: [uBase, uUntestedBase], origin: "need", told: false, observe_only: false, message_id: null }, { id: uuidv7(t0 + 2), device_id: "server:drill", ts: t0 + 2, seq: 3 }),
+      makeEvent("unit.found", { unit_id: uSibling, text: "Additive linear attention hits fixed-capacity memory interference across keys phi(k).", kind: "mechanism", topic: "Linear Attention", rests_on: [], origin: "need", told: false, observe_only: false, message_id: null }, { id: uuidv7(t0 + 3), device_id: "server:drill", ts: t0 + 3, seq: 4 }),
+      makeEvent("unit.found", { unit_id: uUnrelated, text: "Borzoi uses dilated convolutions across genomic windows.", kind: "result", topic: "Genomics", rests_on: [], origin: "need", told: false, observe_only: false, message_id: null }, { id: uuidv7(t0 + 4), device_id: "server:drill", ts: t0 + 4, seq: 5 }),
+      makeEvent("unit.found", { unit_id: uDef, text: "Homoscedasticity means constant error variance.", kind: "definition", topic: "Stats", rests_on: [], origin: "need", told: false, observe_only: false, message_id: null }, { id: uuidv7(t0 + 5), device_id: "server:drill", ts: t0 + 5, seq: 6 }),
+      // uBase has 1 direct production pass at t0 + 1h; uUntestedBase has 0 direct passes.
+      makeEvent("unit.probed", { unit_id: uBase, depth: "recall", slot: "seam", prompt: "Kernel map?", answer_message_id: null, grade: "good", corrected_grade: null, hints: 0, latency_ms: 12_000, scheduler: "rwkv", predicted_recall: 0.5 }, { id: uuidv7(t0 + 3_600_000), device_id: "server:drill", ts: t0 + 3_600_000, seq: 7 }),
+      // Passing uDerived cleanly 6h later refreshes uBase via FIRe discounted credit, but MUST NOT clear untested uUntestedBase!
+      makeEvent("unit.probed", { unit_id: uDerived, depth: "rebuild", slot: "seam", prompt: "Derive S_t", answer_message_id: null, grade: "good", corrected_grade: null, hints: 0, latency_ms: 20_000, scheduler: "rwkv", predicted_recall: 0.5 }, { id: uuidv7(t0 + 7 * 3_600_000), device_id: "server:drill", ts: t0 + 7 * 3_600_000, seq: 8 }),
     ];
     const state = replay(events, fsrsScheduler(), emptyState(fsrsScheduler()));
-    const cal = computeCalibratedIntervals(state, t0 + 10_000);
-    // uBase had 0 direct probes, yet received downward credit from uDerived's clean pass!
-    expect(cal.get(uBase)!.reviews).toBe(1);
+    const cal = computeCalibratedIntervals(state, t0 + 7 * 3_600_000 + 10_000);
+    // Tested uBase gets discounted implicit credit and marks refreshed_via_implicit_or_mcq=true
+    expect(cal.get(uBase)!.reviews).toBe(2);
+    expect(cal.get(uBase)!.refreshed_via_implicit_or_mcq).toBe(true);
     expect(cal.get(uBase)!.next_in_ms).toBeGreaterThanOrEqual(24 * 3600_000);
+    // Untested uUntestedBase MUST remain at 0 reviews and due now!
+    expect(cal.get(uUntestedBase)!.reviews).toBe(0);
+    expect(cal.get(uUntestedBase)!.next_in_ms).toBe(0);
 
-    // Synthesis cluster bundles related due units (uBase + uSibling), excludes unrelated Genomics unit
+    // Synthesis cluster bundles related due units, excludes unrelated Genomics unit
     const dueIds = new Set([uDerived, uBase, uSibling, uUnrelated]);
     const bundle = pickSynthesisCluster(state.units[uDerived]!, state, dueIds, 2);
     expect(bundle.map((u) => u.id)).toEqual([uBase, uSibling]);
 
     // Adaptive modality selection: synthesis when bundled, contrast for definitions,
-    // direct for conceptual prose mechanisms (no mad-libs), faded_skeleton for code units, fix_bug on use.
+    // direct on consolidation (passes === 1), faded_skeleton for code units on acquisition.
     expect(pickRepModality(state.units[uDerived]!, state, "use", bundle)).toBe("synthesis");
     expect(pickRepModality(state.units[uDef]!, state, "recall", [])).toBe("contrast");
     expect(pickRepModality(state.units[uSibling]!, state, "recall", [])).toBe("direct");
@@ -182,7 +190,34 @@ print(json.dumps(out))
         [],
       ),
     ).toBe("faded_skeleton");
-    expect(pickRepModality(state.units[uDerived]!, state, "use", [])).toBe("fix_bug");
+    // Consolidation (passes === 1) stays on blank-pad direct (never forced into fix_bug)
+    expect(pickRepModality(state.units[uDerived]!, state, "use", [])).toBe("direct");
+
+    // Mature transfer (passes >= 2) rotates across direct (70%), fix_bug (20%), and contrast (10%) instead of 100% fix_bug!
+    const matureEvs = [
+      ...events,
+      makeEvent("unit.probed", { unit_id: uDerived, depth: "explain", slot: "seam", prompt: "Why S_t?", answer_message_id: null, grade: "good", corrected_grade: null, hints: 0, latency_ms: 15_000, scheduler: "rwkv", predicted_recall: 0.7 }, { id: uuidv7(t0 + 8 * 3_600_000), device_id: "server:drill", ts: t0 + 8 * 3_600_000, seq: 9 }),
+    ];
+    const matureState = replay(matureEvs, fsrsScheduler(), emptyState(fsrsScheduler()));
+    expect(pickDrillDepth(matureState.units[uDerived]!, matureState)).toBe("use");
+    const counts = { direct: 0, fix_bug: 0, contrast: 0 };
+    for (let i = 0; i < 40; i++) {
+      const m = pickRepModality({ ...matureState.units[uDerived]!, id: `unit-${i}` }, matureState, "use", []);
+      if (m === "direct" || m === "fix_bug" || m === "contrast") counts[m]++;
+    }
+    expect(counts.direct).toBeGreaterThan(counts.fix_bug);
+    expect(counts.fix_bug).toBeGreaterThan(0);
+
+    // Lapse-aware depth step-down: an `"again"` lapse on a mature `use` unit demotes to `rebuild` (or `explain`) for 1 clean rep
+    const lapsedState = replay(
+      [
+        ...matureEvs,
+        makeEvent("unit.probed", { unit_id: uDerived, depth: "use", slot: "seam", prompt: "Apply S_t", answer_message_id: null, grade: "again", corrected_grade: null, hints: 0, latency_ms: 25_000, scheduler: "rwkv", predicted_recall: 0.7 }, { id: uuidv7(t0 + 9 * 3_600_000), device_id: "server:drill", ts: t0 + 9 * 3_600_000, seq: 10 }),
+      ],
+      fsrsScheduler(),
+      emptyState(fsrsScheduler()),
+    );
+    expect(pickDrillDepth(lapsedState.units[uDerived]!, lapsedState)).toBe("rebuild");
 
     // Genuine code skeletons pass; English prose mad-libs are rejected
     expect(isCodeSkeletonStarter('# q, k: (..., T, d)\nlogits = torch.einsum("___", ___, k)')).toBe(true);

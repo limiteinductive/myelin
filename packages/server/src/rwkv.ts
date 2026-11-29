@@ -1100,6 +1100,7 @@ export function computeCalibratedIntervals(
     reviews: number;
     scheduled_interval_ms: number | null;
     schedule_kind: ScheduleKind;
+    refreshed_via_implicit_or_mcq: boolean;
   }
 > {
   const sched = fsrsScheduler({ requestRetention: 0.85 });
@@ -1111,33 +1112,36 @@ export function computeCalibratedIntervals(
       reviews: number;
       scheduled_interval_ms: number | null;
       schedule_kind: ScheduleKind;
+      refreshed_via_implicit_or_mcq: boolean;
     }
   >();
 
-  // Pre-collect downward DAG credit: ancestorId -> clean pass timestamps from dependents.
-  const downwardCredits = new Map<string, { at: number; seq: number }[]>();
-  const collectAncestors = (unitId: string, depthLeft: number, seen: Set<string>): void => {
-    if (depthLeft <= 0) return;
+  // Pre-collect downward DAG credit (FIRe-style): ancestorId -> clean pass timestamps + shortest hop depth (1 or 2).
+  const downwardCredits = new Map<string, { at: number; seq: number; hop: 1 | 2 }[]>();
+  const collectAncestors = (unitId: string, depth: number, maxDepth: number, depths: Map<string, 1 | 2>): void => {
+    if (depth > maxDepth) return;
     const u = state.units[unitId];
     if (!u) return;
     for (const pid of u.rests_on) {
-      if (seen.has(pid)) continue;
       const p = state.units[pid];
       if (!p || p.status === "split" || p.status === "merged" || p.observe_only) continue;
-      seen.add(pid);
-      collectAncestors(pid, depthLeft - 1, seen);
+      const hop = (depth === 1 ? 1 : 2) as 1 | 2;
+      const prev = depths.get(pid);
+      if (prev !== undefined && prev <= hop) continue;
+      depths.set(pid, hop);
+      collectAncestors(pid, depth + 1, maxDepth, depths);
     }
   };
 
   for (const child of Object.values(state.units)) {
     if (child.status !== "active" || child.observe_only || child.rests_on.length === 0) continue;
-    const ancestors = new Set<string>();
-    collectAncestors(child.id, 2, ancestors);
+    const ancestors = new Map<string, 1 | 2>();
+    collectAncestors(child.id, 1, 2, ancestors);
     if (ancestors.size === 0) continue;
     for (const evId of child.evidence) {
       const ev = state.evidence[evId];
       if (!ev || ev.source !== "probe" || ev.modality === "mcq" || ev.grade === null || ev.grade === "again" || ev.hints > 0) continue;
-      for (const ancId of ancestors) {
+      for (const [ancId, hop] of ancestors) {
         const anc = state.units[ancId];
         if (!anc || ev.at < anc.found_at) continue;
         let list = downwardCredits.get(ancId);
@@ -1145,7 +1149,7 @@ export function computeCalibratedIntervals(
           list = [];
           downwardCredits.set(ancId, list);
         }
-        list.push({ at: ev.at, seq: ev.seq });
+        list.push({ at: ev.at, seq: ev.seq, hop });
       }
     }
   }
@@ -1177,21 +1181,34 @@ export function computeCalibratedIntervals(
         isStandaloneMcq: ev.modality === "mcq",
       }));
 
+    const directProdProbes = fsrsProbes.filter((ev) => !ev.isStandaloneMcq);
+    const hasDirectPass = directProdProbes.some((ev) => ev.grade !== "again");
+    const lastDirectProdAt = directProdProbes.at(-1)?.at ?? -1;
+
     const nonFsrsMcqProbes = allUnitProbes.filter((ev) => ev.modality === "mcq" && !isFsrsStandaloneMcq(ev));
     const latestNonFsrsMcq = nonFsrsMcqProbes.at(-1) ?? null;
     const lastFsrsAt = fsrsProbes.at(-1)?.at ?? -1;
     const pendingMcq = latestNonFsrsMcq && latestNonFsrsMcq.at > lastFsrsAt ? latestNonFsrsMcq : null;
     const latestAnyMcq = allUnitProbes.filter((ev) => ev.modality === "mcq").at(-1) ?? null;
 
-    // Implicit DAG credit must never clear or postpone a pending post-MCQ production check.
-    const implicitRaw = (downwardCredits.get(u.id) ?? []).sort((a, b) => a.at - b.at || a.seq - b.seq);
+    // FIRe-style guarded & discounted downward DAG credit:
+    // - Never credits an untested foundation (must have >=1 direct production pass first).
+    // - Never clears an active lapse (`again`) or a pending post-MCQ production check.
+    // - Discounted to `"hard"` (conservative stability step); depth-2 requires >=12h gap.
+    const implicitRaw = hasDirectPass
+      ? (downwardCredits.get(u.id) ?? []).sort((a, b) => a.at - b.at || a.seq - b.seq)
+      : [];
     const merged: { at: number; seq: number; grade: Grade; hints: number; implicit: boolean; isStandaloneMcq: boolean }[] = [...fsrsProbes];
     for (const imp of implicitRaw) {
       if (pendingMcq && imp.at >= pendingMcq.at) continue;
-      // Avoid double-counting an implicit credit within 4h of an existing direct or implicit event.
-      const nearExisting = merged.some((e) => Math.abs(e.at - imp.at) < IMPLICIT_CREDIT_DEDUP_MS);
+      // Require at least one prior direct pass before `imp.at`, and never clear an active direct lapse.
+      const priorDirect = directProdProbes.filter((e) => e.at <= imp.at);
+      if (priorDirect.length === 0 || !priorDirect.some((e) => e.grade !== "again")) continue;
+      if (priorDirect.at(-1)?.grade === "again") continue;
+      const minGapMs = imp.hop === 2 ? 12 * 3_600_000 : IMPLICIT_CREDIT_DEDUP_MS;
+      const nearExisting = merged.some((e) => Math.abs(e.at - imp.at) < minGapMs);
       if (!nearExisting) {
-        merged.push({ at: imp.at, seq: imp.seq, grade: "good", hints: 0, implicit: true, isStandaloneMcq: false });
+        merged.push({ at: imp.at, seq: imp.seq, grade: "hard", hints: 0, implicit: true, isStandaloneMcq: false });
       }
     }
     merged.sort((a, b) => a.at - b.at || a.seq - b.seq);
@@ -1220,6 +1237,7 @@ export function computeCalibratedIntervals(
               : pendingMcq.grade === "again"
                 ? "lapse"
                 : "relearn",
+          refreshed_via_implicit_or_mcq: false,
         });
       } else {
         out.set(u.id, {
@@ -1228,6 +1246,7 @@ export function computeCalibratedIntervals(
           reviews: 0,
           scheduled_interval_ms: null,
           schedule_kind: "first",
+          refreshed_via_implicit_or_mcq: false,
         });
       }
       continue;
@@ -1358,12 +1377,20 @@ export function computeCalibratedIntervals(
       elapsedDays < 1
         ? Math.pow(1 + (19 / 81) * (elapsedDays / stabilityDays), -0.5)
         : sched.recall(mem, now);
+    const lastMerged = merged.at(-1);
+    const refreshedViaImplicitOrMcq = Boolean(
+      lastMerged &&
+        (lastMerged.implicit || lastMerged.isStandaloneMcq) &&
+        lastMerged.grade !== "again" &&
+        lastMerged.at > lastDirectProdAt,
+    );
     out.set(u.id, {
       next_in_ms: nextInMs,
       fsrs_recall: fsrsRecall,
       reviews: merged.length,
       scheduled_interval_ms: scheduledIntervalMs,
       schedule_kind: scheduleKind,
+      refreshed_via_implicit_or_mcq: refreshedViaImplicitOrMcq,
     });
   }
 
@@ -1482,8 +1509,8 @@ export function pickRepModality(
   const lastGrade = probes.at(-1)?.grade ?? null;
 
   if (passes === 0 || lastGrade === "again") {
-    // Conceptual / explanatory units stay open-response (never coerced into cryptic code blanks
-    // just because they mention a token like `.mean(-1)` or "backward").
+    // Acquisition / post-lapse: backward-faded scaffold for code (and 1/3 of symbolic formula moves),
+    // keeping conceptual explanations open-response (never coerced into cryptic code blanks).
     if (!CONCEPTUAL_KINDS.has(kind) && CODE_CUE_RE.test(u.text)) return "faded_skeleton";
     if (
       FORMULA_CUE_RE.test(u.text) &&
@@ -1494,7 +1521,16 @@ export function pickRepModality(
     }
     return "direct";
   }
-  if (depth === "use" || depth === "rebuild") return "fix_bug";
+  // Consolidation (passes === 1): unassisted blank-pad retrieval (no scaffold, no forced bug-fixing).
+  if (passes === 1) return "direct";
+  // Mature transfer (passes >= 2): escape the expertise-reversal fix_bug lock — 70% blank-pad direct
+  // held-out transfer, 20% diagnostic fix_bug, 10% boundary contrast, rotated across exposures.
+  if (depth === "use" || depth === "rebuild") {
+    const bucket = stableBucket(`${u.id}:${probes.length}`, 10);
+    if (bucket < 7) return "direct";
+    if (bucket < 9) return "fix_bug";
+    return "contrast";
+  }
   return "direct";
 }
 
@@ -1502,7 +1538,8 @@ export function pickRepModality(
  * Picks the best active depth for a micro-production drill rep on unit `u`.
  * Promotes depth strictly on demonstrated (non-"again") performance—never on repeated misses—
  * caps pure `definition` units at `explain` (no artificial transfer essays on vocabulary),
- * and includes `explain` before promoting to transfer `use`.
+ * includes `explain` before promoting to transfer `use`, and steps mature `use` units down
+ * to `rebuild`/`explain` for 1 clean rep immediately after an `"again"` lapse.
  */
 export function pickDrillDepth(u: Unit, state?: State): Depth {
   const isDefinition = u.kind.trim().toLowerCase() === "definition";
@@ -1512,24 +1549,27 @@ export function pickDrillDepth(u: Unit, state?: State): Depth {
     if (u.rests_on.length > 0) return "rebuild";
     return u.memory_reviews === 1 ? "explain" : "recall";
   }
-  const probes = u.evidence
+  const allProdProbes = u.evidence
     .map((id) => state.evidence[id])
     .filter(
-      (ev) =>
-        ev !== undefined &&
-        ev.source === "probe" &&
-        ev.modality !== "mcq" &&
-        ev.grade !== null &&
-        ev.grade !== "again" &&
-        (ev.hints ?? 0) < 2,
-    );
+      (ev): ev is NonNullable<typeof ev> =>
+        ev !== undefined && ev.source === "probe" && ev.modality !== "mcq" && ev.grade !== null,
+    )
+    .sort((a, b) => a.at - b.at || a.seq - b.seq);
+  const passingProbes = allProdProbes.filter((ev) => ev.grade !== "again" && (ev.hints ?? 0) < 2);
 
-  const passes = probes.length;
-  const explainedOnce = probes.some((ev) => ev!.depth === "explain");
+  const passes = passingProbes.length;
+  const explainedOnce = passingProbes.some((ev) => ev.depth === "explain");
+  const lastProdGrade = allProdProbes.at(-1)?.grade ?? null;
 
   if (u.rests_on.length > 0 && !u.rebuilt_once) return "rebuild";
   if (passes === 0) return u.rests_on.length > 0 ? "rebuild" : "recall";
   if (isDefinition) return "explain";
+  // Lapse-aware depth step-down: after an `"again"` lapse on a mature unit, rebuild/explain the
+  // mechanism cleanly once before returning to held-out `use` transfer.
+  if (passes >= 2 && lastProdGrade === "again") {
+    return u.rests_on.length > 0 ? "rebuild" : "explain";
+  }
   if (passes === 1) return explainedOnce ? "use" : "explain";
   return "use";
 }

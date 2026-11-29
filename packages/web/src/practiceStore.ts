@@ -1384,20 +1384,37 @@ export function createPracticeStore(userId: string, opts: { autoLoad?: boolean }
     markDirty();
   };
 
+  const pickInterleavedBatch = (dueQueue: QueueUnit[], cap: number): string[] => {
+    const pool = [...dueQueue];
+    const picked: QueueUnit[] = [];
+    let prevTopic = "";
+    const normTopic = (u: QueueUnit) => (u.topic ?? "").trim().toLowerCase();
+    while (picked.length < cap && pool.length > 0) {
+      let idx = 0;
+      if (prevTopic && prevTopic !== "general") {
+        const limit = Math.min(pool.length, 10);
+        for (let i = 0; i < limit; i++) {
+          const cand = pool[i]!;
+          if (cand.reviews > 0 && normTopic(cand) !== prevTopic) {
+            idx = i;
+            break;
+          }
+        }
+      }
+      const [chosen] = pool.splice(idx, 1);
+      picked.push(chosen!);
+      prevTopic = normTopic(chosen!);
+    }
+    return picked.map((u) => u.unit_id);
+  };
+
   const startNextSitting = (limit = SITTING_LIMIT) => {
     const cap = Math.max(1, Math.min(SITTING_LIMIT, Math.round(limit)));
     const snap = snapshot(state);
-    const nextBatch = snap.queue
-      .filter((u) => u.due && !snap.sittingCompletedIds[u.unit_id])
-      .slice(0, cap)
-      .map((u) => u.unit_id);
+    const dueRemaining = snap.queue.filter((u) => u.due && !snap.sittingCompletedIds[u.unit_id]);
+    const nextBatch = pickInterleavedBatch(dueRemaining, cap);
     const fallbackBatch =
-      nextBatch.length > 0
-        ? nextBatch
-        : snap.queue
-            .filter((u) => u.due)
-            .slice(0, cap)
-            .map((u) => u.unit_id);
+      nextBatch.length > 0 ? nextBatch : pickInterleavedBatch(snap.queue.filter((u) => u.due), cap);
     setState((s) => {
       s.justCompletedId = null;
       s.manualPracticeUnitId = null;
