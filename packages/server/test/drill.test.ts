@@ -25,25 +25,31 @@ describe("v2 drill and map API", () => {
     if (dir) rmSync(dir, { recursive: true, force: true });
   });
 
-  it("creates units & thinking moves, serves drill reps, checks via Jev cascade, logs probes, and updates map", async () => {
+  it("creates units & thinking moves, serves drill reps, checks via LLM judge, logs probes, and updates map", async () => {
     dir = mkdtempSync(join(tmpdir(), "myelin-drill-"));
     registry = new Registry(dir);
     stores = new Stores(dir);
     const user = registry.createUser("ben");
     const link = registry.issueLink(user.id);
 
-    const mockFetch: typeof fetch = async (url) => {
-      const u = String(url);
-      if (u.includes("/decisions")) {
+    const mockFetch: typeof fetch = async (_url, init) => {
+      const b = String(init?.body ?? "");
+      if (b.includes("<attempt_state")) {
         return new Response(
           JSON.stringify({
-            model: "typesafe/jev-1.14",
-            answers: {
-              demonstrated: { type: "noul", noul: 0.95 },
-              cot_gap: { type: "noul", noul: 0.1 },
-              clarity: { type: "score", score: 0.9 },
-              habit_applied: { type: "choice", choice: "h0", confidence: 0.91 },
-            },
+            choices: [
+              {
+                message: {
+                  content: JSON.stringify({
+                    closed: true,
+                    demonstrated: true,
+                    quality: "fluent",
+                    message: "Clean proof and boundary check.",
+                    habit_observed: "Verify on a boundary case",
+                  }),
+                },
+              },
+            ],
           }),
           { status: 200, headers: { "content-type": "application/json" } },
         );
@@ -105,7 +111,7 @@ describe("v2 drill and map API", () => {
     };
     expect(queueBefore.items.find((u) => u.unit_id === unit_id)?.prompt).toBe(nextData.rep.prompt);
 
-    // Submit an attempt -> Jev System 1 fast-pass + auto-log Thinking Move
+    // Submit an attempt -> LLM pass + auto-log Thinking Move
     const checkRes = await app.request("/api/drill/check", {
       method: "POST",
       headers: authed({ "content-type": "application/json" }),
@@ -121,7 +127,7 @@ describe("v2 drill and map API", () => {
     expect(checkRes.status).toBe(200);
     const checkData = (await checkRes.json()) as { ok: boolean; tier: string; probe_id: string; habit_observed: string };
     expect(checkData.ok).toBe(true);
-    expect(checkData.tier).toBe("system1");
+    expect(checkData.tier).toBe("system2");
     expect(checkData.probe_id).toBeTruthy();
     expect(checkData.habit_observed).toBe("Verify on a boundary case");
 
@@ -162,21 +168,7 @@ describe("v2 drill and map API", () => {
     const user = registry.createUser("ben");
     const link = registry.issueLink(user.id);
 
-    const mockFetch: typeof fetch = async (url) => {
-      const u = String(url);
-      if (u.includes("/decisions")) {
-        return new Response(
-          JSON.stringify({
-            model: "typesafe/jev-1.14",
-            answers: {
-              demonstrated: { type: "noul", noul: 0.05 },
-              cot_gap: { type: "noul", noul: 0.95 },
-              clarity: { type: "score", score: 0.1 },
-            },
-          }),
-          { status: 200, headers: { "content-type": "application/json" } },
-        );
-      }
+    const mockFetch: typeof fetch = async () => {
       return new Response(
         JSON.stringify({
           choices: [
@@ -464,21 +456,7 @@ describe("v2 drill and map API", () => {
     const link = registry.issueLink(user.id);
 
     let checkMode: "fail" | "pass" = "fail";
-    const mockFetch: typeof fetch = async (url) => {
-      const u = String(url);
-      if (u.includes("/decisions")) {
-        return new Response(
-          JSON.stringify({
-            model: "typesafe/jev-1.14",
-            answers: {
-              demonstrated: { type: "noul", noul: checkMode === "pass" ? 0.95 : 0.2 },
-              cot_gap: { type: "noul", noul: checkMode === "pass" ? 0.1 : 0.9 },
-              clarity: { type: "score", score: checkMode === "pass" ? 0.9 : 0.3 },
-            },
-          }),
-          { status: 200, headers: { "content-type": "application/json" } },
-        );
-      }
+    const mockFetch: typeof fetch = async () => {
       return new Response(
         JSON.stringify({
           choices: [
@@ -1136,7 +1114,7 @@ describe("v2 drill and map API", () => {
       );
     };
 
-    const app = createApp({ registry, stores, judge: new FastJudge({ apiKey: "test-key", enableJev: false, fetchFn: mockFetch }), dataDir: dir });
+    const app = createApp({ registry, stores, judge: new FastJudge({ apiKey: "test-key", fetchFn: mockFetch }), dataDir: dir });
     const loginRes = await app.request("/api/login", {
       method: "POST",
       headers: { "content-type": "application/json" },
@@ -1269,7 +1247,7 @@ describe("v2 drill and map API", () => {
       );
     };
 
-    const judge = new FastJudge({ apiKey: "test-key", llmModel: "google/gemini-4-neon", enableJev: false, fetchFn: mockFetch });
+    const judge = new FastJudge({ apiKey: "test-key", llmModel: "google/gemini-4-neon", fetchFn: mockFetch });
     const app = createApp({ registry, stores, judge });
     const session = await app.request("/api/login", {
       method: "POST",
@@ -1457,7 +1435,7 @@ describe("v2 drill and map API", () => {
       );
     };
 
-    const judge = new FastJudge({ apiKey: "test-key", llmModel: "google/gemini-4-neon", enableJev: false, fetchFn: mockFetch });
+    const judge = new FastJudge({ apiKey: "test-key", llmModel: "google/gemini-4-neon", fetchFn: mockFetch });
     const app = createApp({ registry, stores, judge });
     const session = await app.request("/api/login", {
       method: "POST",

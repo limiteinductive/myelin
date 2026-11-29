@@ -492,7 +492,6 @@ describe("ExerciseV2 contract & server-owned turn decision engine (Slices 1-3)",
     const toolRegistry = new MyelinToolRegistry(stores, null);
     const judge = new FastJudge({
       apiKey: "test-key",
-      enableJev: false,
       fetchFn: mockFetch,
       toolRegistry,
     });

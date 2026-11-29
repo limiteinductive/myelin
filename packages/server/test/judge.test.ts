@@ -4,19 +4,25 @@ import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { AgyJudgeWorker, extractStreamingJsonMessage, FastJudge, inferGrade, isHedgedAttempt, parseJudgeJson } from "../src/judge.js";
 
-describe("FastJudge System 1 (Jev) -> System 2 cascade", () => {
-  it("fast-passes on high-confidence Jev decision without calling System 2", async () => {
+describe("FastJudge evaluation & prompt contracts", () => {
+  it("evaluates clean passes directly via LLM without any /decisions gate", async () => {
     const calls: string[] = [];
     const mockFetch: typeof fetch = async (url) => {
       calls.push(String(url));
       return new Response(
         JSON.stringify({
-          model: "typesafe/jev-1.14",
-          answers: {
-            demonstrated: { type: "noul", noul: 0.94 },
-            cot_gap: { type: "noul", noul: 0.12 },
-            clarity: { type: "score", score: 0.85 },
-          },
+          choices: [
+            {
+              message: {
+                content: JSON.stringify({
+                  closed: true,
+                  demonstrated: true,
+                  quality: "fluent",
+                  message: "Spot on—ser for defining traits, estar for temporary states.",
+                }),
+              },
+            },
+          ],
         }),
         { status: 200, headers: { "content-type": "application/json" } },
       );
@@ -35,29 +41,17 @@ describe("FastJudge System 1 (Jev) -> System 2 cascade", () => {
     });
 
     expect(calls).toHaveLength(1);
-    expect(calls[0]).toContain("/decisions");
+    expect(calls[0]).not.toContain("/decisions");
     expect(res.ok).toBe(true);
-    expect(res.tier).toBe("system1");
+    expect(res.tier).toBe("system2");
     expect(res.grade).toBe("easy");
   });
 
-  it("escalates to System 2 when Jev detects a reasoning gap", async () => {
+  it("keeps the rep open with a surgical question when the attempt has a reasoning gap", async () => {
     const calls: string[] = [];
     const mockFetch: typeof fetch = async (url) => {
       const u = String(url);
       calls.push(u);
-      if (u.includes("/decisions")) {
-        return new Response(
-          JSON.stringify({
-            model: "typesafe/jev-1.14",
-            answers: {
-              demonstrated: { type: "noul", noul: 0.42 },
-              cot_gap: { type: "noul", noul: 0.88 },
-            },
-          }),
-          { status: 200, headers: { "content-type": "application/json" } },
-        );
-      }
       return new Response(
         JSON.stringify({
           choices: [
@@ -90,7 +84,7 @@ describe("FastJudge System 1 (Jev) -> System 2 cascade", () => {
       hintsUsed: 0,
     });
 
-    expect(calls).toHaveLength(2);
+    expect(calls).toHaveLength(1);
     expect(res.ok).toBe(false);
     expect(res.tier).toBe("system2");
     expect(res.message).toContain("1000");
@@ -165,7 +159,7 @@ for await (const line of rl) {
     }
   });
 
-  it("skips Jev on obvious non-attempts and questions so System 2 starts immediately", async () => {
+  it("handles obvious non-attempts and questions in a single LLM call", async () => {
     const calls: string[] = [];
     const mockFetch: typeof fetch = async (url) => {
       calls.push(String(url));
@@ -315,7 +309,7 @@ for await (const line of rl) {
     }
   });
 
-  it("never auto-passes when judge is unconfigured or when System 2 fails after borderline Jev", async () => {
+  it("never auto-passes when judge is unconfigured or when upstream LLM fails", async () => {
     const unconfigured = new FastJudge({ apiKey: "", llmModel: "" });
     const r1 = await unconfigured.check({
       prompt: "Explain X",
@@ -331,23 +325,8 @@ for await (const line of rl) {
     expect(r1.failed).toBe(true);
     expect(r1.tier).toBe("fallback");
 
-    // Borderline Jev (0.78) + System 2 failure -> must return honest failed=true, NOT ok=true!
-    const mockFetch: typeof fetch = async (url) => {
-      if (String(url).includes("/decisions")) {
-        return new Response(
-          JSON.stringify({
-            model: "typesafe/jev-1.14",
-            answers: {
-              demonstrated: { type: "noul", noul: 0.78 },
-              cot_gap: { type: "noul", noul: 0.35 },
-              clarity: { type: "score", score: 0.7 },
-            },
-          }),
-          { status: 200, headers: { "content-type": "application/json" } },
-        );
-      }
-      return new Response("upstream 503", { status: 503 });
-    };
+    // Upstream 503 -> must return honest failed=true, NOT ok=true!
+    const mockFetch: typeof fetch = async () => new Response("upstream 503", { status: 503 });
     const judge = new FastJudge({ apiKey: "test-key", fetchFn: mockFetch });
     const r2 = await judge.check({
       prompt: "Explain X",
@@ -409,19 +388,7 @@ for await (const line of rl) {
   });
 
   it("validates grounded inline annotations and filters out hallucinated non-matching quotes", async () => {
-    const mockFetch: typeof fetch = async (url) => {
-      if (String(url).includes("/decisions")) {
-        return new Response(
-          JSON.stringify({
-            model: "typesafe/jev-1.14",
-            answers: {
-              demonstrated: { type: "noul", noul: 0.3 },
-              cot_gap: { type: "noul", noul: 0.9 },
-            },
-          }),
-          { status: 200, headers: { "content-type": "application/json" } },
-        );
-      }
+    const mockFetch: typeof fetch = async () => {
       return new Response(
         JSON.stringify({
           choices: [
@@ -600,19 +567,6 @@ for await (const line of rl) {
       const u = String(url);
       const b = String(init?.body ?? "");
       calls.push({ url: u, body: b });
-      if (u.includes("/decisions")) {
-        return new Response(
-          JSON.stringify({
-            model: "typesafe/jev-1.14",
-            answers: {
-              demonstrated: { type: "noul", noul: 0.92 },
-              cot_gap: { type: "noul", noul: 0.1 },
-              clarity: { type: "score", score: 0.8 },
-            },
-          }),
-          { status: 200, headers: { "content-type": "application/json" } },
-        );
-      }
       if ((b.includes("ExerciseV2") || b.includes("expected_crux")) && b.includes("Return ONLY valid JSON") && !b.includes("<turn ")) {
         return new Response(
           JSON.stringify({
@@ -622,6 +576,25 @@ for await (const line of rl) {
                   content: JSON.stringify({
                     prompt: "What is Var(X_bar) for n i.i.d. draws of variance sigma^2?",
                     expected_crux: "State sigma^2 / n (variances add linearly while 1/n scales variance by 1/n^2).",
+                  }),
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (b.includes("sigma**2 / n?")) {
+        return new Response(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  content: JSON.stringify({
+                    closed: true,
+                    demonstrated: true,
+                    quality: "solid",
+                    message: "Yes—sigma^2 / n.",
                   }),
                 },
               },
@@ -657,7 +630,7 @@ for await (const line of rl) {
     expect(entry.crux).toContain("sigma^2 / n");
     expect(judge.peekPromptEntry(unit, "recall", [], 0)?.crux).toContain("sigma^2 / n");
 
-    // 2. Substantive answer with trailing "?" is NOT blocked as a non-attempt (hits System 1 Jev cleanly)
+    // 2. Substantive answer with trailing "?" is accepted cleanly by the judge
     calls.length = 0;
     const tentative = await judge.check({
       prompt: entry.prompt,
@@ -670,7 +643,7 @@ for await (const line of rl) {
       latencyMs: 8000,
       hintsUsed: 0,
     });
-    expect(calls[0]?.url).toContain("/decisions");
+    expect(calls[0]?.url).not.toContain("/decisions");
     expect(tentative.ok).toBe(true);
 
     // 3. showPivot closes immediately with ok=true and grade="again" (never fakes a pass)

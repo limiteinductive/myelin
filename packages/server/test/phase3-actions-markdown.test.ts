@@ -274,7 +274,7 @@ describe("PR 3: 5 staged typed action tools, transitive cycle checks & raw Markd
       );
     };
 
-    const judgePass = new FastJudge({ apiKey: "or-key", enableJev: false, fetchFn: mockFetchPass, toolRegistry: toolReg });
+    const judgePass = new FastJudge({ apiKey: "or-key", fetchFn: mockFetchPass, toolRegistry: toolReg });
     const streamed: string[] = [];
     const resPass = await judgePass.check(
       {
@@ -315,7 +315,7 @@ describe("PR 3: 5 staged typed action tools, transitive cycle checks & raw Markd
         { status: 200, headers: { "content-type": "application/json" } },
       );
     };
-    const judgeOmit = new FastJudge({ apiKey: "or-key", enableJev: false, fetchFn: mockFetchOmit, toolRegistry: toolReg });
+    const judgeOmit = new FastJudge({ apiKey: "or-key", fetchFn: mockFetchOmit, toolRegistry: toolReg });
     const resOmit = await judgeOmit.check({
       prompt: "Derive Welford's update",
       unitText: "Welford M2 update",

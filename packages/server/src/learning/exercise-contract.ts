@@ -509,7 +509,7 @@ export interface DecideTurnInput {
 
 /**
  * Single server-owned decision function shared across MCP tool assessment, JSON fallback,
- * Jev fast-pass, CLARIFY, HINT, and REVEAL.
+ * CLARIFY, HINT, and REVEAL.
  *
  * The model interprets what the learner said (`observations` or `ambiguousRequest`).
  * The server decides which criteria remain, whether another question is warranted,
@@ -838,7 +838,6 @@ export function buildCanonicalTurnPacket(args: {
   recentTurns?: { user: string; coach: string; kind?: "clarify" | "starter" }[] | undefined;
   /** Optional post-rep settled grade & post-turns when mode === "POST_REP". */
   settledGrade?: string | null | undefined;
-  jevSignals?: { demonstrated: number; cotGap: number } | null | undefined;
 }): CanonicalTurnPacket {
   const prefixParts: string[] = [];
 
@@ -892,9 +891,6 @@ export function buildCanonicalTurnPacket(args: {
     `phase="${args.attemptState.phase}"`,
     args.revisedAttempt ? `revised="true"` : "",
     args.settledGrade ? `settled_grade="${args.settledGrade}"` : "",
-    args.jevSignals
-      ? `jev_p_dem="${args.jevSignals.demonstrated.toFixed(2)}" jev_p_gap="${args.jevSignals.cotGap.toFixed(2)}"`
-      : "",
   ]
     .filter(Boolean)
     .join(" ");

@@ -1,4 +1,4 @@
-// Typed client for Myelin v2 Drill (RWKV-Instant + Jev cascade) and Spatial Map APIs.
+// Typed client for Myelin v2 Drill (RWKV-Instant + ExerciseV2 Coach) and Spatial Map APIs.
 import type { Depth, Grade } from "@myelin/core";
 import type { InlineAnnotation } from "./annotate.js";
 import { SendError } from "./sync.js";
@@ -219,12 +219,6 @@ export interface CheckDrillResponse {
   gate_passed?: boolean;
   gate_transition?: "production";
   next_stage?: GateNextStage;
-  jev?: {
-    model: string;
-    latency_ms: number;
-    demonstrated: number;
-    cot_gap: number;
-  };
 }
 
 export interface MapUnit {

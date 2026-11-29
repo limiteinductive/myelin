@@ -444,7 +444,7 @@ export interface AppOptions {
   files?: Files | undefined;
   /** Local RWKV-Instant memory engine (sm72e25). Falls back to FSRS when absent. */
   rwkv?: RwkvInstantEngine | null | undefined;
-  /** Fast System 1 (Jev) -> System 2 (LLM) cascade judge for live micro-production reps. */
+  /** Live LLM judge & coach for micro-production reps, explorations, and Dreaming. */
   judge?: FastJudge | undefined;
   /** Optional passive latency log (`perf.jsonl`). */
   perf?: PerfLog | undefined;
@@ -1098,7 +1098,7 @@ export function createApp({ registry, stores, webRoot, tutors, sandbox, keys, fi
     });
   });
 
-  // --- Fast Micro-Production Drill (RWKV-Instant + Jev System 1 -> System 2 cascade) & Map ---
+  // --- Fast Micro-Production Drill (RWKV-Instant + ExerciseV2 Coach) & Map ---
 
   function scoreAll(
     state: State,

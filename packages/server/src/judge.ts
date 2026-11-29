@@ -1,10 +1,6 @@
-// Domain-agnostic two-tier fast judge for live Micro-Production reps:
-//   System 1 (Jev via OpenRouter Decisions API): ~200-700ms calibrated probabilities (demonstrated,
-//     cot_gap, clarity, habit_applied). High-confidence clean attempts pass immediately without
-//     waiting for prose generation.
-//   System 2 (Fast generative LLM via OpenRouter): called on low-confidence attempts, reasoning
-//     gaps, sketches/images, or explicit hint requests. Returns 1-2 crisp sentences: either a
-//     surgical question pointing at the exact leap/flaw, or a concise confirmation.
+// Domain-agnostic live judge & coach for Micro-Production reps, Explorations, and Dreaming.
+// Evaluates attempts against ExerciseV2 contracts via ACP/agy or OpenRouter, returning crisp
+// peer-level Markdown feedback guided by server-owned criterion directives.
 import { createHash, randomInt } from "node:crypto";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -260,15 +256,6 @@ export interface JudgeInput {
   hintsUsed: number;
 }
 
-export interface JevSignals {
-  model: string;
-  latency_ms: number;
-  demonstrated: number;
-  cot_gap: number;
-  clarity?: number | undefined;
-  habit_applied?: string | undefined;
-}
-
 export interface InlineAnnotation {
   /** Exact verbatim substring copied from the learner's latest attempt/reply. */
   quote: string;
@@ -300,8 +287,6 @@ export interface JudgeResult {
   decision?: ServerTurnDecision | undefined;
   /** True when the card was settled unscored due to an ambiguous/defective prompt. */
   unscored?: boolean | undefined;
-  /** Raw System 1 Jev signals when Jev ran. */
-  jev?: JevSignals | undefined;
 }
 
 export interface ExploreUnitSuggestion {
@@ -460,7 +445,6 @@ export interface ModelRouting {
 
 export interface JudgeOptions {
   apiKey?: string | undefined;
-  jevModel?: string | undefined;
   llmModel?: string | undefined;
   /** Optional explicit model override for Drill checks/follow-ups/hints (also via MYELIN_DRILL_MODEL). Inherits llmModel by default. */
   drillModel?: string | undefined;
@@ -474,24 +458,18 @@ export interface JudgeOptions {
   sidecarModel?: string | undefined;
   /** Optional explicit model override for cosmetic draft formatting (also via MYELIN_TIDY_MODEL). Inherits llmModel by default. */
   tidyModel?: string | undefined;
-  /** Reasoning effort for OpenRouter System 2 (e.g. "low" | "medium" | "high"). Default "medium". */
+  /** Reasoning effort for OpenRouter (e.g. "low" | "medium" | "high"). Default "medium". */
   llmEffort?: string | undefined;
   /** Path to `agy` binary when any role starts with `agy` (e.g. `agy/gemini-4-neon-low`). */
   agyBinary?: string | undefined;
   /** Transport for `agy`: `"acp"` (default persistent multiplexed daemon) or `"stream-json"`. */
   agyTransport?: "acp" | "stream-json" | undefined;
-  /** Explicitly enable/disable OpenRouter Jev gate (defaults to off on `agy`, on for OpenRouter). */
-  enableJev?: boolean | undefined;
   /** Optional local directories exposed read-only to the interactive coach (also via MYELIN_RESOURCE_DIRS). */
   resourceDirs?: string[] | undefined;
   /** Optional JSON file path to persist generated prompts across restarts. */
   cachePath?: string | undefined;
   /** Optional passive latency logger (`perf.jsonl`). */
   perf?: PerfLog | undefined;
-  /** Minimum Jev P(demonstrated) to auto-pass without System 2. Default 0.88. */
-  passThreshold?: number | undefined;
-  /** Maximum Jev P(cot_gap) to auto-pass without System 2. Default 0.30. */
-  gapCeiling?: number | undefined;
   /** Optional internal loopback MyelinMcp server attached to ACP sessions. */
   mcpServer?: InternalMcpServer | undefined;
   /** Optional canonical MyelinToolRegistry shared across ACP MCP and OpenRouter tool loops. */
@@ -499,10 +477,8 @@ export interface JudgeOptions {
   fetchFn?: typeof fetch | undefined;
 }
 
-const DECISIONS_URL = "https://openrouter.ai/api/alpha/decisions";
 const CHAT_URL = "https://openrouter.ai/api/v1/chat/completions";
 
-const DEFAULT_JEV = "typesafe/jev-1.14";
 const DEFAULT_LLM = "google/gemini-4-neon";
 const DEFAULT_EFFORT = "medium";
 export const PROMPT_POLICY_VERSION = "v9";
@@ -1272,8 +1248,6 @@ function unwrapPossibleJsonMarkdown(raw: string): string {
 
 export class FastJudge {
   private readonly apiKey: string | undefined;
-  private readonly jevModel: string;
-  private readonly jevEnabled: boolean;
   readonly routing: ModelRouting;
   private readonly llmModel: string;
   private readonly isAgy: boolean;
@@ -1300,8 +1274,6 @@ export class FastJudge {
   private readonly tidyWorker: AgyJudgeWorker | null;
   private readonly cachePath: string | undefined;
   private readonly perf: PerfLog | undefined;
-  private readonly passThreshold: number;
-  private readonly gapCeiling: number;
   private readonly mcpServer: InternalMcpServer | undefined;
   private readonly toolRegistry: MyelinToolRegistry | undefined;
   private readonly fetchFn: typeof fetch;
@@ -1311,7 +1283,6 @@ export class FastJudge {
 
   constructor(opts: JudgeOptions = {}) {
     this.apiKey = opts.apiKey ?? process.env.OPENROUTER_API_KEY;
-    this.jevModel = opts.jevModel ?? process.env.MYELIN_JEV_MODEL ?? DEFAULT_JEV;
     this.routing = resolveModelRouting(opts, process.env);
     this.llmModel = this.routing.base.model;
     this.llmEffort = this.routing.base.effort;
@@ -1325,9 +1296,6 @@ export class FastJudge {
       this.routing.tidy,
     ];
     this.isAgy = roles.some((r) => r.provider === "agy");
-    this.jevEnabled =
-      opts.enableJev ??
-      (process.env.MYELIN_ENABLE_JEV === "1" ? true : this.routing.drill.provider !== "agy" && Boolean(this.apiKey));
 
     this.exploreModel = this.routing.explore.model;
     this.exploreSlug = this.routing.explore.slug;
@@ -1379,8 +1347,6 @@ export class FastJudge {
 
     this.cachePath = opts.cachePath;
     this.perf = opts.perf;
-    this.passThreshold = opts.passThreshold ?? 0.88;
-    this.gapCeiling = opts.gapCeiling ?? 0.3;
     this.mcpServer = opts.mcpServer;
     this.toolRegistry = opts.toolRegistry ?? opts.mcpServer?.registry;
     this.fetchFn = opts.fetchFn ?? fetch;
@@ -1514,8 +1480,6 @@ export class FastJudge {
     opts: {
       background?: boolean | undefined;
       cacheHit?: boolean | undefined;
-      jevMs?: number | undefined;
-      jevPass?: boolean | undefined;
       trace?: AgyTurnTrace | undefined;
       ttftProseMs?: number | undefined;
       proseMs?: number | undefined;
@@ -1533,13 +1497,11 @@ export class FastJudge {
       op,
       model,
       worker,
-      transport: tr?.transport ?? (worker === "openrouter" ? "openrouter" : worker === "jev" ? "jev" : worker === "cache" ? "cache" : undefined),
+      transport: tr?.transport ?? (worker === "openrouter" ? "openrouter" : worker === "cache" ? "cache" : undefined),
       ok,
       ...(opts.aborted ? { aborted: true } : {}),
       ...(opts.background ? { background: true } : {}),
       ...(opts.cacheHit !== undefined ? { cache_hit: opts.cacheHit } : {}),
-      ...(opts.jevMs !== undefined ? { jev_ms: opts.jevMs } : {}),
-      ...(opts.jevPass !== undefined ? { jev_pass: opts.jevPass } : {}),
       cold_spawn: tr?.cold_spawn,
       session_reused: tr?.session_reused,
       spawn_ms: tr?.spawn_ms,
@@ -2131,113 +2093,12 @@ Call record_turn_assessment ONCE right now for mode="${params.agentContext.mode}
     }
   }
 
-  /** System 1: ultra-fast calibrated decision call via TypeSafe Jev on OpenRouter. */
-  async runJev(input: JudgeInput): Promise<JevSignals | null> {
-    if (!this.apiKey) return null;
-    const t0 = Date.now();
-    const habits = (input.activeHabits ?? []).slice(0, 6);
-    const questions: Record<string, unknown> = {
-      demonstrated: {
-        type: "noul",
-        instructions:
-          "Does the learner's attempt genuinely demonstrate mastery of the target unit? Accept rough shorthand, typos, and valid alternative routes, but reject hand-waving, missing key conditions, or wrong conclusions.",
-        criteria: {
-          true: "The attempt correctly produces, rebuilds, or applies the target unit with sound reasoning.",
-          false: "The attempt is wrong, incomplete, vague, or skips an essential step or condition.",
-        },
-      },
-      cot_gap: {
-        type: "noul",
-        instructions:
-          "Is there a real flaw, slip, unstated assumption, or skipped justification in the learner's reasoning worth pointing out with a short question?",
-        criteria: {
-          true: "There is a real reasoning gap, slip, edge-case error, or missing justification.",
-          false: "The reasoning is complete and solid for a quick active rep (ignoring minor typos or rough shorthand).",
-        },
-      },
-      clarity: {
-        type: "score",
-        instructions: "How fluent and self-assured is the learner's reasoning?",
-        criteria: [
-          "Hesitant, fragmented, or mostly guessing",
-          "Solid reasoning with minor roughness",
-          "Crisp, direct, and automatic",
-        ],
-      },
-    };
-    if (habits.length > 0) {
-      const criteria: Record<string, string> = { none: "None of the listed thinking moves clearly appeared." };
-      habits.forEach((h, i) => {
-        criteria[`h${i}`] = `The learner actively demonstrated this thinking move: ${h}`;
-      });
-      questions.habit_applied = {
-        type: "choice",
-        instructions: "Did the learner explicitly apply one of their active thinking moves in their attempt?",
-        criteria,
-      };
-    }
-
-    try {
-      const res = await this.fetchFn(DECISIONS_URL, {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${this.apiKey}`,
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({
-          model: this.jevModel,
-          state: {
-            prompt: input.prompt,
-            target_unit: input.unitText,
-            expected_crux:
-              input.exercise?.required.map((c) => c.accepts).join(" AND ") || input.expectedCrux || undefined,
-            unit_kind: input.unitKind,
-            depth: input.depth,
-            rests_on: input.restsOn,
-            learner_attempt: input.attempt,
-            has_attached_sketch: Boolean(input.sketchDataUrl),
-          },
-          questions,
-        }),
-      });
-      if (!res.ok) return null;
-      const data = (await res.json()) as {
-        model?: string;
-        answers?: {
-          demonstrated?: { noul?: number };
-          cot_gap?: { noul?: number };
-          clarity?: { score?: number };
-          habit_applied?: { choice?: string; confidence?: number };
-        };
-      };
-      const demonstrated = data.answers?.demonstrated?.noul;
-      const cotGap = data.answers?.cot_gap?.noul;
-      if (typeof demonstrated !== "number" || typeof cotGap !== "number") return null;
-
-      let habitApplied: string | undefined;
-      const hc = data.answers?.habit_applied;
-      if (hc?.choice && hc.choice.startsWith("h") && (hc.confidence ?? 0) >= 0.7) {
-        habitApplied = habits[Number(hc.choice.slice(1))];
-      }
-      return {
-        model: data.model ?? this.jevModel,
-        latency_ms: Date.now() - t0,
-        demonstrated,
-        cot_gap: cotGap,
-        clarity: data.answers?.clarity?.score,
-        habit_applied: habitApplied,
-      };
-    } catch {
-      return null;
-    }
-  }
-
   private emitPerf(rec: PerfRecord, onPerf?: (rec: PerfRecord) => void): void {
     if (onPerf) onPerf(rec);
     else this.perf?.record(rec);
   }
 
-  /** Full cascade: Jev System 1 fast-pass gate (OpenRouter only) -> System 2 LLM (ACP/agy or OpenRouter). */
+  /** Evaluates a practice attempt directly via the configured LLM (ACP/agy or OpenRouter) against its ExerciseV2 contract. */
   async check(
     input: JudgeInput,
     onText?: (partialMessage: string) => void,
@@ -2255,79 +2116,7 @@ Call record_turn_assessment ONCE right now for mode="${params.agentContext.mode}
         failed: true,
       };
     }
-
-    const hasSketch = Boolean(input.sketchDataUrl);
-    let jev: JevSignals | null = null;
-    let jevMs: number | undefined;
-    if (this.jevEnabled && !hasSketch && !input.showPivot && !isLikelyNonAttempt(input.attempt)) {
-      const tJev = Date.now();
-      jev = await this.runJev(input);
-      jevMs = jev?.latency_ms ?? Date.now() - tJev;
-    }
-
-    // System 1 fast-pass: restricted to single-criterion `recall` cards so multi-criterion
-    // `rebuild`/`explain`/`use` contracts always receive criterion-level System-2 evaluation.
-    const singleCriterionRecall =
-      input.depth === "recall" && (input.exercise?.required.length ?? 1) <= 1;
-    if (
-      jev &&
-      !hasSketch &&
-      singleCriterionRecall &&
-      jev.demonstrated >= this.passThreshold &&
-      jev.cot_gap <= this.gapCeiling
-    ) {
-      const exerciseForJev =
-        input.exercise ??
-        synthesizeLegacyExerciseV2({
-          unitId: input.unitId ?? "u",
-          unitText: input.unitText,
-          unitKind: input.unitKind,
-          depth: input.depth,
-          modality: "direct",
-          prompt: input.prompt,
-          expectedCrux: input.expectedCrux,
-        });
-      const prevStateForJev = normalizeAttemptState(input.attemptState, exerciseForJev);
-      const quality =
-        jev.clarity !== undefined && jev.clarity >= 0.85
-          ? "fluent"
-          : jev.clarity !== undefined && jev.clarity < 0.45
-            ? "hesitant"
-            : "solid";
-      const decision = decideAttemptTurn({
-        mode: "CHECK",
-        exercise: exerciseForJev,
-        prevState: prevStateForJev,
-        turnId: input.turnId ?? uuidv7(),
-        learnerText: input.attempt,
-        observations: exerciseForJev.required.map((c) => ({
-          criterion_id: c.id,
-          judgment: "met" as const,
-          quote: input.attempt.trim().slice(0, 180) || undefined,
-        })),
-        quality,
-        latencyMs: input.latencyMs,
-        clientHints: input.hintsUsed,
-      });
-      const grade = decision.derivedGrade ?? inferGrade(input.latencyMs, input.hintsUsed, jev.clarity, input.attempt);
-      const habitBit = jev.habit_applied ? ` · move spotted: ${jev.habit_applied}` : "";
-      this.emitPerf(
-        this.buildPerf(t0, "check", jev.model, "jev", true, { jevMs, jevPass: true }),
-        onPerf,
-      );
-      return {
-        ok: decision.closed,
-        grade,
-        message: `Solid recall.${habitBit}`,
-        tier: "system1",
-        habit_observed: jev.habit_applied ?? null,
-        decision,
-        jev,
-      };
-    }
-
-    // System 2: fast generative LLM for surgical CoT gap questions, ambiguous passes, or sketches.
-    return this.runSystem2(input, jev, jevMs, onText, onPerf, t0, signal, callbacks);
+    return this.runSystem2(input, onText, onPerf, t0, signal, callbacks);
   }
 
   private parsePrereqs(raw: unknown): ExploreUnitSuggestion[] {
@@ -2370,8 +2159,6 @@ Call record_turn_assessment ONCE right now for mode="${params.agentContext.mode}
 
   private async runSystem2(
     input: JudgeInput,
-    jev: JevSignals | null,
-    jevMs: number | undefined,
     onText?: (partialMessage: string) => void,
     onPerf?: (rec: PerfRecord) => void,
     t0 = Date.now(),
@@ -2413,7 +2200,6 @@ Call record_turn_assessment ONCE right now for mode="${params.agentContext.mode}
       learnerMemory: input.learnerMemory,
       activeHabits: input.activeHabitItems,
       recentTurns,
-      jevSignals: jev ? { demonstrated: jev.demonstrated, cotGap: jev.cot_gap } : null,
     });
     const deltaText = packet.turnDelta;
     const userText = packet.fullPrompt;
@@ -2507,8 +2293,6 @@ Call record_turn_assessment ONCE right now for mode="${params.agentContext.mode}
           if (!input.showPivot && !plan.decision && !plan.assessment) {
             this.emitPerf(
               this.buildPerf(t0, "check", this.drillModel, workerKind, false, {
-                jevMs,
-                jevPass: false,
                 trace: agyTrace,
                 error: "missing_assessment",
               }),
@@ -2540,11 +2324,9 @@ Call record_turn_assessment ONCE right now for mode="${params.agentContext.mode}
           const closed = decision.closed;
           const grade: Grade = decision.derivedGrade ?? "again";
           const annotations = plan.assessment?.annotations ?? [];
-          const habitObserved = plan.habitsObserved[0]?.habit_text ?? jev?.habit_applied ?? null;
+          const habitObserved = plan.habitsObserved[0]?.habit_text ?? null;
           this.emitPerf(
             this.buildPerf(t0, "check", this.drillModel, workerKind, true, {
-              jevMs,
-              jevPass: false,
               trace: agyTrace,
               ttftProseMs,
               proseMs,
@@ -2565,7 +2347,6 @@ Call record_turn_assessment ONCE right now for mode="${params.agentContext.mode}
             ...(plan.prereqLinks.length > 0 ? { prereq_links: plan.prereqLinks } : {}),
             decision,
             ...(decision.unscored ? { unscored: true } : {}),
-            ...(jev ? { jev } : {}),
           };
         }
       }
@@ -2654,7 +2435,7 @@ Call record_turn_assessment ONCE right now for mode="${params.agentContext.mode}
               ? parsed.grade === "easy" && isHedgedAttempt(input.attempt)
                 ? "good"
                 : parsed.grade
-              : inferGrade(input.latencyMs, input.hintsUsed, jev?.clarity, input.attempt))
+              : inferGrade(input.latencyMs, input.hintsUsed, undefined, input.attempt))
         : "again";
       const missingPrereqs = this.parsePrereqs(parsed.missing_prereqs);
       const annotations = this.parseAnnotations(parsed.annotations, input.attempt);
@@ -2673,8 +2454,6 @@ Call record_turn_assessment ONCE right now for mode="${params.agentContext.mode}
       // Keep the unified attempt ACP session warm across pass so post-rep follow-ups reuse 100% KV cache.
       this.emitPerf(
         this.buildPerf(t0, "check", this.drillModel, workerKind, true, {
-          jevMs,
-          jevPass: jevMs !== undefined ? false : undefined,
           trace: agyTrace,
           ttftProseMs,
           proseMs,
@@ -2691,17 +2470,14 @@ Call record_turn_assessment ONCE right now for mode="${params.agentContext.mode}
         message: combined,
         tier: "system2",
         ...(annotations.length > 0 ? { annotations } : {}),
-        habit_observed: parsed.habit_observed ?? jev?.habit_applied ?? null,
+        habit_observed: parsed.habit_observed ?? null,
         ...(missingPrereqs.length > 0 ? { missing_prereqs: missingPrereqs } : {}),
         decision: jsonDecision,
-        jev: jev ?? undefined,
       };
     } catch (err) {
       if (isAbortError(err) || signal?.aborted) {
         this.emitPerf(
           this.buildPerf(t0, "check", this.drillModel, workerKind, false, {
-            jevMs,
-            jevPass: jevMs !== undefined ? false : undefined,
             trace: agyTrace,
             aborted: true,
             error: "aborted",
@@ -2714,21 +2490,17 @@ Call record_turn_assessment ONCE right now for mode="${params.agentContext.mode}
       console.error("[judge] runSystem2 failed:", msg);
       this.emitPerf(
         this.buildPerf(t0, "check", this.drillModel, workerKind, false, {
-          jevMs,
-          jevPass: jevMs !== undefined ? false : undefined,
           trace: agyTrace,
           error: msg,
         }),
         onPerf,
       );
-      // Honest ungraded outcome on System 2 outage—never silently relax Jev thresholds into a fake pass.
       return {
         ok: false,
         grade: "again",
         message: "Could not reach the judge just now.",
         tier: "fallback",
         failed: true,
-        jev: jev ?? undefined,
       };
     } finally {
       this.activeForegroundCalls = Math.max(0, this.activeForegroundCalls - 1);

@@ -17,14 +17,14 @@ export type PerfOp =
   | "hint"
   | "sidecar";
 
-export type PerfWorker = "agy" | "acp" | "prompt" | "planner" | "sidecar" | "openrouter" | "cache" | "jev";
+export type PerfWorker = "agy" | "acp" | "prompt" | "planner" | "sidecar" | "openrouter" | "cache";
 
 export interface PerfRecord {
   ts: number;
   op: PerfOp;
   model?: string | undefined;
   worker?: PerfWorker | undefined;
-  transport?: "acp" | "stream-json" | "openrouter" | "cache" | "jev" | undefined;
+  transport?: "acp" | "stream-json" | "openrouter" | "cache" | undefined;
   ok: boolean;
   aborted?: boolean | undefined;
   aborted_at_ms?: number | undefined;
@@ -43,8 +43,6 @@ export interface PerfRecord {
   queue_wait_ms?: number | undefined;
   spawn_ms?: number | undefined;
   init_ms?: number | undefined;
-  jev_ms?: number | undefined;
-  jev_pass?: boolean | undefined;
   first_event_ms?: number | undefined;
   thinking_ms?: number | undefined;
   ttft_raw_ms?: number | undefined;
@@ -87,7 +85,6 @@ export function formatPerfLine(rec: PerfRecord): string {
   if (rec.session_reused) parts.push("kv=reuse");
   if (rec.queue_wait_ms !== undefined && rec.queue_wait_ms > 0) parts.push(`queue=${rec.queue_wait_ms}ms`);
   if (rec.cold_spawn) parts.push(`cold=${rec.init_ms ?? rec.spawn_ms ?? 0}ms`);
-  if (rec.jev_ms !== undefined && rec.jev_ms > 0) parts.push(`jev=${rec.jev_ms}ms${rec.jev_pass ? "(pass)" : ""}`);
   if (rec.first_event_ms !== undefined) parts.push(`ev1=${rec.first_event_ms}ms`);
   if (rec.thinking_ms !== undefined && rec.thinking_ms > 0) parts.push(`think=${rec.thinking_ms}ms`);
   if (rec.ttft_prose_ms !== undefined) parts.push(`ttft=${rec.ttft_prose_ms}ms`);
@@ -121,7 +118,6 @@ export function formatServerTiming(rec: PerfRecord): string {
   };
   add("queue", rec.queue_wait_ms, "Worker queue wait");
   add("init", rec.init_ms ?? rec.spawn_ms, "Worker cold start");
-  add("jev", rec.jev_ms, "System 1 gate");
   add("think", rec.thinking_ms, "Reasoning before output");
   add("ttft", rec.ttft_prose_ms ?? rec.ttft_raw_ms, "Time to first prose");
   add("prose", rec.prose_ms, "Prose stream");
