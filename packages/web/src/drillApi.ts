@@ -303,8 +303,9 @@ async function reqStream<T>(
   url: string,
   init: RequestInit,
   onDelta?: (partialText: string) => void,
+  onStatus?: (label: string | null) => void,
 ): Promise<T> {
-  if (!onDelta) return req<T>(url, init);
+  if (!onDelta && !onStatus) return req<T>(url, init);
   const sep = url.includes("?") ? "&" : "?";
   const r = await fetch(`${url}${sep}stream=1`, { credentials: "same-origin", ...init });
   if (!r.ok) {
@@ -333,13 +334,24 @@ async function reqStream<T>(
     if (eventName === "delta") {
       try {
         const parsed = JSON.parse(rawData) as { text?: string };
-        if (typeof parsed.text === "string") onDelta(parsed.text);
+        if (typeof parsed.text === "string") onDelta?.(parsed.text);
       } catch {
         /* ignore malformed delta chunk */
       }
+    } else if (eventName === "text_reset") {
+      onDelta?.("");
+    } else if (eventName === "status") {
+      try {
+        const parsed = JSON.parse(rawData) as { text?: string | null };
+        onStatus?.(typeof parsed.text === "string" ? parsed.text : null);
+      } catch {
+        /* ignore malformed status chunk */
+      }
     } else if (eventName === "done") {
+      onStatus?.(null);
       donePayload = JSON.parse(rawData) as T;
     } else if (eventName === "error") {
+      onStatus?.(null);
       let msg = "Stream failed";
       try {
         const parsed = JSON.parse(rawData) as { error?: string };

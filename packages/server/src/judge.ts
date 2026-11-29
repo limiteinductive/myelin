@@ -12,13 +12,30 @@ import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
 import type { Depth, Grade } from "@myelin/core";
-import { AgyAcpClient, type AgyAcpAskOptions, type AgyTurnTrace } from "./agy-acp.js";
+import { AgyAcpClient, type AcpMcpServerSpec, type AgyAcpAskOptions, type AgyTurnTrace } from "./agy-acp.js";
+import type { AgentPrincipal, AgentProfile, AgentTurnMode, SessionResource } from "./agent/contracts.js";
+import { createExternalTurnLease, defaultGrantsForProfile } from "./agent/context.js";
+import type { MyelinToolRegistry } from "./agent/registry.js";
+import type { InternalMcpServer } from "./mcp/server.js";
 import { PerfLog, type PerfOp, type PerfRecord, type PerfWorker } from "./perf.js";
 import type { RepModality } from "./rwkv.js";
 import { resolveAgyBinary } from "./tutor/agy.js";
 
 export type { AgyTurnTrace, RepModality };
 export { AgyAcpClient };
+
+export interface JudgeAgentContext {
+  userId: string;
+  profile: AgentProfile;
+  mode: AgentTurnMode;
+  resource: SessionResource;
+  expectedRevision?: number | undefined;
+}
+
+export interface JudgeStreamCallbacks {
+  onStatus?: ((label: string | null) => void) | undefined;
+  onTextReset?: (() => void) | undefined;
+}
 
 export interface JudgeHistoryItem {
   attempt: string;
@@ -196,6 +213,8 @@ export interface JudgeInput {
   situationalContext?: string | undefined;
   /** Optional explicit expectedPriorTurns cursor for unified attempt session KV reuse. */
   expectedPriorTurns?: number | undefined;
+  /** Optional scoped agent context enabling read-only MyelinMcp tools for this turn. */
+  agentContext?: JudgeAgentContext | undefined;
   latencyMs: number | null;
   hintsUsed: number;
 }
@@ -422,6 +441,10 @@ export interface JudgeOptions {
   passThreshold?: number | undefined;
   /** Maximum Jev P(cot_gap) to auto-pass without System 2. Default 0.30. */
   gapCeiling?: number | undefined;
+  /** Optional internal loopback MyelinMcp server attached to ACP sessions. */
+  mcpServer?: InternalMcpServer | undefined;
+  /** Optional canonical MyelinToolRegistry shared across ACP MCP and OpenRouter tool loops. */
+  toolRegistry?: MyelinToolRegistry | undefined;
   fetchFn?: typeof fetch | undefined;
 }
 
@@ -1133,7 +1156,7 @@ Each user turn arrives as <turn mode="CLARIFY | CHECK | HINT | REVEAL | POST_REP
 Contracts:
 - Speak directly in second person ("You..."). Put math/shapes in $...$ (double-escaped in JSON like \\\\frac, \\\\nabla) and reserve backticks strictly for code identifiers.
 - annotations: optional 0-2 pins with quote copied verbatim from the learner's latest turn (kind="slip"|"question"|"move"). Do not repeat annotation notes inside message.
-- Answer directly with ZERO tool calls.
+- Most turns need ZERO tool calls because the situational context packet is already loaded. Call Myelin's read-only memory tools (search_memory, get_unit_graph, read_thread, get_learning_snapshot) ONLY when the learner explicitly references earlier work, another concept, or a past thread not already shown. Never emit prose before a tool call.
 - Return ONLY valid JSON with "message" FIRST so prose streams cleanly:
 {"message": string, "closed": boolean, "demonstrated": boolean, "help_given": "none"|"nudge"|"step"|"solution", "quality": "fluent"|"solid"|"hesitant"|null, "annotations": [{"quote": string, "note": string, "kind": "slip"|"question"|"move"}], "habit_observed": string|null, "rep_fix": {"reworded_unit": string|null, "improved_prompt": string|null, "recommended_grade": "again"|"hard"|"good"|"easy"|null}|null}`;
 
@@ -1141,7 +1164,7 @@ const EXPLORE_HOT_SYSTEM = `You are the learner's peer-level research and learni
 Ground your explanations, notation, and abstractions in the Learner Profile and Recent Context provided.
 - Answer what the learner actually asked: give direct answers to clarifications, build derivations in the style that clicks for them (check Learner Profile before choosing algebra vs. geometry), and ask a follow-up question only when a prediction genuinely sharpens the point.
 - Put math/shapes in $...$ (double-escaped in JSON like \\\\times, \\\\frac) and reserve backticks strictly for code identifiers; use fenced blocks for multi-line code.
-- Answer directly with ZERO tool calls unless the learner explicitly asks you to inspect a local file, paper, note, or codebase (read-only).
+- Most turns need ZERO tool calls. Call Myelin's read-only memory tools (search_memory, get_unit_graph, read_thread, get_learning_snapshot) ONLY when the learner refers to past notes, concepts, or threads not already in context. Never emit prose before a tool call.
 - Return ONLY valid JSON with "message" FIRST so prose streams immediately: {"message": string}`;
 
 export class FastJudge {
@@ -1176,6 +1199,8 @@ export class FastJudge {
   private readonly perf: PerfLog | undefined;
   private readonly passThreshold: number;
   private readonly gapCeiling: number;
+  private readonly mcpServer: InternalMcpServer | undefined;
+  private readonly toolRegistry: MyelinToolRegistry | undefined;
   private readonly fetchFn: typeof fetch;
   private readonly promptCache = new Map<string, PromptCacheEntry>();
   private readonly inflightPrompts = new Map<string, { promise: Promise<PromptCacheEntry>; background: boolean }>();
@@ -1253,8 +1278,15 @@ export class FastJudge {
     this.perf = opts.perf;
     this.passThreshold = opts.passThreshold ?? 0.88;
     this.gapCeiling = opts.gapCeiling ?? 0.3;
+    this.mcpServer = opts.mcpServer;
+    this.toolRegistry = opts.toolRegistry ?? opts.mcpServer?.registry;
     this.fetchFn = opts.fetchFn ?? fetch;
     this.loadPromptCache();
+  }
+
+  /** Advances the durable ACP session cursor AFTER application DB commit succeeds. */
+  acknowledgeSession(sessionKey: string, cursor: { turns?: number; revision?: number }): void {
+    this.acpClient?.acknowledgeSession(sessionKey, cursor);
   }
 
   getModelRouting(): ModelRouting {
@@ -1348,6 +1380,7 @@ export class FastJudge {
   /** Closes a cached stateful ACP session (e.g. when a drill rep finishes or exploration is deleted). */
   closeSession(sessionKey: string): void {
     this.acpClient?.closeSession(sessionKey);
+    this.mcpServer?.sessions.revokeSessionKey(sessionKey);
   }
 
   close(): void {
@@ -1446,25 +1479,77 @@ export class FastJudge {
     deltaPrompt?: string | undefined;
     sessionKey?: string | undefined;
     expectedPriorTurns?: number | undefined;
+    agentContext?: JudgeAgentContext | undefined;
     sketchDataUrl?: string | null | undefined;
     timeoutMs?: number | undefined;
     signal?: AbortSignal | undefined;
     onDelta?: ((delta: string) => void) | undefined;
+    onStatus?: ((label: string | null) => void) | undefined;
+    onTextReset?: (() => void) | undefined;
     onTrace?: ((trace: AgyTurnTrace) => void) | undefined;
   }): Promise<{ raw: string; worker: PerfWorker }> {
     if (this.acpClient && !this.acpClient.isUnsupported) {
-      // Pass BOTH full userPrompt and optional deltaPrompt into ACP so full-vs-delta selection
-      // executes atomically inside ACP's per-session queue (eliminating eviction/stale-session races).
+      // Attach scoped per-session MyelinMcp server & turn lease when configured.
+      let mcpServers: AcpMcpServerSpec[] | undefined;
+      let principalKey: string | undefined;
+      let toolSchemaHash: string | undefined;
+      let bindingGeneration: number | undefined;
+      let boundId: string | undefined;
+      let leaseTurnId: string | undefined;
+
+      if (params.agentContext && this.mcpServer?.url && this.toolRegistry) {
+        const principal: AgentPrincipal = {
+          userId: params.agentContext.userId,
+          clientId: "internal:acp",
+          profile: params.agentContext.profile,
+          grants: defaultGrantsForProfile(params.agentContext.profile),
+        };
+        const logicalKey = params.sessionKey || `ephemeral:${params.agentContext.userId}:${params.agentContext.resource.kind}:${params.agentContext.resource.id}`;
+        const binding = this.mcpServer.sessions.getOrCreateBinding({
+          logicalSessionKey: logicalKey,
+          principal,
+          resource: params.agentContext.resource,
+        });
+        const lease = this.mcpServer.sessions.beginTurnLease(binding.bindingId, {
+          mode: params.agentContext.mode,
+          expectedRevision: params.agentContext.expectedRevision,
+          signal: params.signal,
+        });
+        boundId = binding.bindingId;
+        leaseTurnId = lease.turnId;
+        principalKey = `${principal.userId}:${principal.profile}`;
+        toolSchemaHash = this.toolRegistry.toolSchemaHash(principal);
+        bindingGeneration = binding.generation;
+        mcpServers = [
+          {
+            type: "http",
+            name: "myelin",
+            url: this.mcpServer.url,
+            headers: [{ name: "Authorization", value: `Bearer ${binding.token}` }],
+          },
+        ];
+      }
+
       const acpOpts: AgyAcpAskOptions = {
         modelId: params.modelId,
         sessionKey: params.sessionKey,
         systemPrompt: params.systemPrompt,
         deltaPrompt: params.deltaPrompt,
         expectedPriorTurns: params.expectedPriorTurns,
+        expectedRevision: params.agentContext?.expectedRevision,
+        mcpServers,
+        principalKey,
+        toolSchemaHash,
+        bindingGeneration,
         sketchDataUrl: params.sketchDataUrl,
         timeoutMs: params.timeoutMs,
         signal: params.signal,
         onDelta: params.onDelta,
+        onTextReset: params.onTextReset,
+        toolStatusLabelFor: (name) => this.toolRegistry?.statusLabelFor(name) ?? "Checking learning notes…",
+        onToolStatus: (ev) => {
+          params.onStatus?.(ev.status === "running" ? ev.label : null);
+        },
         onTrace: params.onTrace,
       };
       try {
@@ -1473,6 +1558,11 @@ export class FastJudge {
       } catch (err) {
         if (isAbortError(err) || !this.acpClient.isUnsupported) throw err;
         // Binary does not speak ACP (e.g. legacy stream-json fake binary); fall through cleanly.
+      } finally {
+        if (boundId && this.mcpServer) {
+          this.mcpServer.sessions.endTurnLease(boundId, leaseTurnId);
+          if (!params.sessionKey) this.mcpServer.sessions.revokeBinding(boundId);
+        }
       }
     }
     const combined = params.systemPrompt ? `${params.systemPrompt}\n\n---\n\n${params.userPrompt}` : params.userPrompt;
@@ -1489,10 +1579,13 @@ export class FastJudge {
     deltaPrompt?: string | undefined;
     sessionKey?: string | undefined;
     expectedPriorTurns?: number | undefined;
+    agentContext?: JudgeAgentContext | undefined;
     sketchDataUrl?: string | null | undefined;
     timeoutMs?: number | undefined;
     signal?: AbortSignal | undefined;
     onText?: ((partialMessage: string) => void) | undefined;
+    onStatus?: ((label: string | null) => void) | undefined;
+    onTextReset?: (() => void) | undefined;
   }): Promise<{ raw: string; trace: AgyTurnTrace | undefined; ttftProseMs?: number; proseMs?: number; tailJsonMs?: number; worker: PerfWorker }> {
     let streamed = "";
     let firstProseAt: number | undefined;
@@ -1508,9 +1601,18 @@ export class FastJudge {
       deltaPrompt: params.deltaPrompt,
       sessionKey: params.sessionKey,
       expectedPriorTurns: params.expectedPriorTurns,
+      agentContext: params.agentContext,
       sketchDataUrl: params.sketchDataUrl,
       timeoutMs: params.timeoutMs,
       signal: params.signal,
+      onStatus: params.onStatus,
+      onTextReset: () => {
+        // Tool boundary invalidated pre-tool streamed buffer — reset extractor cleanly.
+        streamed = "";
+        firstProseAt = undefined;
+        proseClosedAt = undefined;
+        params.onTextReset?.();
+      },
       onDelta: (delta) => {
         streamed += delta;
         const st = extractStreamingJsonMessageState(streamed);
@@ -1536,6 +1638,126 @@ export class FastJudge {
           : undefined;
     const tailJsonMs = proseClosedAt !== undefined ? Math.max(0, tEnd - proseClosedAt) : undefined;
     return { raw, trace, ttftProseMs, proseMs, tailJsonMs, worker };
+  }
+
+  /**
+   * OpenRouter parity for MyelinToolRegistry: passes the exact canonical read tool schemas,
+   * executes up to 3 tool-call rounds against the same scoped TurnLease, and emits identical
+   * `onStatus` / `onTextReset` events. When `agentContext` or `toolRegistry` is absent, sends
+   * a single zero-overhead completion request.
+   */
+  private async askOpenRouterJsonWithTools(params: {
+    model: string;
+    effort: string;
+    temperature: number;
+    maxTokens: number;
+    systemPrompt: string;
+    userContent: unknown;
+    agentContext?: JudgeAgentContext | undefined;
+    signal?: AbortSignal | undefined;
+    onStatus?: ((label: string | null) => void) | undefined;
+    onTextReset?: (() => void) | undefined;
+  }): Promise<string> {
+    const messages: Record<string, unknown>[] = [
+      { role: "system", content: params.systemPrompt },
+      { role: "user", content: params.userContent },
+    ];
+    const registry = params.agentContext ? this.toolRegistry : undefined;
+    const principal: AgentPrincipal | undefined = params.agentContext
+      ? {
+          userId: params.agentContext.userId,
+          clientId: "internal:openrouter",
+          profile: params.agentContext.profile,
+          grants: defaultGrantsForProfile(params.agentContext.profile),
+        }
+      : undefined;
+    const tools = registry && principal ? registry.openRouterToolsForPrincipal(principal) : undefined;
+    const lease =
+      registry && principal && params.agentContext
+        ? {
+            ...createExternalTurnLease(principal, Date.now(), params.signal),
+            mode: params.agentContext.mode,
+            expectedRevision: params.agentContext.expectedRevision ?? 0,
+            remainingReadCalls: 3,
+            remainingOutputBytes: 12 * 1024,
+          }
+        : undefined;
+
+    for (let round = 0; round < 4; round++) {
+      const canUseTools = Boolean(tools && tools.length > 0 && lease && lease.remainingReadCalls > 0 && round < 3);
+      const body: Record<string, unknown> = {
+        model: params.model,
+        reasoning: { effort: params.effort },
+        temperature: params.temperature,
+        max_tokens: params.maxTokens,
+        response_format: { type: "json_object" },
+        messages,
+      };
+      if (canUseTools && tools) {
+        body.tools = tools;
+        body.tool_choice = "auto";
+      }
+
+      const res = await this.fetchFn(CHAT_URL, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${this.apiKey}`,
+          "Content-Type": "application/json",
+        },
+        signal: params.signal,
+        body: JSON.stringify(body),
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const data = (await res.json()) as {
+        choices?: {
+          message?: {
+            content?: string | null;
+            tool_calls?: { id?: string; type?: string; function?: { name?: string; arguments?: string } }[];
+          };
+        }[];
+      };
+      const msg = data.choices?.[0]?.message;
+      const toolCalls = msg?.tool_calls;
+
+      if (!canUseTools || !registry || !principal || !lease || !Array.isArray(toolCalls) || toolCalls.length === 0) {
+        return msg?.content ?? "";
+      }
+
+      // Tool boundary: clear any pre-tool content and execute canonical handlers under the lease.
+      params.onTextReset?.();
+      messages.push({
+        role: "assistant",
+        content: msg?.content ?? null,
+        tool_calls: toolCalls,
+      });
+
+      for (const tc of toolCalls) {
+        const toolName = tc.function?.name ?? "";
+        const label = registry.statusLabelFor(toolName);
+        params.onStatus?.(label);
+        let parsedArgs: unknown = {};
+        if (typeof tc.function?.arguments === "string" && tc.function.arguments.trim()) {
+          try {
+            parsedArgs = JSON.parse(tc.function.arguments);
+          } catch {
+            parsedArgs = {};
+          }
+        }
+        const toolRes = await registry.dispatch({
+          name: toolName,
+          rawInput: parsedArgs,
+          principal,
+          lease,
+        });
+        params.onStatus?.(null);
+        messages.push({
+          role: "tool",
+          tool_call_id: tc.id ?? `tc_${round}`,
+          content: JSON.stringify(toolRes),
+        });
+      }
+    }
+    return "";
   }
 
   /** System 1: ultra-fast calibrated decision call via TypeSafe Jev on OpenRouter. */
@@ -1648,6 +1870,7 @@ export class FastJudge {
     onText?: (partialMessage: string) => void,
     onPerf?: (rec: PerfRecord) => void,
     signal?: AbortSignal,
+    callbacks?: JudgeStreamCallbacks,
   ): Promise<JudgeResult> {
     const t0 = Date.now();
     if (!this.apiKey && !this.isAgy) {
@@ -1696,7 +1919,7 @@ export class FastJudge {
     }
 
     // System 2: fast generative LLM for surgical CoT gap questions, ambiguous passes, or sketches.
-    return this.runSystem2(input, jev, jevMs, onText, onPerf, t0, signal);
+    return this.runSystem2(input, jev, jevMs, onText, onPerf, t0, signal, callbacks);
   }
 
   private parsePrereqs(raw: unknown): ExploreUnitSuggestion[] {
@@ -1745,6 +1968,7 @@ export class FastJudge {
     onPerf?: (rec: PerfRecord) => void,
     t0 = Date.now(),
     signal?: AbortSignal,
+    callbacks?: JudgeStreamCallbacks,
   ): Promise<JudgeResult> {
     const historyBlock =
       input.history && input.history.length > 0
@@ -1803,9 +2027,12 @@ export class FastJudge {
           deltaPrompt: hasPrior ? deltaText : undefined,
           sessionKey: input.sessionKey,
           expectedPriorTurns: hasPrior ? input.expectedPriorTurns : undefined,
+          agentContext: input.agentContext,
           sketchDataUrl: input.sketchDataUrl,
           signal,
           onText,
+          onStatus: callbacks?.onStatus,
+          onTextReset: callbacks?.onTextReset,
         });
         raw = out.raw;
         agyTrace = out.trace;
@@ -1814,28 +2041,18 @@ export class FastJudge {
         tailJsonMs = out.tailJsonMs;
         workerKind = out.worker;
       } else {
-        const res = await this.fetchFn(CHAT_URL, {
-          method: "POST",
-          headers: {
-            Authorization: `Bearer ${this.apiKey}`,
-            "Content-Type": "application/json",
-          },
+        raw = await this.askOpenRouterJsonWithTools({
+          model: this.drillModel,
+          effort: this.routing.drill.effort,
+          temperature: 0.1,
+          maxTokens: 1600,
+          systemPrompt: UNIFIED_ATTEMPT_COACH_SYSTEM,
+          userContent,
+          agentContext: input.agentContext,
           signal,
-          body: JSON.stringify({
-            model: this.drillModel,
-            reasoning: { effort: this.routing.drill.effort },
-            temperature: 0.1,
-            max_tokens: 1600,
-            response_format: { type: "json_object" },
-            messages: [
-              { role: "system", content: UNIFIED_ATTEMPT_COACH_SYSTEM },
-              { role: "user", content: userContent },
-            ],
-          }),
+          onStatus: callbacks?.onStatus,
+          onTextReset: callbacks?.onTextReset,
         });
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        const data = (await res.json()) as { choices?: { message?: { content?: string } }[] };
-        raw = data.choices?.[0]?.message?.content ?? "";
       }
       const parsed = parseJudgeJson<{
         closed?: boolean;
@@ -1972,6 +2189,7 @@ export class FastJudge {
       relatedEvidence?: string[] | undefined;
       situationalContext?: string | undefined;
       expectedPriorTurns?: number | undefined;
+      agentContext?: JudgeAgentContext | undefined;
       attempt: string;
       feedback: string;
       turns: { role: "user" | "assistant"; text: string }[];
@@ -1984,6 +2202,7 @@ export class FastJudge {
     onText?: (partialMessage: string) => void,
     onPerf?: (rec: PerfRecord) => void,
     signal?: AbortSignal,
+    callbacks?: JudgeStreamCallbacks,
   ): Promise<JudgeResult> {
     const t0 = Date.now();
     if (!this.apiKey && !this.isAgy) {
@@ -2053,9 +2272,12 @@ export class FastJudge {
           deltaPrompt: deltaUser,
           sessionKey: input.sessionKey,
           expectedPriorTurns,
+          agentContext: input.agentContext,
           sketchDataUrl: input.sketchDataUrl,
           signal,
           onText,
+          onStatus: callbacks?.onStatus,
+          onTextReset: callbacks?.onTextReset,
         });
         raw = out.raw;
         agyTrace = out.trace;
@@ -2064,28 +2286,18 @@ export class FastJudge {
         tailJsonMs = out.tailJsonMs;
         workerKind = out.worker;
       } else {
-        const res = await this.fetchFn(CHAT_URL, {
-          method: "POST",
-          headers: {
-            Authorization: `Bearer ${this.apiKey}`,
-            "Content-Type": "application/json",
-          },
+        raw = await this.askOpenRouterJsonWithTools({
+          model: this.drillModel,
+          effort: this.routing.drill.effort,
+          temperature: 0.1,
+          maxTokens: 1400,
+          systemPrompt: UNIFIED_ATTEMPT_COACH_SYSTEM,
+          userContent,
+          agentContext: input.agentContext,
           signal,
-          body: JSON.stringify({
-            model: this.drillModel,
-            reasoning: { effort: this.routing.drill.effort },
-            temperature: 0.1,
-            max_tokens: 1400,
-            response_format: { type: "json_object" },
-            messages: [
-              { role: "system", content: UNIFIED_ATTEMPT_COACH_SYSTEM },
-              { role: "user", content: userContent },
-            ],
-          }),
+          onStatus: callbacks?.onStatus,
+          onTextReset: callbacks?.onTextReset,
         });
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        const data = (await res.json()) as { choices?: { message?: { content?: string } }[] };
-        raw = data.choices?.[0]?.message?.content ?? "";
       }
       const parsed = parseJudgeJson<{
         closed?: boolean;
@@ -2180,6 +2392,7 @@ export class FastJudge {
     input: {
       sessionKey?: string | undefined;
       expectedPriorTurns?: number | undefined;
+      agentContext?: JudgeAgentContext | undefined;
       prompt: string;
       starter?: string | null | undefined;
       unitText: string;
@@ -2193,6 +2406,7 @@ export class FastJudge {
     onText?: (partialMessage: string) => void,
     onPerf?: (rec: PerfRecord) => void,
     signal?: AbortSignal,
+    callbacks?: JudgeStreamCallbacks,
   ): Promise<{ message: string; substantive_help: boolean; help_level: ClarifyHelpLevel; failed?: boolean }> {
     const t0 = Date.now();
     if (!this.apiKey && !this.clarifyWorker) {
@@ -2256,8 +2470,11 @@ export class FastJudge {
           deltaPrompt: deltaMsg,
           sessionKey: input.sessionKey,
           expectedPriorTurns: input.expectedPriorTurns,
+          agentContext: input.agentContext,
           signal,
           onText,
+          onStatus: callbacks?.onStatus,
+          onTextReset: callbacks?.onTextReset,
         });
         raw = out.raw;
         agyTrace = out.trace;
@@ -2266,28 +2483,18 @@ export class FastJudge {
         tailJsonMs = out.tailJsonMs;
         workerKind = out.worker;
       } else {
-        const res = await this.fetchFn(CHAT_URL, {
-          method: "POST",
-          headers: {
-            Authorization: `Bearer ${this.apiKey}`,
-            "Content-Type": "application/json",
-          },
+        raw = await this.askOpenRouterJsonWithTools({
+          model: this.clarifyModel,
+          effort: this.routing.clarify.effort,
+          temperature: 0.2,
+          maxTokens: 1400,
+          systemPrompt: UNIFIED_ATTEMPT_COACH_SYSTEM,
+          userContent: userMsg,
+          agentContext: input.agentContext,
           signal,
-          body: JSON.stringify({
-            model: this.clarifyModel,
-            reasoning: { effort: this.routing.clarify.effort },
-            temperature: 0.2,
-            max_tokens: 1400,
-            response_format: { type: "json_object" },
-            messages: [
-              { role: "system", content: UNIFIED_ATTEMPT_COACH_SYSTEM },
-              { role: "user", content: userMsg },
-            ],
-          }),
+          onStatus: callbacks?.onStatus,
+          onTextReset: callbacks?.onTextReset,
         });
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        const data = (await res.json()) as { choices?: { message?: { content?: string } }[] };
-        raw = data.choices?.[0]?.message?.content ?? "";
       }
       const parsed = parseJudgeJson<{
         message?: string;
@@ -2376,6 +2583,7 @@ export class FastJudge {
     input: {
       sessionKey: string;
       expectedPriorTurns?: number | undefined;
+      agentContext?: JudgeAgentContext | undefined;
       situationalContext: string;
       priorExchange: string;
       reply: string;
@@ -2385,6 +2593,7 @@ export class FastJudge {
     onText?: (partialMessage: string) => void,
     onPerf?: (rec: PerfRecord) => void,
     signal?: AbortSignal,
+    callbacks?: JudgeStreamCallbacks,
   ): Promise<ExploreResult> {
     const t0 = Date.now();
     if (!this.apiKey && !this.drillWorker) {
@@ -2426,9 +2635,12 @@ export class FastJudge {
           deltaPrompt: deltaMsg,
           sessionKey: input.sessionKey,
           expectedPriorTurns: input.expectedPriorTurns,
+          agentContext: input.agentContext,
           sketchDataUrl: input.sketchDataUrl,
           signal,
           onText,
+          onStatus: callbacks?.onStatus,
+          onTextReset: callbacks?.onTextReset,
         });
         raw = out.raw;
         agyTrace = out.trace;
@@ -2443,28 +2655,18 @@ export class FastJudge {
               { type: "image_url", image_url: { url: input.sketchDataUrl } },
             ]
           : fullMsg;
-        const res = await this.fetchFn(CHAT_URL, {
-          method: "POST",
-          headers: {
-            Authorization: `Bearer ${this.apiKey}`,
-            "Content-Type": "application/json",
-          },
+        raw = await this.askOpenRouterJsonWithTools({
+          model: this.drillModel,
+          effort: this.routing.drill.effort,
+          temperature: 0.25,
+          maxTokens: 1800,
+          systemPrompt: UNIFIED_ATTEMPT_COACH_SYSTEM,
+          userContent: content,
+          agentContext: input.agentContext,
           signal,
-          body: JSON.stringify({
-            model: this.drillModel,
-            reasoning: { effort: this.routing.drill.effort },
-            temperature: 0.25,
-            max_tokens: 1800,
-            response_format: { type: "json_object" },
-            messages: [
-              { role: "system", content: UNIFIED_ATTEMPT_COACH_SYSTEM },
-              { role: "user", content },
-            ],
-          }),
+          onStatus: callbacks?.onStatus,
+          onTextReset: callbacks?.onTextReset,
         });
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        const data = (await res.json()) as { choices?: { message?: { content?: string } }[] };
-        raw = data.choices?.[0]?.message?.content ?? "";
       }
       const parsed = parseJudgeJson<{
         message?: string;
@@ -2542,6 +2744,7 @@ export class FastJudge {
   async explore(
     input: {
       sessionKey?: string | undefined;
+      agentContext?: JudgeAgentContext | undefined;
       /** When true (and no repContext), omits unit-crystallization & title rules from the hot path. */
       decoupleMeta?: boolean | undefined;
       initial: string;
@@ -2556,6 +2759,7 @@ export class FastJudge {
     onText?: (partialMessage: string) => void,
     onPerf?: (rec: PerfRecord) => void,
     signal?: AbortSignal,
+    callbacks?: JudgeStreamCallbacks,
   ): Promise<ExploreResult> {
     const t0 = Date.now();
     if (!this.apiKey && !this.isAgy) {
@@ -2628,9 +2832,12 @@ export class FastJudge {
           deltaPrompt: input.turns.length > 0 ? deltaUser : undefined,
           sessionKey: input.sessionKey,
           expectedPriorTurns: input.turns.length > 0 ? expectedPriorTurns : undefined,
+          agentContext: input.agentContext,
           sketchDataUrl: input.sketchDataUrl,
           signal,
           onText,
+          onStatus: callbacks?.onStatus,
+          onTextReset: callbacks?.onTextReset,
         });
         raw = out.raw;
         agyTrace = out.trace;
@@ -2639,28 +2846,18 @@ export class FastJudge {
         tailJsonMs = out.tailJsonMs;
         workerKind = out.worker;
       } else {
-        const res = await this.fetchFn(CHAT_URL, {
-          method: "POST",
-          headers: {
-            Authorization: `Bearer ${this.apiKey}`,
-            "Content-Type": "application/json",
-          },
+        raw = await this.askOpenRouterJsonWithTools({
+          model: this.exploreModel,
+          effort: this.llmEffort,
+          temperature: 0.2,
+          maxTokens: 1800,
+          systemPrompt: sys,
+          userContent,
+          agentContext: input.agentContext,
           signal,
-          body: JSON.stringify({
-            model: this.exploreModel,
-            reasoning: { effort: this.llmEffort },
-            temperature: 0.2,
-            max_tokens: 1800,
-            response_format: { type: "json_object" },
-            messages: [
-              { role: "system", content: sys },
-              { role: "user", content: userContent },
-            ],
-          }),
+          onStatus: callbacks?.onStatus,
+          onTextReset: callbacks?.onTextReset,
         });
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        const data = (await res.json()) as { choices?: { message?: { content?: string } }[] };
-        raw = data.choices?.[0]?.message?.content ?? "";
       }
       const parsed = parseJudgeJson<{
         message?: string;

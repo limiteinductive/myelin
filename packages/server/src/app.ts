@@ -30,7 +30,8 @@ import { deleteCookie, getCookie, setCookie } from "hono/cookie";
 import { streamSSE } from "hono/streaming";
 import { FileError, type Files } from "./files.js";
 import { FrontierStore, type Frontier } from "./frontiers.js";
-import { FastJudge, PROMPT_POLICY_VERSION, type ClarifyHelpLevel } from "./judge.js";
+import { FastJudge, PROMPT_POLICY_VERSION, type ClarifyHelpLevel, type JudgeStreamCallbacks } from "./judge.js";
+import type { MyelinToolRegistry } from "./agent/registry.js";
 import { formatServerTiming, PerfLog, type PerfOp, type PerfRecord } from "./perf.js";
 import { RegistryError, type Device, type Registry, type User } from "./registry.js";
 import {
@@ -407,6 +408,8 @@ export interface AppOptions {
   perf?: PerfLog | undefined;
   /** Optional data directory for persisting chapter/source frontiers. */
   dataDir?: string | undefined;
+  /** Optional canonical MyelinToolRegistry (shared by internal loopback MCP and external /mcp). */
+  toolRegistry?: MyelinToolRegistry | undefined;
 }
 
 /** The device recorded on a page.ran event: the server ran the code. */
@@ -1528,7 +1531,12 @@ export function createApp({ registry, stores, webRoot, tutors, sandbox, keys, fi
    */
   function respondMaybeStream<T>(
     c: Context,
-    work: (onText?: (partial: string) => void, onPerf?: (rec: PerfRecord) => void, signal?: AbortSignal) => Promise<T>,
+    work: (
+      onText?: (partial: string) => void,
+      onPerf?: (rec: PerfRecord) => void,
+      signal?: AbortSignal,
+      streamEvents?: JudgeStreamCallbacks,
+    ) => Promise<T>,
     op?: PerfOp,
   ) {
     const reqStart = Date.now();
@@ -1589,8 +1597,25 @@ export function createApp({ registry, stores, webRoot, tutors, sandbox, keys, fi
           stream.aborted || ac.signal.aborted ? undefined : stream.writeSSE({ event: "delta", data: JSON.stringify({ text: partial }) }),
         );
       };
+      const streamEvents: JudgeStreamCallbacks = {
+        onStatus: (label) => {
+          if (stream.aborted || ac.signal.aborted) return;
+          sendChain = sendChain.then(() =>
+            stream.aborted || ac.signal.aborted
+              ? undefined
+              : stream.writeSSE({ event: "status", data: JSON.stringify({ text: label }) }),
+          );
+        },
+        onTextReset: () => {
+          if (stream.aborted || ac.signal.aborted) return;
+          lastSent = "";
+          sendChain = sendChain.then(() =>
+            stream.aborted || ac.signal.aborted ? undefined : stream.writeSSE({ event: "text_reset", data: "{}" }),
+          );
+        },
+      };
       try {
-        const final = await work(onText, capturePerf, ac.signal);
+        const final = await work(onText, capturePerf, ac.signal, streamEvents);
         await sendChain;
         const wasAborted = stream.aborted || ac.signal.aborted;
         finalizePerf(!wasAborted, wasAborted);
@@ -2470,7 +2495,7 @@ export function createApp({ registry, stores, webRoot, tutors, sandbox, keys, fi
         "briefing-plan",
       );
     }
-    return respondMaybeStream(c, async (onText, onPerf, signal) => {
+    return respondMaybeStream(c, async (onText, onPerf, signal, streamEvents) => {
       const repUnit = body?.rep_context?.unit_id ? resolveUnit(state, body.rep_context.unit_id) : null;
       const repDepth: Depth =
         body?.rep_context?.depth && ["recall", "rebuild", "explain", "use"].includes(body.rep_context.depth)
@@ -2546,6 +2571,13 @@ export function createApp({ registry, stores, webRoot, tutors, sandbox, keys, fi
           {
             sessionKey: `attempt:${user.id}:${postAttemptId}`,
             expectedPriorTurns: storedAttemptTurns.length + storedPostTurns.length,
+            agentContext: {
+              userId: user.id,
+              profile: "drill_coach",
+              mode: "POST_REP",
+              resource: { kind: "attempt", id: postAttemptId },
+              expectedRevision: postAttempt?.revision ?? 0,
+            },
             situationalContext: postSituational,
             priorExchange: priorLines.join("\n"),
             reply: body?.reply?.trim() || initial,
@@ -2555,11 +2587,18 @@ export function createApp({ registry, stores, webRoot, tutors, sandbox, keys, fi
           onText,
           onPerf,
           signal,
+          streamEvents,
         );
       } else {
         res = await judge.explore(
           {
             sessionKey: standaloneExpId ? `explore:${scopeExpKey(user.id, standaloneExpId)}` : undefined,
+            agentContext: {
+              userId: user.id,
+              profile: "explore_coach",
+              mode: "EXPLORE",
+              resource: { kind: "exploration", id: standaloneExpId ?? "adhoc" },
+            },
             decoupleMeta,
             initial,
             sketchDataUrl: sketch,
@@ -2582,6 +2621,7 @@ export function createApp({ registry, stores, webRoot, tutors, sandbox, keys, fi
           onText,
           onPerf,
           signal,
+          streamEvents,
         );
       }
 
@@ -2766,6 +2806,16 @@ export function createApp({ registry, stores, webRoot, tutors, sandbox, keys, fi
           }
         }
       });
+
+      if (postAttemptId && persistedAttemptRevision !== undefined) {
+        const latestPost = store.getAttempt(postAttemptId);
+        if (latestPost) {
+          judge.acknowledgeSession(`attempt:${user.id}:${postAttemptId}`, {
+            turns: latestPost.turns.filter((t) => !t.failed).length + (latestPost.post_turns ?? []).filter((t) => !t.failed).length,
+            revision: latestPost.revision ?? persistedAttemptRevision,
+          });
+        }
+      }
 
       if (exploration && expId) {
         scheduleIdleCrystallize(user.id, store, expId);
@@ -3732,11 +3782,18 @@ export function createApp({ registry, stores, webRoot, tutors, sandbox, keys, fi
         learnerMemory: learnerMemoryOf(store),
         excludeAttemptId: attemptId,
       });
-      return respondMaybeStream(c, async (onText, onPerf, signal) => {
+      return respondMaybeStream(c, async (onText, onPerf, signal, streamEvents) => {
         const clarified = await judge.clarifyDrill(
           {
             sessionKey: `attempt:${user.id}:${attemptId}`,
             expectedPriorTurns: totalCommittedTurns,
+            agentContext: {
+              userId: user.id,
+              profile: "drill_coach",
+              mode: "CLARIFY",
+              resource: { kind: "attempt", id: attemptId },
+              expectedRevision: existingAttempt?.revision ?? 0,
+            },
             priorClarifyCount,
             prompt,
             starter: activeStarter,
@@ -3750,6 +3807,7 @@ export function createApp({ registry, stores, webRoot, tutors, sandbox, keys, fi
           onText,
           onPerf,
           signal,
+          streamEvents,
         );
         if (signal?.aborted) {
           return {
@@ -3865,11 +3923,18 @@ export function createApp({ registry, stores, webRoot, tutors, sandbox, keys, fi
       excludeAttemptId: attemptId,
     });
 
-    return respondMaybeStream(c, async (onText, onPerf, signal) => {
+    return respondMaybeStream(c, async (onText, onPerf, signal, streamEvents) => {
       const verdict = await judge.check(
         {
           sessionKey: `attempt:${user.id}:${attemptId}`,
           expectedPriorTurns: storedPriorTurns.length,
+          agentContext: {
+            userId: user.id,
+            profile: "drill_coach",
+            mode: showPivot ? "REVEAL" : "CHECK",
+            resource: { kind: "attempt", id: attemptId },
+            expectedRevision: existingAttempt?.revision ?? 0,
+          },
           prompt,
           expectedCrux,
           firstContact,
@@ -3893,6 +3958,7 @@ export function createApp({ registry, stores, webRoot, tutors, sandbox, keys, fi
         onText,
         onPerf,
         signal,
+        streamEvents,
       );
 
       if (signal?.aborted) {
@@ -4037,6 +4103,15 @@ export function createApp({ registry, stores, webRoot, tutors, sandbox, keys, fi
 
       if (commitOutcome.alreadyPassed) {
         return commitOutcome.alreadyPassed;
+      }
+      {
+        const committed = store.getAttempt(attemptId);
+        if (committed) {
+          judge.acknowledgeSession(`attempt:${user.id}:${attemptId}`, {
+            turns: committed.turns.filter((t) => !t.failed).length + (committed.post_turns ?? []).filter((t) => !t.failed).length,
+            revision: committed.revision ?? committedRevision,
+          });
+        }
       }
 
       if (verdict.ok && !verdict.failed) {
@@ -4343,11 +4418,18 @@ export function createApp({ registry, stores, webRoot, tutors, sandbox, keys, fi
         learnerMemory: learnerMemoryOf(store),
         excludeAttemptId: attemptId,
       });
-      return respondMaybeStream(c, async (onText, onPerf, signal) => {
+      return respondMaybeStream(c, async (onText, onPerf, signal, streamEvents) => {
         const clarified = await judge.clarifyDrill(
           {
             sessionKey: `attempt:${user.id}:${attemptId}`,
             expectedPriorTurns: totalCommittedTurns,
+            agentContext: {
+              userId: user.id,
+              profile: "drill_coach",
+              mode: "CLARIFY",
+              resource: { kind: "attempt", id: attemptId },
+              expectedRevision: existingAttempt?.revision ?? 0,
+            },
             priorClarifyCount,
             prompt: followupPrompt,
             starter: followupStarter,
@@ -4361,6 +4443,7 @@ export function createApp({ registry, stores, webRoot, tutors, sandbox, keys, fi
           onText,
           onPerf,
           signal,
+          streamEvents,
         );
         if (signal?.aborted) {
           return {
@@ -4466,11 +4549,18 @@ export function createApp({ registry, stores, webRoot, tutors, sandbox, keys, fi
       excludeAttemptId: attemptId,
     });
 
-    return respondMaybeStream(c, async (onText, onPerf, signal) => {
+    return respondMaybeStream(c, async (onText, onPerf, signal, streamEvents) => {
       const verdict = await judge.continueRep(
         {
           sessionKey: `attempt:${user.id}:${attemptId}`,
           expectedPriorTurns: totalCommittedFollowupTurns,
+          agentContext: {
+            userId: user.id,
+            profile: "drill_coach",
+            mode: showPivot ? "REVEAL" : "CHECK",
+            resource: { kind: "attempt", id: attemptId },
+            expectedRevision: existingAttempt?.revision ?? 0,
+          },
           prompt: followupPrompt,
           expectedCrux,
           firstContact,
@@ -4497,6 +4587,7 @@ export function createApp({ registry, stores, webRoot, tutors, sandbox, keys, fi
         onText,
         onPerf,
         signal,
+        streamEvents,
       );
 
       if (signal?.aborted) {
@@ -4645,6 +4736,15 @@ export function createApp({ registry, stores, webRoot, tutors, sandbox, keys, fi
 
       if (followupCommit.alreadyPassed) {
         return followupCommit.alreadyPassed;
+      }
+      {
+        const committed = store.getAttempt(attemptId);
+        if (committed) {
+          judge.acknowledgeSession(`attempt:${user.id}:${attemptId}`, {
+            turns: committed.turns.filter((t) => !t.failed).length + (committed.post_turns ?? []).filter((t) => !t.failed).length,
+            revision: committed.revision ?? committedFollowupRevision,
+          });
+        }
       }
 
       if (verdict.ok && !verdict.failed) {

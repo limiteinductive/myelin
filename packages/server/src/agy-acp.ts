@@ -36,6 +36,20 @@ export interface AgyTurnTrace {
   step_types: string[];
 }
 
+export interface AcpMcpServerSpec {
+  type: "http";
+  name: string;
+  url: string;
+  headers?: { name: string; value: string }[];
+}
+
+export interface AcpToolStatusEvent {
+  toolCallId: string;
+  name: string;
+  status: "running" | "done" | "error";
+  label: string;
+}
+
 export interface AgyAcpOptions {
   binary?: string | undefined;
   resourceDirs?: string[] | undefined;
@@ -47,19 +61,29 @@ export interface AgyAcpOptions {
   maxTurnsPerSession?: number | undefined;
   /** Timeout for initial ACP `initialize` handshake. Default 6000ms. */
   initTimeoutMs?: number | undefined;
+  /** Opt-in override for `--dangerously-skip-permissions`. Disabled by default; only scoped Myelin MCP tools are approved. */
+  allowDangerousPermissions?: boolean | undefined;
 }
 
 export interface AgyAcpAskOptions {
   /** Model ID to run this turn on (e.g. "gemini-4-neon-low", "gemini-4-neon-high"). */
   modelId?: string | undefined;
-  /** Optional stable session key (e.g. "drill:<attemptId>", "explore:<expId>") for stateful KV prefix reuse. */
+  /** Optional stable logical session key (e.g. "attempt:<userId>:<attemptId>") for serialization & KV reuse. */
   sessionKey?: string | undefined;
   /** System instructions appended via `_meta.antigravity.systemPrompt.append` on session creation. */
   systemPrompt?: string | undefined;
-  /** Optional lean delta prompt used atomically ONLY when `sessionKey` is still warm & matches `expectedPriorTurns` at execution time. */
+  /** Optional lean delta prompt used atomically ONLY when `sessionKey` is still warm & matches cursor/fingerprint. */
   deltaPrompt?: string | undefined;
-  /** Optional turn count guard: if caller's expected prior turns differs from cached session turns, rotate cleanly and send full prompt. */
+  /** Optional durable turn count guard: if caller's expected prior turns differs from cached cursor, rotate cleanly and send full prompt. */
   expectedPriorTurns?: number | undefined;
+  /** Optional durable attempt revision guard: rotates cleanly if DB revision diverged from ACP session cursor. */
+  expectedRevision?: number | undefined;
+  /** Optional scoped HTTP MCP servers attached at `session/new`. */
+  mcpServers?: AcpMcpServerSpec[] | undefined;
+  /** Cache compatibility fingerprint components (keeps serialization key separate from cache identity). */
+  principalKey?: string | undefined;
+  toolSchemaHash?: string | undefined;
+  bindingGeneration?: number | undefined;
   /** Optional base64 data URL of a sketch image sent natively as an ACP image block. */
   sketchDataUrl?: string | null | undefined;
   /** Per-turn timeout in ms. Default 55000. */
@@ -68,6 +92,12 @@ export interface AgyAcpAskOptions {
   signal?: AbortSignal | undefined;
   /** Streaming text chunk callback. */
   onDelta?: ((delta: string) => void) | undefined;
+  /** Emitted when a tool call starts or finishes inside this turn. */
+  onToolStatus?: ((ev: AcpToolStatusEvent) => void) | undefined;
+  /** Emitted when a tool call boundary invalidates any pre-tool prose already streamed. */
+  onTextReset?: (() => void) | undefined;
+  /** Optional mapper from tool name to learner-friendly SSE status text. */
+  toolStatusLabelFor?: ((name: string) => string) | undefined;
   /** Full per-turn timing & token usage callback. */
   onTrace?: ((trace: AgyTurnTrace) => void) | undefined;
 }
@@ -83,7 +113,13 @@ interface CachedSession {
   sessionId: string;
   modelId: string;
   systemHash: string;
-  turns: number;
+  fingerprint: string;
+  /** Process-local prompt count for rotation policy ONLY (never conflated with durable transcript count). */
+  promptsInSession: number;
+  /** Durable transcript turn count represented in this ACP session's history. */
+  acknowledgedTurns: number;
+  /** Optional durable attempt revision represented in this ACP session. */
+  acknowledgedRevision?: number | undefined;
   lastUsedAt: number;
 }
 
@@ -95,8 +131,12 @@ interface ActiveAcpTurn {
   firstThinkAt?: number;
   firstDeltaAt?: number;
   toolCalls: number;
+  activeToolCalls: Map<string, { name: string; label: string }>;
   stepTypes: Set<string>;
   onDelta?: ((delta: string) => void) | undefined;
+  onToolStatus?: ((ev: AcpToolStatusEvent) => void) | undefined;
+  onTextReset?: (() => void) | undefined;
+  toolStatusLabelFor?: ((name: string) => string) | undefined;
 }
 
 interface AcpUsage {
@@ -124,6 +164,48 @@ function makeAbortError(): Error {
   return err;
 }
 
+const ALLOWED_MYELIN_TOOLS = new Set([
+  "search_memory",
+  "get_unit_graph",
+  "read_thread",
+  "get_learning_snapshot",
+  "record_turn_assessment",
+  "adjust_rep",
+  "upsert_unit",
+  "link_prerequisite",
+  "note_habit",
+]);
+
+function normalizeToolName(raw: string): string {
+  return raw
+    .trim()
+    .replace(/^mcp_+myelin_+/i, "")
+    .replace(/^myelin[:./_-]+/i, "");
+}
+
+function isAllowedMyelinToolRequest(rawName: string): boolean {
+  const clean = rawName.trim();
+  if (!clean) return false;
+  if (/^mcp_+myelin_+/i.test(clean)) return true;
+  return ALLOWED_MYELIN_TOOLS.has(normalizeToolName(clean));
+}
+
+function buildCacheFingerprint(args: {
+  principalKey?: string | undefined;
+  modelId: string;
+  systemHash: string;
+  toolSchemaHash?: string | undefined;
+  bindingGeneration?: number | undefined;
+}): string {
+  return [
+    args.principalKey ?? "",
+    args.modelId,
+    args.systemHash,
+    args.toolSchemaHash ?? "",
+    String(args.bindingGeneration ?? 0),
+  ].join("|");
+}
+
 export class AgyAcpClient {
   private readonly binary: string | undefined;
   private readonly resourceDirs: string[];
@@ -131,6 +213,7 @@ export class AgyAcpClient {
   private readonly maxCachedSessions: number;
   private readonly maxTurnsPerSession: number;
   private readonly initTimeoutMs: number;
+  private readonly allowDangerousPermissions: boolean;
 
   private proc: ChildProcessWithoutNullStreams | null = null;
   private workDir: string | null = null;
@@ -153,6 +236,8 @@ export class AgyAcpClient {
     this.maxCachedSessions = opts.maxCachedSessions ?? 24;
     this.maxTurnsPerSession = opts.maxTurnsPerSession ?? 32;
     this.initTimeoutMs = opts.initTimeoutMs ?? 6_000;
+    this.allowDangerousPermissions =
+      opts.allowDangerousPermissions ?? process.env.MYELIN_ACP_SKIP_PERMISSIONS === "1";
   }
 
   /** True if `agy acp` previously failed to initialize as an ACP server (e.g. non-ACP fake binary in tests). */
@@ -162,18 +247,62 @@ export class AgyAcpClient {
 
   /**
    * Returns true if a warm stateful KV-cached session already exists for `sessionKey` matching
-   * `modelId`, `systemPrompt`, and (optionally) `expectedPriorTurns`, so the caller can send
-   * ONLY the new learner delta instead of re-sending full context & transcript.
+   * `modelId`, `systemPrompt`, cache compatibility fingerprint, and durable history cursor.
    */
-  isSessionWarm(sessionKey: string, modelId?: string, systemPrompt = "", expectedPriorTurns?: number): boolean {
+  isSessionWarm(
+    sessionKey: string,
+    modelId?: string,
+    systemPrompt = "",
+    expectedPriorTurns?: number,
+    compat?: {
+      principalKey?: string | undefined;
+      toolSchemaHash?: string | undefined;
+      bindingGeneration?: number | undefined;
+      expectedRevision?: number | undefined;
+    },
+  ): boolean {
     if (!this.proc || this.proc.killed || this.disposed) return false;
     const cached = this.sessions.get(sessionKey);
     if (!cached) return false;
-    if (cached.turns >= this.maxTurnsPerSession) return false;
-    if (modelId && cached.modelId !== modelId) return false;
-    if (cached.systemHash !== shortHash(systemPrompt)) return false;
-    if (expectedPriorTurns !== undefined && cached.turns !== expectedPriorTurns) return false;
+    if (cached.promptsInSession >= this.maxTurnsPerSession) return false;
+    const normModel = modelId && modelId !== "default" ? modelId : "";
+    if (normModel && cached.modelId !== normModel) return false;
+    const sysHash = shortHash(systemPrompt);
+    if (cached.systemHash !== sysHash) return false;
+    if (compat) {
+      const fp = buildCacheFingerprint({
+        principalKey: compat.principalKey,
+        modelId: normModel || cached.modelId,
+        systemHash: sysHash,
+        toolSchemaHash: compat.toolSchemaHash,
+        bindingGeneration: compat.bindingGeneration,
+      });
+      if (cached.fingerprint !== fp) return false;
+      if (
+        compat.expectedRevision !== undefined &&
+        cached.acknowledgedRevision !== undefined &&
+        cached.acknowledgedRevision !== compat.expectedRevision
+      ) {
+        return false;
+      }
+    }
+    if (expectedPriorTurns !== undefined && cached.acknowledgedTurns !== expectedPriorTurns) return false;
     return true;
+  }
+
+  /**
+   * Advances the durable acknowledged history cursor for a cached session AFTER application DB commit.
+   * Keeps process-local `promptsInSession` (rotation policy) strictly separate from transcript history.
+   */
+  acknowledgeSession(sessionKey: string, cursor: { turns?: number; revision?: number }): void {
+    const cached = this.sessions.get(sessionKey);
+    if (!cached) return;
+    if (typeof cursor.turns === "number" && Number.isFinite(cursor.turns)) {
+      cached.acknowledgedTurns = Math.max(0, Math.floor(cursor.turns));
+    }
+    if (typeof cursor.revision === "number" && Number.isFinite(cursor.revision)) {
+      cached.acknowledgedRevision = Math.max(0, Math.floor(cursor.revision));
+    }
   }
 
   /** Drops and closes a cached stateful session (e.g. after a drill rep passes or exploration is deleted). */
@@ -305,9 +434,11 @@ export class AgyAcpClient {
       "--app-data-dir",
       this.appDataDir,
       "--include-default-customizations=false",
-      "--dangerously-skip-permissions",
       "--disable-telemetry",
     ];
+    if (this.allowDangerousPermissions) {
+      args.push("--dangerously-skip-permissions");
+    }
     for (const dir of this.resourceDirs) args.push("--add-dir", dir);
 
     const child = spawn(bin, args, { cwd: workDir, stdio: ["pipe", "pipe", "pipe"] });
@@ -320,6 +451,15 @@ export class AgyAcpClient {
       childStderr = (childStderr + d).slice(-2000);
     });
 
+    const respondToAgentRequest = (id: number | string, result: unknown) => {
+      if (child.killed) return;
+      try {
+        child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, result }) + "\n");
+      } catch {
+        /* ignore write error on closing daemon */
+      }
+    };
+
     const rl = createInterface({ input: child.stdout, crlfDelay: Infinity });
     rl.on("line", (line) => {
       if (this.proc !== child) return;
@@ -327,14 +467,23 @@ export class AgyAcpClient {
       if (!trimmed || !trimmed.startsWith("{")) return;
       let msg: {
         jsonrpc?: string;
-        id?: number;
+        id?: number | string;
         method?: string;
         result?: unknown;
         error?: { code?: number; message?: string };
         params?: {
           sessionId?: string;
+          toolCall?: { toolCallId?: string; title?: string; kind?: string; name?: string };
+          options?: { optionId?: string; kind?: string; name?: string }[];
           update?: {
             sessionUpdate?: string;
+            toolCallId?: string;
+            id?: string;
+            title?: string;
+            name?: string;
+            toolName?: string;
+            status?: string;
+            rawOutput?: unknown;
             content?: { type?: string; text?: string };
             delta?: string;
             text?: string;
@@ -351,6 +500,49 @@ export class AgyAcpClient {
       if (msg.jsonrpc !== "2.0" && this.initializedAt === null) {
         this.unsupported = true;
         this.cleanupProcess(child, workDir, "ACP unsupported (non-JSON-RPC output)");
+        return;
+      }
+
+      // Agent-initiated JSON-RPC request (has BOTH id and method) — handle permission gates strictly!
+      if (msg.id !== undefined && typeof msg.method === "string") {
+        if (/permission/i.test(msg.method)) {
+          const toolName = String(
+            msg.params?.toolCall?.name ?? msg.params?.toolCall?.title ?? "",
+          );
+          const options = Array.isArray(msg.params?.options) ? msg.params!.options! : [];
+          if (isAllowedMyelinToolRequest(toolName)) {
+            const allowOpt =
+              options.find((o) => /allow_once|allow/i.test(String(o.kind ?? o.optionId ?? ""))) ??
+              options[0];
+            respondToAgentRequest(msg.id, {
+              outcome: allowOpt?.optionId
+                ? { outcome: "selected", optionId: allowOpt.optionId }
+                : { outcome: "selected", optionId: "allow_once" },
+            });
+          } else {
+            const rejectOpt = options.find((o) => /reject|deny|cancel/i.test(String(o.kind ?? o.optionId ?? "")));
+            respondToAgentRequest(msg.id, {
+              outcome: rejectOpt?.optionId
+                ? { outcome: "selected", optionId: rejectOpt.optionId }
+                : { outcome: "cancelled" },
+            });
+          }
+          return;
+        }
+        // Unknown agent-initiated method: respond with JSON-RPC method not found.
+        if (!child.killed) {
+          try {
+            child.stdin.write(
+              JSON.stringify({
+                jsonrpc: "2.0",
+                id: msg.id,
+                error: { code: -32601, message: `Unsupported client method: ${msg.method}` },
+              }) + "\n",
+            );
+          } catch {
+            /* ignore */
+          }
+        }
         return;
       }
 
@@ -376,8 +568,43 @@ export class AgyAcpClient {
         const kind = u.sessionUpdate;
         if (kind) {
           turn.stepTypes.add(kind);
-          if (/tool_call/i.test(kind)) {
-            if (kind === "tool_call") turn.toolCalls++;
+          if (kind === "tool_call") {
+            turn.toolCalls++;
+            const toolCallId = String(u.toolCallId ?? u.id ?? `tc-${turn.toolCalls}`);
+            const rawName = String(u.name ?? u.toolName ?? u.title ?? "tool");
+            const cleanName = normalizeToolName(rawName);
+            const label = turn.toolStatusLabelFor?.(cleanName) ?? "Checking learning notes…";
+            turn.activeToolCalls.set(toolCallId, { name: cleanName, label });
+            // Tool boundary invalidates any pre-tool prose already accumulated/streamed!
+            if (turn.text.length > 0) {
+              turn.text = "";
+              try {
+                turn.onTextReset?.();
+              } catch {
+                /* ignore subscriber errors */
+              }
+            }
+            try {
+              turn.onToolStatus?.({ toolCallId, name: cleanName, status: "running", label });
+            } catch {
+              /* ignore subscriber errors */
+            }
+          } else if (kind === "tool_call_update") {
+            const toolCallId = String(u.toolCallId ?? u.id ?? `tc-${turn.toolCalls}`);
+            const prev = turn.activeToolCalls.get(toolCallId);
+            const rawName = String(u.name ?? u.toolName ?? u.title ?? prev?.name ?? "tool");
+            const cleanName = normalizeToolName(rawName);
+            const label = prev?.label ?? turn.toolStatusLabelFor?.(cleanName) ?? "Checking learning notes…";
+            const st = String(u.status ?? "").toLowerCase();
+            if (st === "completed" || st === "failed" || st === "error" || st === "cancelled" || u.rawOutput !== undefined) {
+              const isErr = st === "failed" || st === "error" || st === "cancelled";
+              turn.activeToolCalls.delete(toolCallId);
+              try {
+                turn.onToolStatus?.({ toolCallId, name: cleanName, status: isErr ? "error" : "done", label });
+              } catch {
+                /* ignore subscriber errors */
+              }
+            }
           } else if (kind.includes("thought") && turn.firstThinkAt === undefined) {
             turn.firstThinkAt = now;
           }
@@ -440,10 +667,15 @@ export class AgyAcpClient {
     }
   }
 
-  private async openSession(proc: ChildProcessWithoutNullStreams, modelId?: string, systemPrompt?: string): Promise<string> {
+  private async openSession(
+    proc: ChildProcessWithoutNullStreams,
+    modelId?: string,
+    systemPrompt?: string,
+    mcpServers?: AcpMcpServerSpec[],
+  ): Promise<string> {
     const params: Record<string, unknown> = {
       cwd: this.workDir ?? safeTempBase(),
-      mcpServers: [],
+      mcpServers: mcpServers ?? [],
     };
     if (systemPrompt?.trim()) {
       params._meta = { antigravity: { systemPrompt: { append: systemPrompt.trim() } } };
@@ -478,25 +710,42 @@ export class AgyAcpClient {
       const modelId = opts.modelId && opts.modelId !== "default" ? opts.modelId : "";
       const sysPrompt = opts.systemPrompt ?? "";
       const sysHash = shortHash(sysPrompt);
+      const fingerprint = buildCacheFingerprint({
+        principalKey: opts.principalKey,
+        modelId,
+        systemHash: sysHash,
+        toolSchemaHash: opts.toolSchemaHash,
+        bindingGeneration: opts.bindingGeneration,
+      });
       const sessionKey = opts.sessionKey;
 
       let sessionId: string;
       let sessionReused = false;
-      let turnInSession = 1;
+      let promptCountInSession = 1;
+      let nextAcknowledgedTurns = (opts.expectedPriorTurns ?? 0) + 1;
       let cachedEntry: CachedSession | undefined;
 
       if (sessionKey) {
         const existing = this.sessions.get(sessionKey);
+        const matchesRevision =
+          opts.expectedRevision === undefined ||
+          existing?.acknowledgedRevision === undefined ||
+          existing.acknowledgedRevision === opts.expectedRevision;
+        const matchesTurns =
+          opts.expectedPriorTurns === undefined || existing?.acknowledgedTurns === opts.expectedPriorTurns;
         const matches =
           existing &&
-          existing.turns < this.maxTurnsPerSession &&
+          existing.promptsInSession < this.maxTurnsPerSession &&
           (!modelId || existing.modelId === modelId) &&
           existing.systemHash === sysHash &&
-          (opts.expectedPriorTurns === undefined || existing.turns === opts.expectedPriorTurns);
+          existing.fingerprint === fingerprint &&
+          matchesRevision &&
+          matchesTurns;
         if (matches && existing) {
           sessionId = existing.sessionId;
           sessionReused = true;
-          turnInSession = existing.turns + 1;
+          promptCountInSession = existing.promptsInSession + 1;
+          nextAcknowledgedTurns = existing.acknowledgedTurns + 1;
           cachedEntry = existing;
         } else {
           if (existing) {
@@ -504,18 +753,21 @@ export class AgyAcpClient {
             void this.sendSessionClose(existing.sessionId);
           }
           this.evictIfFull();
-          sessionId = await this.openSession(proc, modelId || undefined, sysPrompt);
+          sessionId = await this.openSession(proc, modelId || undefined, sysPrompt, opts.mcpServers);
           cachedEntry = {
             sessionId,
             modelId,
             systemHash: sysHash,
-            turns: 0,
+            fingerprint,
+            promptsInSession: 0,
+            acknowledgedTurns: opts.expectedPriorTurns ?? 0,
+            acknowledgedRevision: opts.expectedRevision,
             lastUsedAt: Date.now(),
           };
           this.sessions.set(sessionKey, cachedEntry);
         }
       } else {
-        sessionId = await this.openSession(proc, modelId || undefined, sysPrompt);
+        sessionId = await this.openSession(proc, modelId || undefined, sysPrompt, opts.mcpServers);
       }
 
       if (opts.signal?.aborted) {
@@ -545,8 +797,12 @@ export class AgyAcpClient {
         text: "",
         writtenAt,
         toolCalls: 0,
+        activeToolCalls: new Map(),
         stepTypes: new Set<string>(),
         onDelta: opts.onDelta,
+        onToolStatus: opts.onToolStatus,
+        onTextReset: opts.onTextReset,
+        toolStatusLabelFor: opts.toolStatusLabelFor,
       };
       this.activeTurns.set(sessionId, turn);
 
@@ -578,7 +834,8 @@ export class AgyAcpClient {
 
         const now = Date.now();
         if (cachedEntry) {
-          cachedEntry.turns = turnInSession;
+          cachedEntry.promptsInSession = promptCountInSession;
+          cachedEntry.acknowledgedTurns = nextAcknowledgedTurns;
           cachedEntry.lastUsedAt = now;
         }
 
@@ -599,7 +856,7 @@ export class AgyAcpClient {
             spawn_ms: wasCold ? readyWaitMs : 0,
             init_ms: wasCold ? this.bootInitMs || readyWaitMs : undefined,
             session_reused: sessionReused,
-            turn_in_proc: turnInSession,
+            turn_in_proc: promptCountInSession,
             queue_wait_ms: queueWaitMs,
             first_event_ms: firstEventMs,
             thinking_ms: thinkingMs,
