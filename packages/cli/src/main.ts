@@ -1,7 +1,20 @@
 #!/usr/bin/env node
 import { parseArgs } from "node:util";
-import { DEFAULT_PORT, importStudyModeFile, invite, loadEnv, memoryReport, metricsReport, perfReport, up } from "./commands.js";
+import {
+  DEFAULT_PORT,
+  importStudyModeFile,
+  invite,
+  issueAgentTokenCommand,
+  listAgentTokensCommand,
+  loadEnv,
+  memoryReport,
+  metricsReport,
+  perfReport,
+  revokeAgentTokenCommand,
+  up,
+} from "./commands.js";
 import { deploy, onHost } from "./deploy.js";
+import { runMcpStdioBridge } from "./mcp.js";
 
 const HELP = `myelin <command>
 
@@ -12,6 +25,12 @@ const HELP = `myelin <command>
                                  the domain (by default the host's name), which must point at it
   invite <name> [--url URL] [--data DIR]
                                  Make a user, or a new device link for one, and print a one-time link
+  token issue [user] [--label NAME] [--write-file PATH] [--data DIR]
+                                 Issue a dedicated hashed MCP agent token (read-only by default)
+  token list [user] [--data DIR] List issued MCP agent tokens
+  token revoke <id> [--data DIR] Revoke an MCP agent token immediately
+  mcp [--url URL] [--token-file PATH]
+                                 Run the stdio-to-HTTP MCP bridge for T3 Code, Claude Code, or Codex
   import study-mode <path> [--user NAME] [--data DIR]
                                  Import a study-mode memory.jsonl
   metrics [name] [--data DIR]    Use after a week, predicted against actual recall, and active time
@@ -43,6 +62,9 @@ async function main(argv: string[]): Promise<number> {
       domain: { type: "string" },
       on: { type: "string" },
       last: { type: "string" },
+      label: { type: "string" },
+      "token-file": { type: "string" },
+      "write-file": { type: "string" },
       help: { type: "boolean", short: "h" },
     },
   });
@@ -104,6 +126,50 @@ async function main(argv: string[]): Promise<number> {
       const r = memoryReport({ data: values.data, user: rest.join(" ") || values.user, last: last && Number.isFinite(last) ? last : undefined });
       console.log(r.text);
       return 0;
+    }
+    case "token": {
+      const [sub, ...args] = rest;
+      if (sub === "issue") {
+        const res = issueAgentTokenCommand({
+          data: values.data,
+          user: args.join(" ") || values.user,
+          label: values.label,
+          writeFile: values["write-file"],
+        });
+        if (res.writtenTo) {
+          console.log(`Issued MCP agent token ${res.record.id} for ${res.user.name} (${res.record.label}) -> ${res.writtenTo} (0600)`);
+        } else {
+          console.log(`Issued MCP agent token ${res.record.id} for ${res.user.name} (${res.record.label}):`);
+          console.log(res.token);
+        }
+        return 0;
+      }
+      if (sub === "list") {
+        const { tokens } = listAgentTokensCommand({ data: values.data, user: args.join(" ") || values.user });
+        if (tokens.length === 0) {
+          console.log("No MCP agent tokens issued yet.");
+          return 0;
+        }
+        for (const t of tokens) {
+          const status = t.revoked_at ? "revoked" : "active";
+          console.log(`${t.id}  ${status.padEnd(7)}  ${t.user_name}  ${t.label}  grants=${t.grants.join(",")}`);
+        }
+        return 0;
+      }
+      if (sub === "revoke") {
+        const id = args[0];
+        if (!id) throw new Error("usage: myelin token revoke <token-id>");
+        const ok = revokeAgentTokenCommand(id, { data: values.data });
+        console.log(ok ? `Revoked token ${id}.` : `Token ${id} not found or already revoked.`);
+        return ok ? 0 : 1;
+      }
+      throw new Error("usage: myelin token <issue|list|revoke> ...");
+    }
+    case "mcp": {
+      return runMcpStdioBridge({
+        url: values.url,
+        tokenFile: values["token-file"],
+      });
     }
     default:
       console.error(`unknown command ${command}\n\n${HELP}`);

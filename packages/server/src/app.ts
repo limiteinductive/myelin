@@ -31,7 +31,9 @@ import { streamSSE } from "hono/streaming";
 import { FileError, type Files } from "./files.js";
 import { FrontierStore, type Frontier } from "./frontiers.js";
 import { FastJudge, PROMPT_POLICY_VERSION, type ClarifyHelpLevel, type JudgeStreamCallbacks } from "./judge.js";
-import type { MyelinToolRegistry } from "./agent/registry.js";
+import { MyelinToolRegistry } from "./agent/registry.js";
+import { createExternalMcpAuthenticator } from "./mcp/auth.js";
+import { handleMcpWebRequest } from "./mcp/server.js";
 import { formatServerTiming, PerfLog, type PerfOp, type PerfRecord } from "./perf.js";
 import { RegistryError, type Device, type Registry, type User } from "./registry.js";
 import {
@@ -455,8 +457,10 @@ export function missingPhoto(e: { type?: unknown; payload?: unknown }, kept: (id
 
 const isHttps = (c: Context) => (c.req.header("x-forwarded-proto") ?? new URL(c.req.url).protocol.replace(":", "")) === "https";
 
-export function createApp({ registry, stores, webRoot, tutors, sandbox, keys, files, rwkv, judge = new FastJudge(), perf, dataDir }: AppOptions): Hono<Env> {
+export function createApp({ registry, stores, webRoot, tutors, sandbox, keys, files, rwkv, judge = new FastJudge(), perf, dataDir, toolRegistry }: AppOptions): Hono<Env> {
   const app = new Hono<Env>();
+  const mcpRegistry = toolRegistry ?? new MyelinToolRegistry(stores, rwkv);
+  const externalMcpAuth = createExternalMcpAuthenticator(registry);
   const perfLog = perf ?? (dataDir ? new PerfLog(join(dataDir, "perf.jsonl")) : undefined);
   const frontiers = new FrontierStore(dataDir ? join(dataDir, "frontiers.json") : undefined);
   const dreamingUsers = new Set<string>();
@@ -759,6 +763,15 @@ export function createApp({ registry, stores, webRoot, tutors, sandbox, keys, fi
     c.header("X-Content-Type-Options", "nosniff");
   });
 
+  // External HTTP MCP endpoint (Streamable HTTP over Bearer agent tokens — NEVER accepts browser cookies).
+  app.all("/mcp", (c) =>
+    handleMcpWebRequest(c.req.raw, {
+      registry: mcpRegistry,
+      authenticate: externalMcpAuth,
+      requireLoopbackHost: false,
+    }),
+  );
+
   // Writes must come from this origin as JSON. With a SameSite=Strict cookie this rules out CSRF.
   app.use("/api/*", async (c, next) => {
     if (c.req.method !== "GET") {
@@ -802,6 +815,31 @@ export function createApp({ registry, stores, webRoot, tutors, sandbox, keys, fi
     const store = stores.get(user.id);
     store.catchUp();
     return c.json({ user: { id: user.id, name: user.name }, device_id: device.id, head: store.head, needs_key: needsKey(user.id) });
+  });
+
+  // External MCP agent credential management (scoped strictly to the signed-in learner).
+  app.get("/api/agent-tokens", (c) => {
+    const { user } = c.get("session");
+    return c.json({ tokens: registry.listAgentTokens(user.id) });
+  });
+
+  app.post("/api/agent-tokens", async (c) => {
+    const { user } = c.get("session");
+    const body = (await c.req.json().catch(() => null)) as { label?: string; grants?: string[] } | null;
+    const label = typeof body?.label === "string" && body.label.trim() ? body.label.trim() : "external-agent";
+    const allowedGrants = new Set(["read:memory", "read:graph", "read:thread", "read:snapshot", "unit:upsert", "graph:link", "habit:note"]);
+    const requestedGrants = Array.isArray(body?.grants)
+      ? body.grants.filter((g): g is string => typeof g === "string" && allowedGrants.has(g))
+      : undefined;
+    const issued = registry.issueAgentToken(user.id, label, requestedGrants && requestedGrants.length > 0 ? requestedGrants : undefined);
+    return c.json({ token: issued.token, record: issued.record });
+  });
+
+  app.delete("/api/agent-tokens/:id", (c) => {
+    const { user } = c.get("session");
+    const ok = registry.revokeAgentToken(c.req.param("id"), user.id);
+    if (!ok) return c.json({ error: "token not found" }, 404);
+    return c.json({ ok: true });
   });
 
   // A friend's own model key, pasted once. It is checked with the provider, kept on the server and

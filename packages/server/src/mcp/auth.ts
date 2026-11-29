@@ -1,6 +1,7 @@
 // Bearer authentication & origin/host validation for internal loopback MCP and external /mcp.
 import type { AgentPrincipal, SessionBinding, TurnLease } from "../agent/contracts.js";
 import { createExternalTurnLease, type AgentSessionManager } from "../agent/context.js";
+import type { Registry } from "../registry.js";
 
 export interface McpAuthContext {
   principal: AgentPrincipal;
@@ -55,6 +56,27 @@ export function createInternalMcpAuthenticator(sessions: AgentSessionManager): M
       principal: binding.principal,
       lease,
       binding,
+    };
+  };
+}
+
+/**
+ * Authenticates external HTTP `/mcp` clients (Claude Code, Codex, T3 Code, `myelin mcp`)
+ * exclusively via dedicated hashed agent bearer tokens in `Registry` (never browser cookies).
+ */
+export function createExternalMcpAuthenticator(registry: Registry): McpAuthenticator {
+  return (token: string, signal?: AbortSignal): McpAuthContext | null => {
+    const auth = registry.authenticateAgentToken(token);
+    if (!auth) return null;
+    const principal: AgentPrincipal = {
+      userId: auth.user.id,
+      clientId: auth.record.id,
+      profile: "external_agent",
+      grants: auth.record.grants,
+    };
+    return {
+      principal,
+      lease: createExternalTurnLease(principal, Date.now(), signal),
     };
   };
 }

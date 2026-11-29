@@ -1,10 +1,10 @@
 // What each `myelin` command does, separate from argument parsing so tests can call it directly.
-import { existsSync, readFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { ACTIVITIES, importStudyMode, metrics, type Metrics } from "@myelin/core";
-import { hostModel, keyEnvFor, ModelKeys, providerName, readPerfRecords, Registry, Stores, startServer, summarizePerf, type RunningServer, type SandboxOptions, type TutorOptions, type User } from "@myelin/server";
+import { hostModel, keyEnvFor, ModelKeys, providerName, readPerfRecords, Registry, Stores, startServer, summarizePerf, type AgentTokenRecord, type RunningServer, type SandboxOptions, type TutorOptions, type User } from "@myelin/server";
 
 export const DEFAULT_PORT = 4317;
 
@@ -306,4 +306,55 @@ export function formatMetrics(name: string, m: Metrics): string {
   const width = head.map((h, i) => Math.max(h.length, ...rows.map((r) => r[i]!.length)));
   for (const r of [head, ...rows]) out.push(r.map((c, i) => (i === 0 ? c.padEnd(width[i]!) : c.padStart(width[i]!))).join("  "));
   return out.join("\n");
+}
+
+export function issueAgentTokenCommand(opts: {
+  data?: string;
+  user?: string;
+  label?: string;
+  writeFile?: string;
+}): { user: User; token: string; record: AgentTokenRecord; writtenTo?: string } {
+  const dir = dataDir(opts.data);
+  const registry = new Registry(dir);
+  try {
+    const users = registry.users();
+    const user = opts.user ? registry.userByName(opts.user) : users.length === 1 ? users[0] : undefined;
+    if (!user) throw new Error(opts.user ? `no user named ${opts.user}` : `say which user (${users.map((u) => u.name).join(", ") || "none yet"})`);
+    const { token, record } = registry.issueAgentToken(user.id, opts.label || "external-agent");
+    if (opts.writeFile) {
+      mkdirSync(dirname(opts.writeFile), { recursive: true });
+      writeFileSync(opts.writeFile, `${token}\n`, { encoding: "utf8", mode: 0o600 });
+      chmodSync(opts.writeFile, 0o600);
+      return { user, token, record, writtenTo: opts.writeFile };
+    }
+    return { user, token, record };
+  } finally {
+    registry.close();
+  }
+}
+
+export function listAgentTokensCommand(opts: { data?: string; user?: string } = {}): { tokens: (AgentTokenRecord & { user_name: string })[] } {
+  const dir = dataDir(opts.data);
+  const registry = new Registry(dir);
+  try {
+    const usersById = new Map(registry.users().map((u) => [u.id, u.name]));
+    const targetUser = opts.user ? registry.userByName(opts.user) : undefined;
+    if (opts.user && !targetUser) throw new Error(`no user named ${opts.user}`);
+    const list = registry.listAgentTokens(targetUser?.id);
+    return {
+      tokens: list.map((t) => ({ ...t, user_name: usersById.get(t.user_id) ?? t.user_id })),
+    };
+  } finally {
+    registry.close();
+  }
+}
+
+export function revokeAgentTokenCommand(tokenId: string, opts: { data?: string } = {}): boolean {
+  const dir = dataDir(opts.data);
+  const registry = new Registry(dir);
+  try {
+    return registry.revokeAgentToken(tokenId);
+  } finally {
+    registry.close();
+  }
 }

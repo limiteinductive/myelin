@@ -18,6 +18,23 @@ export interface Device {
   user_id: string;
 }
 
+export interface AgentTokenRecord {
+  id: string;
+  user_id: string;
+  label: string;
+  grants: string[];
+  created_at: number;
+  last_used_at: number | null;
+  revoked_at: number | null;
+}
+
+export const DEFAULT_EXTERNAL_AGENT_GRANTS: readonly string[] = [
+  "read:memory",
+  "read:graph",
+  "read:thread",
+  "read:snapshot",
+];
+
 export const LINK_TTL_MS = 7 * 24 * 3_600_000;
 
 const hash = (token: string) => createHash("sha256").update(token).digest("hex");
@@ -53,6 +70,17 @@ export class Registry {
         user_id TEXT NOT NULL REFERENCES users(id), provider TEXT NOT NULL, api_key TEXT NOT NULL,
         set_at INTEGER NOT NULL, PRIMARY KEY (user_id, provider)
       );
+      CREATE TABLE IF NOT EXISTS agent_tokens (
+        id TEXT PRIMARY KEY,
+        token_hash TEXT NOT NULL UNIQUE,
+        user_id TEXT NOT NULL REFERENCES users(id),
+        label TEXT NOT NULL,
+        grants_json TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        last_used_at INTEGER,
+        revoked_at INTEGER
+      );
+      CREATE INDEX IF NOT EXISTS agent_tokens_user_idx ON agent_tokens(user_id);
     `);
   }
 
@@ -132,5 +160,84 @@ export class Registry {
     this.db
       .prepare("INSERT INTO model_keys (user_id, provider, api_key, set_at) VALUES (?, ?, ?, ?) ON CONFLICT (user_id, provider) DO UPDATE SET api_key = excluded.api_key, set_at = excluded.set_at")
       .run(userId, provider, apiKey, now);
+  }
+
+  // --- Dedicated hashed credentials for external MCP agents (never browser cookies) ---
+
+  private parseAgentTokenRow(r: Record<string, unknown>): AgentTokenRecord {
+    return {
+      id: String(r.id),
+      user_id: String(r.user_id),
+      label: String(r.label ?? "agent"),
+      grants: JSON.parse(String(r.grants_json || "[]")) as string[],
+      created_at: Number(r.created_at ?? 0),
+      last_used_at: typeof r.last_used_at === "number" ? r.last_used_at : null,
+      revoked_at: typeof r.revoked_at === "number" ? r.revoked_at : null,
+    };
+  }
+
+  issueAgentToken(
+    userId: string,
+    label = "external-agent",
+    grants: readonly string[] = DEFAULT_EXTERNAL_AGENT_GRANTS,
+    now = Date.now(),
+  ): { token: string; record: AgentTokenRecord } {
+    if (!this.user(userId)) throw new RegistryError(`no user ${userId}`);
+    const cleanLabel = label.trim().slice(0, 80) || "external-agent";
+    const cleanGrants = [...new Set(grants.map((g) => g.trim()).filter(Boolean))];
+    const id = shortId("agt");
+    const rawToken = `myl_agt_${token()}`;
+    this.db
+      .prepare(
+        `INSERT INTO agent_tokens (id, token_hash, user_id, label, grants_json, created_at, last_used_at, revoked_at)
+         VALUES (?, ?, ?, ?, ?, ?, NULL, NULL)`,
+      )
+      .run(id, hash(rawToken), userId, cleanLabel, JSON.stringify(cleanGrants), now);
+    return {
+      token: rawToken,
+      record: {
+        id,
+        user_id: userId,
+        label: cleanLabel,
+        grants: cleanGrants,
+        created_at: now,
+        last_used_at: null,
+        revoked_at: null,
+      },
+    };
+  }
+
+  authenticateAgentToken(rawToken: string, now = Date.now()): { user: User; record: AgentTokenRecord } | null {
+    if (!rawToken || !rawToken.startsWith("myl_agt_")) return null;
+    const row = this.db
+      .prepare("SELECT * FROM agent_tokens WHERE token_hash = ? AND revoked_at IS NULL")
+      .get(hash(rawToken)) as Record<string, unknown> | undefined;
+    if (!row) return null;
+    const record = this.parseAgentTokenRow(row);
+    const user = this.user(record.user_id);
+    if (!user) return null;
+    if (record.last_used_at === null || now - record.last_used_at > 60_000) {
+      this.db.prepare("UPDATE agent_tokens SET last_used_at = ? WHERE id = ?").run(now, record.id);
+      record.last_used_at = now;
+    }
+    return { user, record };
+  }
+
+  listAgentTokens(userId?: string): AgentTokenRecord[] {
+    const rows = userId
+      ? (this.db.prepare("SELECT * FROM agent_tokens WHERE user_id = ? ORDER BY created_at DESC").all(userId) as unknown as Record<string, unknown>[])
+      : (this.db.prepare("SELECT * FROM agent_tokens ORDER BY created_at DESC").all() as unknown as Record<string, unknown>[]);
+    return rows.map((r) => this.parseAgentTokenRow(r));
+  }
+
+  revokeAgentToken(tokenId: string, userId?: string, now = Date.now()): boolean {
+    const info = userId
+      ? this.db
+          .prepare("UPDATE agent_tokens SET revoked_at = ? WHERE id = ? AND user_id = ? AND revoked_at IS NULL")
+          .run(now, tokenId, userId)
+      : this.db
+          .prepare("UPDATE agent_tokens SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL")
+          .run(now, tokenId);
+    return Number(info.changes ?? 0) > 0;
   }
 }
