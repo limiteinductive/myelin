@@ -61,6 +61,24 @@ export interface GateNextStage {
   gate_summary: GateSummary;
 }
 
+export interface StoredTurnDto {
+  id?: string;
+  revision?: number;
+  user: string;
+  coach: string;
+  kind?: "clarify" | "starter";
+  question?: string;
+  failed?: boolean;
+  annotations?: InlineAnnotation[];
+  added?: AddedUnit[];
+  rep_fix_applied?: {
+    changes: string[];
+    grade?: Grade;
+    next_in_ms?: number | null;
+    reworded_unit?: string | null;
+  };
+}
+
 export interface ActiveAttempt {
   attempt_id: string;
   unit_id: string;
@@ -70,9 +88,25 @@ export interface ActiveAttempt {
   starter?: string | null;
   mcq?: { role?: McqRole; choices: McqChoice[] };
   gate_summary?: GateSummary | null;
-  turns: { user: string; coach: string; kind?: "clarify" | "starter"; failed?: boolean; annotations?: InlineAnnotation[]; added?: AddedUnit[] }[];
+  turns: StoredTurnDto[];
+  revision?: number;
   assistance_count: number;
   active_ms: number | null;
+  updated_at: number;
+}
+
+export interface RecentAttempt {
+  attempt_id: string;
+  unit_id: string;
+  depth: Depth;
+  prompt: string;
+  status: "passed" | "abandoned" | "active";
+  grade: Grade | null;
+  revision: number;
+  turns: StoredTurnDto[];
+  post_turns: StoredTurnDto[];
+  result: CheckDrillResponse | null;
+  promoted_exploration_id: string | null;
   updated_at: number;
 }
 
@@ -85,6 +119,7 @@ export interface DrillQueueResponse {
   earliest_next_in_ms?: number | null;
   active_ids?: string[];
   active_attempts?: ActiveAttempt[];
+  recent_attempts?: RecentAttempt[];
   items: QueueUnit[];
 }
 
@@ -110,6 +145,9 @@ export interface ExploreResponse {
   message: string;
   question?: string;
   added_units: AddedUnit[];
+  attempt_id?: string;
+  revision?: number;
+  post_turn_id?: string;
   demonstrated_cruxes?: number[];
   frontier?: Frontier;
   exploration?: { id: string; title: string };
@@ -160,6 +198,7 @@ export interface CheckDrillResponse {
   tier: "system1" | "system2" | "fallback";
   failed?: boolean;
   attempt_id?: string;
+  revision?: number;
   annotations?: InlineAnnotation[];
   habit_observed?: string | null;
   added_units?: AddedUnit[];
@@ -526,6 +565,24 @@ export function saveExploration(payload: {
     headers: { "content-type": "application/json" },
     body: JSON.stringify(payload),
   });
+}
+
+export function fetchDrillAttempt(attemptId: string, signal?: AbortSignal): Promise<{ attempt: RecentAttempt }> {
+  return req<{ attempt: RecentAttempt }>(`/api/drill/attempts/${encodeURIComponent(attemptId)}`, signal ? { signal } : undefined);
+}
+
+export function promoteDrillAttempt(
+  attemptId: string,
+  payload?: { title?: string },
+): Promise<{ exploration: SavedExploration; already_promoted: boolean; attempt_id: string; revision: number }> {
+  return req<{ exploration: SavedExploration; already_promoted: boolean; attempt_id: string; revision: number }>(
+    `/api/drill/attempts/${encodeURIComponent(attemptId)}/promote`,
+    {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(payload ?? {}),
+    },
+  );
 }
 
 export function archiveExploration(id: string): Promise<{ ok: boolean; id: string }> {

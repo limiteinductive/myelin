@@ -1,6 +1,6 @@
 // The events API: sign-in with one-time links, append and read events, and a Server-Sent Events
 // stream that keeps every open device in step.
-import { randomInt } from "node:crypto";
+import { createHash, randomInt } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { serveStatic } from "@hono/node-server/serve-static";
@@ -53,7 +53,9 @@ import {
   type Appended,
   type BriefingRecord,
   type DreamLogRecord,
+  type DrillAttemptRecord,
   type ExplorationRecord,
+  type StoredAttemptTurn,
   type StoredDrillExercise,
   type StoredMcqAttempt,
   type StoredMcqChoice,
@@ -243,7 +245,7 @@ export function buildSituationalContextPacket(args: {
   );
 
   if (args.includeReferenceTarget !== false) {
-    const refLines: string[] = [`Target unit: ${unit.text}`];
+    const refLines: string[] = [`Target unit (unit:${unit.id}): ${unit.text}`];
     if (args.expectedCrux?.trim()) {
       refLines.push(`Expected crux (grade strictly against this): ${args.expectedCrux.trim()}`);
     }
@@ -271,14 +273,18 @@ export function buildSituationalContextPacket(args: {
 
     const pastAttempts = store
       .listUnitAttempts(unit.id, 4)
-      .filter((a) => a.attempt_id !== args.excludeAttemptId && (a.first_attempt.trim() || a.turns.length > 0))
+      .filter((a) => a.attempt_id !== args.excludeAttemptId && (a.first_attempt.trim() || a.turns.length > 0 || (a.post_turns?.length ?? 0) > 0))
       .slice(0, 2);
     if (pastAttempts.length > 0) {
       const attLines = pastAttempts.map((a) => {
         const age = fmtShortAge(now - a.updated_at);
         const snippet = (a.first_attempt || a.turns[0]?.user || "").replace(/\s+/g, " ").trim().slice(0, 140);
         const lastCoach = a.turns.filter((t) => !t.failed && t.coach.trim()).at(-1)?.coach.replace(/\s+/g, " ").trim().slice(0, 140);
-        return `  - ${age} (${a.grade ?? a.status}, ${a.assistance_count} assists): learner="${snippet}"${lastCoach ? ` → coach="${lastCoach}"` : ""}`;
+        const lastPost = (a.post_turns ?? []).filter((t) => !t.failed && t.user.trim()).at(-1);
+        const postSnippet = lastPost
+          ? ` | post-rep="${lastPost.user.replace(/\s+/g, " ").trim().slice(0, 120)}"`
+          : "";
+        return `  - [attempt:${a.attempt_id}] ${age} (${a.grade ?? a.status}, ${a.assistance_count} assists): learner="${snippet}"${lastCoach ? ` → coach="${lastCoach}"` : ""}${postSnippet}`;
       });
       refLines.push(`Recent attempts on this unit:\n${attLines.join("\n")}`);
     }
@@ -287,7 +293,7 @@ export function buildSituationalContextPacket(args: {
     if (origin) {
       const age = fmtShortAge(now - origin.created_at);
       const excerpt = [origin.user_excerpt, origin.last_user_excerpt].filter(Boolean).join(" … ").slice(0, 280);
-      refLines.push(`Source exploration "${origin.title}" (${age}, ${origin.turns_count} turns)${excerpt ? `: ${excerpt}` : ""}`);
+      refLines.push(`Source exploration "${origin.title}" [exploration:${origin.exploration_id}] (${age}, ${origin.turns_count} turns)${excerpt ? `: ${excerpt}` : ""}`);
     }
 
     sections.push(`<reference_target hidden_from_learner="true">\n${refLines.join("\n")}\n</reference_target>`);
@@ -305,7 +311,8 @@ export function buildSituationalContextPacket(args: {
       const label = (uRec?.text ?? a.prompt).replace(/\s+/g, " ").trim().slice(0, 110);
       const outcome = a.grade ? `grade=${a.grade}` : a.status;
       const assist = a.assistance_count > 0 ? `, ${a.assistance_count}a` : "";
-      return `- ${age} [${outcome}${assist}] ${label}`;
+      const postNote = (a.post_turns?.length ?? 0) > 0 ? `, ${a.post_turns!.length} post-rep` : "";
+      return `- [attempt:${a.attempt_id} unit:${a.unit_id}] ${age} [${outcome}${assist}${postNote}] ${label}`;
     });
     sections.push(`<sitting_trajectory window="last_3h">\n${trajLines.join("\n")}\n</sitting_trajectory>`);
   }
@@ -498,11 +505,33 @@ export function createApp({ registry, stores, webRoot, tutors, sandbox, keys, fi
     }
 
     const pendingCount = countMeaningfulEventsSince(store, fromSeq);
+    const dreamCheckpoint = store.getConsumerCheckpoint("dream") ?? 0;
+    const dreamWatermark = store.latestLearningChangeSeq();
+    const pendingChanges = store
+      .listLearningChanges(dreamCheckpoint, 500)
+      .filter((ch) => ch.reason !== "memory.dream" && ch.reason !== "attempt.abandoned");
+    const postRepChangeCount = pendingChanges.filter((ch) => ch.reason === "attempt.post_turn").length;
+    const meaningfulChangeCount = pendingChanges.filter(
+      (ch) =>
+        ch.reason === "attempt.post_turn" ||
+        ch.reason === "exploration.saved" ||
+        ch.reason === "unit.probed" ||
+        ch.reason === "unit.found" ||
+        ch.reason === "unit.reworded" ||
+        ch.reason === "unit.observed" ||
+        ch.reason === "memory.learner",
+    ).length;
     const recentExplorations = store
       .listExplorations(true)
-      .filter((e) => (opts.force ? true : e.updated_at >= sinceAt))
+      .filter((e) => (opts.force ? true : e.updated_at > sinceAt))
       .slice(0, 6);
-    if (!opts.force && pendingCount < AUTO_DREAM_MIN_EVENTS && recentExplorations.length === 0) {
+    if (
+      !opts.force &&
+      pendingCount < AUTO_DREAM_MIN_EVENTS &&
+      meaningfulChangeCount < AUTO_DREAM_MIN_EVENTS &&
+      postRepChangeCount < 2 &&
+      recentExplorations.length === 0
+    ) {
       return {
         memory: existing ?? {
           key: "learner",
@@ -544,7 +573,10 @@ export function createApp({ registry, stores, webRoot, tutors, sandbox, keys, fi
         unitText: state.units[a.unit_id]?.text ?? a.prompt,
         grade: a.grade,
         status: a.status,
-        turns: a.turns.map((t) => ({ user: t.user, coach: t.coach })),
+        turns: a.turns.filter((t) => !t.failed).map((t) => ({ user: t.user, coach: t.coach })),
+        ...(a.post_turns && a.post_turns.length > 0
+          ? { postTurns: a.post_turns.filter((t) => !t.failed).map((t) => ({ user: t.user, coach: t.coach })) }
+          : {}),
       }));
 
       const recentEvents = store.read(opts.force ? Math.max(0, toSeq - 400) : fromSeq, 400);
@@ -682,8 +714,6 @@ export function createApp({ registry, stores, webRoot, tutors, sandbox, keys, fi
         updated_at: now,
         updated_by: "dream",
       };
-      store.saveAgentMemory(updated);
-
       const log: DreamLogRecord = {
         id: uuidv7(now),
         from_seq: fromSeq,
@@ -693,7 +723,11 @@ export function createApp({ registry, stores, webRoot, tutors, sandbox, keys, fi
         graduated: dreamed.graduated,
         created_at: now,
       };
-      store.addDreamLog(log);
+      store.runInTransaction(() => {
+        store.saveAgentMemory(updated);
+        store.addDreamLog(log);
+        store.setConsumerCheckpoint("dream", dreamWatermark, now);
+      });
       return { memory: updated, log };
     } finally {
       dreamingUsers.delete(userId);
@@ -2170,11 +2204,26 @@ export function createApp({ registry, stores, webRoot, tutors, sandbox, keys, fi
                 }
               : {}),
           turns: a.turns,
+          revision: a.revision ?? 0,
           assistance_count: a.assistance_count,
           active_ms: a.active_ms,
           updated_at: a.updated_at,
         };
       }),
+      recent_attempts: store.listRecentCompletedAttempts(16, now - 7 * 86_400_000).map((a) => ({
+        attempt_id: a.attempt_id,
+        unit_id: a.unit_id,
+        depth: a.depth,
+        prompt: a.prompt,
+        status: a.status,
+        grade: a.grade,
+        revision: a.revision ?? 0,
+        turns: a.turns,
+        post_turns: a.post_turns ?? [],
+        result: a.result,
+        promoted_exploration_id: a.promoted_exploration_id ?? null,
+        updated_at: a.updated_at,
+      })),
       items,
     });
   });
@@ -2474,17 +2523,21 @@ export function createApp({ registry, stores, webRoot, tutors, sandbox, keys, fi
           excludeAttemptId: postAttemptId,
         });
         const storedAttemptTurns = (postAttempt?.turns ?? []).filter((t) => !t.failed);
-        const priorPostTurnsCount = Array.isArray(body?.prior_post_turns) ? body.prior_post_turns.length : 0;
+        const storedPostTurns = (postAttempt?.post_turns ?? []).filter((t) => !t.failed);
+        const priorPostSource =
+          storedPostTurns.length > 0
+            ? storedPostTurns
+            : Array.isArray(body?.prior_post_turns)
+              ? body.prior_post_turns
+              : [];
         const priorLines: string[] = [];
         for (const t of storedAttemptTurns) {
           if (t.user.trim()) priorLines.push(`Learner: ${t.user.trim()}`);
           if (t.coach.trim()) priorLines.push(`Coach: ${t.coach.trim()}`);
         }
-        if (Array.isArray(body?.prior_post_turns)) {
-          for (const pt of body.prior_post_turns) {
-            if (typeof pt?.user === "string" && pt.user.trim()) priorLines.push(`Learner: ${pt.user.trim()}`);
-            if (typeof pt?.coach === "string" && pt.coach.trim()) priorLines.push(`Coach: ${pt.coach.trim()}`);
-          }
+        for (const pt of priorPostSource) {
+          if (typeof pt?.user === "string" && pt.user.trim()) priorLines.push(`Learner: ${pt.user.trim()}`);
+          if (typeof pt?.coach === "string" && pt.coach.trim()) priorLines.push(`Coach: ${pt.coach.trim()}`);
         }
         if (priorLines.length === 0 && turns.length > 0) {
           for (const t of turns) priorLines.push(`${t.role === "user" ? "Learner" : "Coach"}: ${t.text}`);
@@ -2492,7 +2545,7 @@ export function createApp({ registry, stores, webRoot, tutors, sandbox, keys, fi
         res = await judge.postRepFollowUp(
           {
             sessionKey: `attempt:${user.id}:${postAttemptId}`,
-            expectedPriorTurns: storedAttemptTurns.length + priorPostTurnsCount,
+            expectedPriorTurns: storedAttemptTurns.length + storedPostTurns.length,
             situationalContext: postSituational,
             priorExchange: priorLines.join("\n"),
             reply: body?.reply?.trim() || initial,
@@ -2536,19 +2589,76 @@ export function createApp({ registry, stores, webRoot, tutors, sandbox, keys, fi
         return { message: "", added_units: [] };
       }
 
-      // Apply any self-healing rep fixes when the learner gave meta-feedback on a completed drill.
+      // Apply any self-healing rep fixes + durable post_turns persistence atomically.
       let rep_fix_applied:
         | { changes: string[]; grade?: Grade; next_in_ms?: number | null; reworded_unit?: string | null }
         | undefined;
-      if (repUnit && res.rep_fix && !res.failed) {
-        const fixNow = Date.now();
-        const changes: string[] = [];
-        const originalUnitText = repUnit.text;
-        let effectiveText = originalUnitText;
-        let appliedGrade: Grade | undefined;
-        let nextInMs: number | null | undefined;
+      const now = Date.now();
+      const userText = (body?.reply?.trim() || initial || "(sketch)").trim();
+      let persistedAttemptRevision: number | undefined;
+      let persistedPostTurnId: string | undefined;
+      const fixNow = now;
+      const originalUnitText = repUnit?.text ?? "";
+      let effectiveText = originalUnitText;
+      let appliedGrade: Grade | undefined;
+      let nextInMs: number | null | undefined;
+      const changes: string[] = [];
 
-        if (res.rep_fix.reworded_unit && res.rep_fix.reworded_unit.toLowerCase() !== originalUnitText.toLowerCase()) {
+      const hasRepFix = Boolean(repUnit && res.rep_fix && !res.failed);
+      const willReword = Boolean(
+        hasRepFix && res.rep_fix?.reworded_unit && res.rep_fix.reworded_unit.toLowerCase() !== originalUnitText.toLowerCase(),
+      );
+      const willAdjustGrade = Boolean(
+        hasRepFix && res.rep_fix?.recommended_grade && body?.rep_context?.probe_id && res.rep_fix.recommended_grade !== repGrade,
+      );
+      const willImprovePrompt = Boolean(hasRepFix && res.rep_fix?.improved_prompt);
+      if (willReword && res.rep_fix?.reworded_unit) {
+        effectiveText = res.rep_fix.reworded_unit;
+        changes.push("Reworded unit on map");
+      }
+      if (willAdjustGrade && res.rep_fix?.recommended_grade) {
+        appliedGrade = res.rep_fix.recommended_grade;
+        changes.push(`Adjusted grade → ${res.rep_fix.recommended_grade}`);
+      }
+      if (willImprovePrompt) {
+        changes.push("Updated prompt for next review");
+      }
+
+      const willPromotePostFollowUp =
+        !isStandaloneExploration && Boolean(body?.promote_on_unit) && !res.failed && changes.length === 0;
+      const expId = isStandaloneExploration
+        ? standaloneExpId
+        : willPromotePostFollowUp
+          ? postAttempt?.promoted_exploration_id || uuidv7(now)
+          : null;
+      const existingExp = expId ? store.getExploration(expId) : null;
+      const explorationTitle = isStandaloneExploration
+        ? existingExp?.title || res.title || fallbackExplorationTitle(initial)
+        : willPromotePostFollowUp
+          ? existingExp?.title ||
+            res.title ||
+            fallbackExplorationTitle(
+              res.suggested_units[0]?.text || repUnit?.text || body?.origin_prompt || body?.reply || initial,
+            )
+          : null;
+
+      // Knowledge crystallization is deferred to thread settle / archive / manual trigger
+      // rather than eagerly writing micro-units on every conversational turn.
+      const added_units: { unit_id: string; text: string; kind: string; observe_only: boolean }[] = [];
+      let exploration: ExplorationRecord | undefined;
+      let savedTurnIndex = 0;
+
+      const fixPreview =
+        changes.length > 0
+          ? {
+              changes,
+              ...(appliedGrade ? { grade: appliedGrade } : {}),
+              ...(effectiveText !== originalUnitText ? { reworded_unit: effectiveText } : {}),
+            }
+          : undefined;
+
+      store.runInTransaction(() => {
+        if (repUnit && willReword && res.rep_fix?.reworded_unit) {
           store.append([
             makeEvent(
               "unit.reworded",
@@ -2556,10 +2666,8 @@ export function createApp({ registry, stores, webRoot, tutors, sandbox, keys, fi
               { id: uuidv7(fixNow), device_id: DRILL_DEVICE, ts: fixNow },
             ),
           ]);
-          effectiveText = res.rep_fix.reworded_unit;
-          changes.push("Reworded unit on map");
         }
-        if (res.rep_fix.recommended_grade && body?.rep_context?.probe_id && res.rep_fix.recommended_grade !== repGrade) {
+        if (repUnit && willAdjustGrade && res.rep_fix?.recommended_grade && body?.rep_context?.probe_id) {
           store.append([
             makeEvent(
               "unit.probed",
@@ -2572,116 +2680,121 @@ export function createApp({ registry, stores, webRoot, tutors, sandbox, keys, fi
               { id: uuidv7(fixNow + 2), device_id: DRILL_DEVICE, ts: fixNow + 2 },
             ),
           ]);
-          appliedGrade = res.rep_fix.recommended_grade;
-          changes.push(`Adjusted grade → ${res.rep_fix.recommended_grade}`);
-          const after = scoreAll(store.state, store.scheduler, fixNow + 3, store.listUnitDueOverrides());
-          nextInMs = after.scores.get(repUnit.id)?.next_in_ms ?? null;
         }
-        if (res.rep_fix.improved_prompt) {
-          const refreshed = store.state.units[repUnit.id] ?? repUnit;
-          const restsOn = refreshed.rests_on.map((id) => store.state.units[id]?.text ?? id);
-          const nextDepth = pickDrillDepth(refreshed, store.state);
-          const stats = unitExposureStats(store.state, repUnit.id, nextDepth, fixNow + 4);
-          judge.overrideCachedPrompt(
-            { id: repUnit.id, text: effectiveText },
-            nextDepth,
-            restsOn,
-            stats.depthExposures,
-            res.rep_fix.improved_prompt,
+
+        // Persist post-rep follow-up durably onto `drill_attempts.post_turns_json` (never touching practice turns or assistance_count).
+        if (!isStandaloneExploration && postAttemptId && !res.failed && store.getAttempt(postAttemptId)) {
+          const postTurnId = uuidv7(now + 1);
+          const updatedAttempt = store.appendAttemptPostTurn(
+            postAttemptId,
+            {
+              id: postTurnId,
+              user: userText,
+              coach: res.message,
+              ...(res.question ? { question: res.question } : {}),
+              ...(fixPreview ? { rep_fix_applied: fixPreview } : {}),
+            },
+            {
+              now,
+              ...(appliedGrade ? { updatedGrade: appliedGrade } : {}),
+            },
           );
-          changes.push("Updated prompt for next review");
+          if (updatedAttempt) {
+            persistedAttemptRevision = updatedAttempt.revision ?? 0;
+            persistedPostTurnId = postTurnId;
+          }
         }
-        if (changes.length > 0) {
-          rep_fix_applied = {
-            changes,
-            ...(appliedGrade ? { grade: appliedGrade } : {}),
-            ...(nextInMs !== undefined ? { next_in_ms: nextInMs } : {}),
-            ...(effectiveText !== originalUnitText ? { reworded_unit: effectiveText } : {}),
+
+        // Persist standalone explorations, or explicitly branched post-rep explorations.
+        if (!res.failed && expId && explorationTitle && (isStandaloneExploration || willPromotePostFollowUp)) {
+          let nextTurns: ExplorationRecord["turns"];
+          if (isStandaloneExploration) {
+            const prevTurns = existingExp?.turns ?? [];
+            nextTurns = [
+              ...prevTurns,
+              {
+                user: userText,
+                coach: res.message,
+              },
+            ].slice(-60);
+            savedTurnIndex = nextTurns.length - 1;
+          } else {
+            const priorPost = Array.isArray(body?.prior_post_turns)
+              ? body.prior_post_turns
+                  .filter(
+                    (t) =>
+                      typeof t?.user === "string" &&
+                      typeof t?.coach === "string" &&
+                      (t.user.trim().length > 0 || t.coach.trim().length > 0),
+                  )
+                  .map((t) => ({
+                    user: t.user,
+                    coach: t.coach,
+                    ...(typeof t.question === "string" && t.question ? { question: t.question } : {}),
+                    ...(Array.isArray(t.added) && t.added.length > 0 ? { added: t.added } : {}),
+                  }))
+              : [];
+            const origin = typeof body?.origin_prompt === "string" ? body.origin_prompt.trim() : "";
+            const rawTurns = [
+              ...priorPost,
+              {
+                user: userText,
+                coach: res.message,
+              },
+            ];
+            if (priorPost.length === 0 && origin && rawTurns[0] && !rawTurns[0].user.startsWith("> ")) {
+              rawTurns[0] = { ...rawTurns[0], user: `> ${origin.replace(/\n+/g, " ")}\n${rawTurns[0].user}` };
+            }
+            nextTurns = rawTurns.slice(-60);
+            savedTurnIndex = nextTurns.length - 1;
+          }
+          const nextTotalTurns = isStandaloneExploration
+            ? (existingExp?.total_turns ?? existingExp?.turns.length ?? 0) + 1
+            : nextTurns.length;
+          exploration = {
+            id: expId,
+            title: explorationTitle,
+            turns: nextTurns,
+            total_turns: nextTotalTurns,
+            created_at: existingExp?.created_at ?? now,
+            updated_at: now,
           };
+          store.saveExploration(exploration);
+          if (willPromotePostFollowUp && postAttemptId && store.getAttempt(postAttemptId)) {
+            const promoted = store.setAttemptPromotedExploration(postAttemptId, expId, now);
+            if (promoted) persistedAttemptRevision = promoted.revision ?? persistedAttemptRevision;
+          }
         }
+      });
+
+      if (exploration && expId) {
+        scheduleIdleCrystallize(user.id, store, expId);
       }
 
-      const willPromotePostFollowUp =
-        !isStandaloneExploration && Boolean(body?.promote_on_unit) && !res.failed && !rep_fix_applied;
-      const now = Date.now();
-      const expId = isStandaloneExploration
-        ? standaloneExpId
-        : willPromotePostFollowUp
-          ? uuidv7(now)
-          : null;
-      const existingExp = isStandaloneExploration && expId ? store.getExploration(expId) : null;
-      const explorationTitle = isStandaloneExploration
-        ? existingExp?.title || res.title || fallbackExplorationTitle(initial)
-        : willPromotePostFollowUp
-          ? res.title ||
-            fallbackExplorationTitle(
-              res.suggested_units[0]?.text || repUnit?.text || body?.origin_prompt || body?.reply || initial,
-            )
-          : null;
-
-      // Knowledge crystallization is deferred to thread settle / archive / manual trigger
-      // rather than eagerly writing micro-units on every conversational turn.
-      const added_units: { unit_id: string; text: string; kind: string; observe_only: boolean }[] = [];
-
-      // Persist standalone explorations, or explicitly branched post-rep explorations.
-      let exploration: ExplorationRecord | undefined;
-      let savedTurnIndex = 0;
-      const userText = (body?.reply?.trim() || initial || "(sketch)").trim();
-      if (!res.failed && expId && explorationTitle && (isStandaloneExploration || willPromotePostFollowUp)) {
-        let nextTurns: ExplorationRecord["turns"];
-        if (isStandaloneExploration) {
-          const prevTurns = existingExp?.turns ?? [];
-          nextTurns = [
-            ...prevTurns,
-            {
-              user: userText,
-              coach: res.message,
-            },
-          ].slice(-60);
-          savedTurnIndex = nextTurns.length - 1;
-        } else {
-          const priorPost = Array.isArray(body?.prior_post_turns)
-            ? body.prior_post_turns
-                .filter(
-                  (t) =>
-                    typeof t?.user === "string" &&
-                    typeof t?.coach === "string" &&
-                    (t.user.trim().length > 0 || t.coach.trim().length > 0),
-                )
-                .map((t) => ({
-                  user: t.user,
-                  coach: t.coach,
-                  ...(typeof t.question === "string" && t.question ? { question: t.question } : {}),
-                  ...(Array.isArray(t.added) && t.added.length > 0 ? { added: t.added } : {}),
-                }))
-            : [];
-          const origin = typeof body?.origin_prompt === "string" ? body.origin_prompt.trim() : "";
-          const rawTurns = [
-            ...priorPost,
-            {
-              user: userText,
-              coach: res.message,
-            },
-          ];
-          if (priorPost.length === 0 && origin && rawTurns[0] && !rawTurns[0].user.startsWith("> ")) {
-            rawTurns[0] = { ...rawTurns[0], user: `> ${origin.replace(/\n+/g, " ")}\n${rawTurns[0].user}` };
-          }
-          nextTurns = rawTurns.slice(-60);
-          savedTurnIndex = nextTurns.length - 1;
-        }
-        const nextTotalTurns = isStandaloneExploration
-          ? (existingExp?.total_turns ?? existingExp?.turns.length ?? 0) + 1
-          : nextTurns.length;
-        exploration = {
-          id: expId,
-          title: explorationTitle,
-          turns: nextTurns,
-          total_turns: nextTotalTurns,
-          created_at: existingExp?.created_at ?? now,
-          updated_at: now,
+      if (repUnit && willAdjustGrade) {
+        const after = scoreAll(store.state, store.scheduler, fixNow + 3, store.listUnitDueOverrides());
+        nextInMs = after.scores.get(repUnit.id)?.next_in_ms ?? null;
+      }
+      if (repUnit && willImprovePrompt && res.rep_fix?.improved_prompt) {
+        const refreshed = store.state.units[repUnit.id] ?? repUnit;
+        const restsOn = refreshed.rests_on.map((id) => store.state.units[id]?.text ?? id);
+        const nextDepth = pickDrillDepth(refreshed, store.state);
+        const stats = unitExposureStats(store.state, repUnit.id, nextDepth, fixNow + 4);
+        judge.overrideCachedPrompt(
+          { id: repUnit.id, text: effectiveText },
+          nextDepth,
+          restsOn,
+          stats.depthExposures,
+          res.rep_fix.improved_prompt,
+        );
+      }
+      if (changes.length > 0) {
+        rep_fix_applied = {
+          changes,
+          ...(appliedGrade ? { grade: appliedGrade } : {}),
+          ...(nextInMs !== undefined ? { next_in_ms: nextInMs } : {}),
+          ...(effectiveText !== originalUnitText ? { reworded_unit: effectiveText } : {}),
         };
-        store.saveExploration(exploration);
-        scheduleIdleCrystallize(user.id, store, expId);
       }
 
       // Fire lightweight Turn-1 title sidecar only (never writes units per turn).
@@ -2737,6 +2850,9 @@ export function createApp({ registry, stores, webRoot, tutors, sandbox, keys, fi
         message: res.message,
         ...(res.question ? { question: res.question } : {}),
         added_units,
+        ...(postAttemptId ? { attempt_id: postAttemptId } : {}),
+        ...(persistedAttemptRevision !== undefined ? { revision: persistedAttemptRevision } : {}),
+        ...(persistedPostTurnId ? { post_turn_id: persistedPostTurnId } : {}),
         ...(exploration ? { exploration: { id: exploration.id, title: exploration.title } } : {}),
         ...(sidecarPending ? { sidecar_pending: true } : {}),
         ...(rep_fix_applied ? { rep_fix_applied } : {}),
@@ -3795,89 +3911,135 @@ export function createApp({ registry, stores, webRoot, tutors, sandbox, keys, fi
       const creditedUnitIds: string[] = [];
       let finalGradeCheck: Grade = verdict.grade;
       let storedAssistanceCheck = hintsUsed;
-      if (verdict.ok && !verdict.failed) {
-        // Re-check latest stored attempt before committing probe so duplicate/raced submissions cannot double-log
-        // and clarification assistance recorded before the initial check applies the exact same grade clamp.
-        const latestAtCheckPass = store.getAttempt(attemptId);
-        if (latestAtCheckPass?.status === "passed" && latestAtCheckPass.result) {
-          return latestAtCheckPass.result;
+      let committedRevision = 0;
+
+      const commitOutcome = store.runInTransaction(() => {
+        const latestAtCheck = store.getAttempt(attemptId);
+        if (verdict.ok && !verdict.failed && latestAtCheck?.status === "passed" && latestAtCheck.result) {
+          return { alreadyPassed: latestAtCheck.result };
         }
-        const priorGradedMissesCheck = latestAtCheckPass?.turns
-          ? latestAtCheckPass.turns.filter((t) => !t.failed && t.kind !== "clarify").length
-          : 0;
-        const resolved = resolveEffectiveGrade({
-          rawGrade: verdict.grade,
-          showPivot,
-          storedAssistance: Math.max(latestAtCheckPass?.assistance_count ?? 0, storedCheckAssistance),
-          clientHints: Math.max(0, Math.round(body.hints_used ?? 0)),
-          priorGradedMisses: priorGradedMissesCheck,
+        const eventsToAppend: unknown[] = [];
+        if (verdict.ok && !verdict.failed) {
+          const priorGradedMissesCheck = latestAtCheck?.turns
+            ? latestAtCheck.turns.filter((t) => !t.failed && t.kind !== "clarify").length
+            : 0;
+          const resolved = resolveEffectiveGrade({
+            rawGrade: verdict.grade,
+            showPivot,
+            storedAssistance: Math.max(latestAtCheck?.assistance_count ?? 0, storedCheckAssistance),
+            clientHints: Math.max(0, Math.round(body.hints_used ?? 0)),
+            priorGradedMisses: priorGradedMissesCheck,
+          });
+          finalGradeCheck = resolved.finalGrade;
+          storedAssistanceCheck = resolved.effectiveHints;
+
+          const ev = makeEvent(
+            "unit.probed",
+            {
+              unit_id: u.id,
+              depth,
+              slot: "seam",
+              prompt: prompt.slice(0, 1000),
+              answer_message_id: null,
+              grade: finalGradeCheck,
+              corrected_grade: null,
+              hints: storedAssistanceCheck,
+              latency_ms: latencyMs,
+              scheduler,
+              predicted_recall: preScore ? preScore.p_imm : null,
+            },
+            { id: uuidv7(now), device_id: DRILL_DEVICE, ts: now },
+          );
+          eventsToAppend.push(ev);
+          probeId = ev.id;
+
+          if (finalGradeCheck !== "again" && !showPivot && bundledUnits.length > 0) {
+            let offset = 2;
+            for (const companion of bundledUnits) {
+              const cPre = scores.get(companion.id);
+              eventsToAppend.push(
+                makeEvent(
+                  "unit.probed",
+                  {
+                    unit_id: companion.id,
+                    depth: pickDrillDepth(companion, store.state),
+                    slot: "in_context",
+                    prompt: prompt.slice(0, 1000),
+                    answer_message_id: null,
+                    grade: "good",
+                    corrected_grade: null,
+                    hints: 0,
+                    latency_ms: latencyMs,
+                    scheduler,
+                    predicted_recall: cPre ? cPre.p_imm : null,
+                  },
+                  { id: uuidv7(now + offset++), device_id: DRILL_DEVICE, ts: now + offset },
+                ),
+              );
+              creditedUnitIds.push(companion.id);
+            }
+          }
+
+          if (verdict.habit_observed) {
+            const matched = habits.find((h) => h.text.toLowerCase() === verdict.habit_observed!.toLowerCase());
+            if (matched) {
+              eventsToAppend.push(
+                makeEvent(
+                  "unit.observed",
+                  { unit_id: matched.id, present: true, note: `Appeared during drill on "${u.text.slice(0, 80)}"`, page_id: null, message_id: null, elapsed_ms: latencyMs },
+                  { id: uuidv7(now + 10), device_id: DRILL_DEVICE, ts: now + 10 },
+                ),
+              );
+            }
+          }
+          if (eventsToAppend.length > 0) store.append(eventsToAppend);
+        }
+
+        const prevCheckTurns = latestAtCheck?.turns?.filter((t) => !t.failed) ?? [];
+        const nextAssistanceCheck =
+          verdict.ok && !verdict.failed
+            ? storedAssistanceCheck
+            : !verdict.failed
+              ? Math.max(latestAtCheck?.assistance_count ?? 0, hintsUsed) + 1
+              : Math.max(latestAtCheck?.assistance_count ?? 0, hintsUsed);
+        store.abandonActiveAttempts(u.id, attemptId, now);
+        const turnId = uuidv7(now + 1);
+        committedRevision = store.upsertAttempt({
+          attempt_id: attemptId,
+          unit_id: u.id,
+          depth,
+          prompt,
+          first_attempt: latestAtCheck?.first_attempt || attempt || "(sketch)",
+          turns: [
+            ...prevCheckTurns,
+            {
+              id: turnId,
+              user: attempt,
+              coach: verdict.message,
+              ...(body.submitted_starter ? { kind: "starter" as const } : {}),
+              ...(verdict.failed ? { failed: true } : {}),
+              ...(verdict.annotations && verdict.annotations.length > 0 ? { annotations: verdict.annotations } : {}),
+              ...(addedUnits.length > 0 ? { added: addedUnits } : {}),
+            },
+          ],
+          status: verdict.ok && !verdict.failed ? "passed" : "active",
+          assistance_count: nextAssistanceCheck,
+          active_ms: latencyMs,
+          probe_id: probeId,
+          grade: verdict.ok && !verdict.failed ? finalGradeCheck : null,
+          result: null,
+          exercise: latestAtCheck?.exercise ?? exerciseSnapshot,
+          created_at: latestAtCheck?.created_at ?? now,
+          updated_at: now,
         });
-        finalGradeCheck = resolved.finalGrade;
-        storedAssistanceCheck = resolved.effectiveHints;
+        return { alreadyPassed: null };
+      });
 
-        const ev = makeEvent(
-          "unit.probed",
-          {
-            unit_id: u.id,
-            depth,
-            slot: "seam",
-            prompt: prompt.slice(0, 1000),
-            answer_message_id: null,
-            grade: finalGradeCheck,
-            corrected_grade: null,
-            hints: storedAssistanceCheck,
-            latency_ms: latencyMs,
-            scheduler,
-            predicted_recall: preScore ? preScore.p_imm : null,
-          },
-          { id: uuidv7(now), device_id: DRILL_DEVICE, ts: now },
-        );
-        store.append([ev]);
-        probeId = ev.id;
-        // Keep unified `attempt:${user.id}:${attemptId}` ACP session warm for instant post-rep follow-ups.
+      if (commitOutcome.alreadyPassed) {
+        return commitOutcome.alreadyPassed;
+      }
 
-        // Synthesis multiplier: passing a bundled multi-unit rep cleanly credits companion units in context.
-        if (finalGradeCheck !== "again" && !showPivot && bundledUnits.length > 0) {
-          let offset = 2;
-          for (const companion of bundledUnits) {
-            const cPre = scores.get(companion.id);
-            store.append([
-              makeEvent(
-                "unit.probed",
-                {
-                  unit_id: companion.id,
-                  depth: pickDrillDepth(companion, store.state),
-                  slot: "in_context",
-                  prompt: prompt.slice(0, 1000),
-                  answer_message_id: null,
-                  grade: "good",
-                  corrected_grade: null,
-                  hints: 0,
-                  latency_ms: latencyMs,
-                  scheduler,
-                  predicted_recall: cPre ? cPre.p_imm : null,
-                },
-                { id: uuidv7(now + offset++), device_id: DRILL_DEVICE, ts: now + offset },
-              ),
-            ]);
-            creditedUnitIds.push(companion.id);
-          }
-        }
-
-        // If a personal Thinking Move appeared unprompted, log it automatically.
-        if (verdict.habit_observed) {
-          const matched = habits.find((h) => h.text.toLowerCase() === verdict.habit_observed!.toLowerCase());
-          if (matched) {
-            store.append([
-              makeEvent(
-                "unit.observed",
-                { unit_id: matched.id, present: true, note: `Appeared during drill on "${u.text.slice(0, 80)}"`, page_id: null, message_id: null, elapsed_ms: latencyMs },
-                { id: uuidv7(now + 10), device_id: DRILL_DEVICE, ts: now + 10 },
-              ),
-            ]);
-          }
-        }
-
+      if (verdict.ok && !verdict.failed) {
         const after = scoreAll(store.state, store.scheduler, now + 12, store.listUnitDueOverrides());
         const afterScore = after.scores.get(u.id);
         nextInMs = afterScore?.next_in_ms ?? null;
@@ -3896,16 +4058,6 @@ export function createApp({ registry, stores, webRoot, tutors, sandbox, keys, fi
         const refreshedU = postState.units[u.id] ?? u;
         nextDepth = pickDrillDepth(refreshedU, postState);
         const postActive = Object.values(postState.units).filter((x) => x.status === "active" && !x.observe_only);
-        const postDueIds = new Set(
-          postActive
-            .filter((x) => {
-              const sc = after.scores.get(x.id);
-              const rev = sc?.reviews ?? 0;
-              const ni = sc?.next_in_ms ?? null;
-              return rev === 0 || (ni !== null ? ni <= 0 : (sc?.p_imm ?? 0) < 0.85);
-            })
-            .map((x) => x.id),
-        );
         const postCandidates = rankDrillCandidates(
           postActive.filter((x) => x.id !== u.id),
           postState,
@@ -3938,6 +4090,7 @@ export function createApp({ registry, stores, webRoot, tutors, sandbox, keys, fi
         ...verdict,
         grade: finalGradeCheck,
         attempt_id: attemptId,
+        revision: committedRevision,
         added_units: addedUnits,
         ...(creditedUnitIds.length > 0 ? { credited_unit_ids: creditedUnitIds } : {}),
         probe_id: probeId,
@@ -3952,42 +4105,11 @@ export function createApp({ registry, stores, webRoot, tutors, sandbox, keys, fi
         scheduler,
       };
 
-      const latestBeforeCheckUpsert = store.getAttempt(attemptId);
-      const prevCheckTurns = latestBeforeCheckUpsert?.turns?.filter((t) => !t.failed) ?? [];
-      const nextAssistanceCheck =
-        verdict.ok && !verdict.failed
-          ? storedAssistanceCheck
-          : !verdict.failed
-            ? Math.max(latestBeforeCheckUpsert?.assistance_count ?? 0, hintsUsed) + 1
-            : Math.max(latestBeforeCheckUpsert?.assistance_count ?? 0, hintsUsed);
-      store.abandonActiveAttempts(u.id, attemptId, now);
-      store.upsertAttempt({
-        attempt_id: attemptId,
-        unit_id: u.id,
-        depth,
-        prompt,
-        first_attempt: latestBeforeCheckUpsert?.first_attempt || attempt || "(sketch)",
-        turns: [
-          ...prevCheckTurns,
-          {
-            user: attempt,
-            coach: verdict.message,
-            ...(body.submitted_starter ? { kind: "starter" as const } : {}),
-            ...(verdict.failed ? { failed: true } : {}),
-            ...(verdict.annotations && verdict.annotations.length > 0 ? { annotations: verdict.annotations } : {}),
-            ...(addedUnits.length > 0 ? { added: addedUnits } : {}),
-          },
-        ],
-        status: verdict.ok && !verdict.failed ? "passed" : "active",
-        assistance_count: nextAssistanceCheck,
-        active_ms: latencyMs,
-        probe_id: probeId,
-        grade: verdict.ok && !verdict.failed ? finalGradeCheck : null,
-        result: verdict.ok && !verdict.failed ? payload : null,
-        exercise: latestBeforeCheckUpsert?.exercise ?? exerciseSnapshot,
-        created_at: latestBeforeCheckUpsert?.created_at ?? now,
-        updated_at: now,
-      });
+      if (verdict.ok && !verdict.failed) {
+        store.db
+          .prepare("UPDATE drill_attempts SET result_json = ? WHERE attempt_id = ?")
+          .run(JSON.stringify(payload), attemptId);
+      }
 
       return payload;
     }, "check");
@@ -4257,6 +4379,7 @@ export function createApp({ registry, stores, webRoot, tutors, sandbox, keys, fi
         }
         // Terminal-status guard: never let a late Ask reopen or overwrite an already-passed rep.
         const latestAttempt = store.getAttempt(attemptId);
+        let clarifyRevision = latestAttempt?.revision ?? 0;
         if (latestAttempt?.status !== "passed") {
           const deltaAssist = clarified.failed
             ? 0
@@ -4268,7 +4391,7 @@ export function createApp({ registry, stores, webRoot, tutors, sandbox, keys, fi
               : body.attempt || body.feedback
                 ? [{ user: body.attempt ?? "", coach: body.feedback ?? "" }]
                 : [];
-          store.upsertAttempt({
+          clarifyRevision = store.upsertAttempt({
             attempt_id: attemptId,
             unit_id: u.id,
             depth,
@@ -4277,6 +4400,7 @@ export function createApp({ registry, stores, webRoot, tutors, sandbox, keys, fi
             turns: [
               ...prevStoredTurns,
               {
+                id: uuidv7(now + 1),
                 user: questionText,
                 coach: clarified.message,
                 kind: "clarify",
@@ -4301,6 +4425,7 @@ export function createApp({ registry, stores, webRoot, tutors, sandbox, keys, fi
           tier: "system2" as const,
           ...(clarified.failed ? { failed: true } : {}),
           attempt_id: attemptId,
+          revision: clarifyRevision,
           added_units: [],
           probe_id: null,
           latency_ms: latencyMs,
@@ -4390,88 +4515,139 @@ export function createApp({ registry, stores, webRoot, tutors, sandbox, keys, fi
       const creditedUnitIds: string[] = [];
       let finalGrade: Grade = verdict.grade;
       let storedAssistanceForUpsert = assistanceCount;
-      if (verdict.ok && !verdict.failed) {
-        // Re-check latest recorded assistance & failed graded turns so heavily coached reconstructions
-        // can never earn a multi-day pass or false depth promotion.
+      let committedFollowupRevision = 0;
+
+      const followupCommit = store.runInTransaction(() => {
         const latestAtPass = store.getAttempt(attemptId);
-        if (latestAtPass?.status === "passed" && latestAtPass.result) {
-          return latestAtPass.result;
+        if (verdict.ok && !verdict.failed && latestAtPass?.status === "passed" && latestAtPass.result) {
+          return { alreadyPassed: latestAtPass.result };
         }
-        const priorGradedMisses = latestAtPass?.turns
-          ? latestAtPass.turns.filter((t) => !t.failed && t.kind !== "clarify").length
-          : body.attempt?.trim() && body.feedback?.trim()
-            ? 1 + Math.floor(turns.length / 2)
-            : 0;
-        const resolved = resolveEffectiveGrade({
-          rawGrade: verdict.grade,
-          showPivot,
-          storedAssistance: Math.max(latestAtPass?.assistance_count ?? 0, assistanceCount),
-          clientHints: Math.max(0, Math.round(body.hints_used ?? 0)),
-          priorGradedMisses,
+        const eventsToAppend: unknown[] = [];
+        if (verdict.ok && !verdict.failed) {
+          const priorGradedMisses = latestAtPass?.turns
+            ? latestAtPass.turns.filter((t) => !t.failed && t.kind !== "clarify").length
+            : body.attempt?.trim() && body.feedback?.trim()
+              ? 1 + Math.floor(turns.length / 2)
+              : 0;
+          const resolved = resolveEffectiveGrade({
+            rawGrade: verdict.grade,
+            showPivot,
+            storedAssistance: Math.max(latestAtPass?.assistance_count ?? 0, assistanceCount),
+            clientHints: Math.max(0, Math.round(body.hints_used ?? 0)),
+            priorGradedMisses,
+          });
+          finalGrade = resolved.finalGrade;
+          storedAssistanceForUpsert = resolved.effectiveHints;
+          const storedHints = resolved.effectiveHints;
+          const ev = makeEvent(
+            "unit.probed",
+            {
+              unit_id: u.id,
+              depth,
+              slot: "seam",
+              prompt: followupPrompt.slice(0, 1000),
+              answer_message_id: null,
+              grade: finalGrade,
+              corrected_grade: null,
+              hints: storedHints,
+              latency_ms: latencyMs,
+              scheduler,
+              predicted_recall: preScore ? preScore.p_imm : null,
+            },
+            { id: uuidv7(now), device_id: DRILL_DEVICE, ts: now },
+          );
+          eventsToAppend.push(ev);
+          probeId = ev.id;
+
+          if (finalGrade !== "again" && !showPivot && bundledUnits.length > 0) {
+            let offset = 2;
+            for (const companion of bundledUnits) {
+              const cPre = scores.get(companion.id);
+              eventsToAppend.push(
+                makeEvent(
+                  "unit.probed",
+                  {
+                    unit_id: companion.id,
+                    depth: pickDrillDepth(companion, store.state),
+                    slot: "in_context",
+                    prompt: (body.prompt ?? "").slice(0, 1000),
+                    answer_message_id: null,
+                    grade: "good",
+                    corrected_grade: null,
+                    hints: 0,
+                    latency_ms: latencyMs,
+                    scheduler,
+                    predicted_recall: cPre ? cPre.p_imm : null,
+                  },
+                  { id: uuidv7(now + offset++), device_id: DRILL_DEVICE, ts: now + offset },
+                ),
+              );
+              creditedUnitIds.push(companion.id);
+            }
+          }
+
+          if (verdict.habit_observed) {
+            const matched = habits.find((h) => h.text.toLowerCase() === verdict.habit_observed!.toLowerCase());
+            if (matched) {
+              eventsToAppend.push(
+                makeEvent(
+                  "unit.observed",
+                  { unit_id: matched.id, present: true, note: `Appeared during drill on "${u.text.slice(0, 80)}"`, page_id: null, message_id: null, elapsed_ms: latencyMs },
+                  { id: uuidv7(now + 10), device_id: DRILL_DEVICE, ts: now + 10 },
+                ),
+              );
+            }
+          }
+          if (eventsToAppend.length > 0) store.append(eventsToAppend);
+        }
+
+        const prevStoredTurns =
+          latestAtPass?.turns && latestAtPass.turns.length > 0
+            ? latestAtPass.turns.filter((t) => !t.failed)
+            : [{ user: body.attempt ?? "", coach: body.feedback ?? "" }];
+        const nextAssistanceFollowup =
+          verdict.ok && !verdict.failed
+            ? storedAssistanceForUpsert
+            : !verdict.failed
+              ? Math.max(latestAtPass?.assistance_count ?? 0, assistanceCount) + 1
+              : Math.max(latestAtPass?.assistance_count ?? 0, assistanceCount);
+
+        committedFollowupRevision = store.upsertAttempt({
+          attempt_id: attemptId,
+          unit_id: u.id,
+          depth,
+          prompt: followupPrompt,
+          first_attempt: latestAtPass?.first_attempt || (body.attempt ?? ""),
+          turns: [
+            ...prevStoredTurns,
+            {
+              id: uuidv7(now + 1),
+              user: questionText,
+              coach: verdict.message,
+              ...(body.submitted_starter ? { kind: "starter" as const } : {}),
+              ...(verdict.failed ? { failed: true } : {}),
+              ...(verdict.annotations && verdict.annotations.length > 0 ? { annotations: verdict.annotations } : {}),
+              ...(addedUnits.length > 0 ? { added: addedUnits } : {}),
+            },
+          ],
+          status: verdict.ok && !verdict.failed ? "passed" : "active",
+          assistance_count: nextAssistanceFollowup,
+          active_ms: latencyMs,
+          probe_id: probeId,
+          grade: verdict.ok && !verdict.failed ? finalGrade : null,
+          result: null,
+          exercise: latestAtPass?.exercise ?? followupExerciseSnapshot,
+          created_at: latestAtPass?.created_at ?? now,
+          updated_at: now,
         });
-        finalGrade = resolved.finalGrade;
-        storedAssistanceForUpsert = resolved.effectiveHints;
-        const storedHints = resolved.effectiveHints;
-        const ev = makeEvent(
-          "unit.probed",
-          {
-            unit_id: u.id,
-            depth,
-            slot: "seam",
-            prompt: followupPrompt.slice(0, 1000),
-            answer_message_id: null,
-            grade: finalGrade,
-            corrected_grade: null,
-            hints: storedHints,
-            latency_ms: latencyMs,
-            scheduler,
-            predicted_recall: preScore ? preScore.p_imm : null,
-          },
-          { id: uuidv7(now), device_id: DRILL_DEVICE, ts: now },
-        );
-        store.append([ev]);
-        probeId = ev.id;
-        // Keep unified `attempt:${user.id}:${attemptId}` ACP session warm for instant post-rep follow-ups.
+        return { alreadyPassed: null };
+      });
 
-        if (finalGrade !== "again" && !showPivot && bundledUnits.length > 0) {
-          let offset = 2;
-          for (const companion of bundledUnits) {
-            const cPre = scores.get(companion.id);
-            store.append([
-              makeEvent(
-                "unit.probed",
-                {
-                  unit_id: companion.id,
-                  depth: pickDrillDepth(companion, store.state),
-                  slot: "in_context",
-                  prompt: (body.prompt ?? "").slice(0, 1000),
-                  answer_message_id: null,
-                  grade: "good",
-                  corrected_grade: null,
-                  hints: 0,
-                  latency_ms: latencyMs,
-                  scheduler,
-                  predicted_recall: cPre ? cPre.p_imm : null,
-                },
-                { id: uuidv7(now + offset++), device_id: DRILL_DEVICE, ts: now + offset },
-              ),
-            ]);
-            creditedUnitIds.push(companion.id);
-          }
-        }
+      if (followupCommit.alreadyPassed) {
+        return followupCommit.alreadyPassed;
+      }
 
-        if (verdict.habit_observed) {
-          const matched = habits.find((h) => h.text.toLowerCase() === verdict.habit_observed!.toLowerCase());
-          if (matched) {
-            store.append([
-              makeEvent(
-                "unit.observed",
-                { unit_id: matched.id, present: true, note: `Appeared during drill on "${u.text.slice(0, 80)}"`, page_id: null, message_id: null, elapsed_ms: latencyMs },
-                { id: uuidv7(now + 10), device_id: DRILL_DEVICE, ts: now + 10 },
-              ),
-            ]);
-          }
-        }
+      if (verdict.ok && !verdict.failed) {
         const after = scoreAll(store.state, store.scheduler, now + 12, store.listUnitDueOverrides());
         const afterScore = after.scores.get(u.id);
         nextInMs = afterScore?.next_in_ms ?? null;
@@ -4489,16 +4665,6 @@ export function createApp({ registry, stores, webRoot, tutors, sandbox, keys, fi
         const refreshedU = postState.units[u.id] ?? u;
         nextDepth = pickDrillDepth(refreshedU, postState);
         const postActive = Object.values(postState.units).filter((x) => x.status === "active" && !x.observe_only);
-        const postDueIds = new Set(
-          postActive
-            .filter((x) => {
-              const sc = after.scores.get(x.id);
-              const rev = sc?.reviews ?? 0;
-              const ni = sc?.next_in_ms ?? null;
-              return rev === 0 || (ni !== null ? ni <= 0 : (sc?.p_imm ?? 0) < 0.85);
-            })
-            .map((x) => x.id),
-        );
         const postCandidates = rankDrillCandidates(
           postActive.filter((x) => x.id !== u.id),
           postState,
@@ -4531,6 +4697,7 @@ export function createApp({ registry, stores, webRoot, tutors, sandbox, keys, fi
         ...verdict,
         grade: finalGrade,
         attempt_id: attemptId,
+        revision: committedFollowupRevision,
         added_units: addedUnits,
         ...(creditedUnitIds.length > 0 ? { credited_unit_ids: creditedUnitIds } : {}),
         probe_id: probeId,
@@ -4545,45 +4712,11 @@ export function createApp({ registry, stores, webRoot, tutors, sandbox, keys, fi
         scheduler,
       };
 
-      const latestBeforeUpsert = store.getAttempt(attemptId);
-      const prevStoredTurns =
-        latestBeforeUpsert?.turns && latestBeforeUpsert.turns.length > 0
-          ? latestBeforeUpsert.turns.filter((t) => !t.failed)
-          : [{ user: body.attempt ?? "", coach: body.feedback ?? "" }];
-      const nextAssistanceFollowup =
-        verdict.ok && !verdict.failed
-          ? storedAssistanceForUpsert
-          : !verdict.failed
-            ? Math.max(latestBeforeUpsert?.assistance_count ?? 0, assistanceCount) + 1
-            : Math.max(latestBeforeUpsert?.assistance_count ?? 0, assistanceCount);
-
-      store.upsertAttempt({
-        attempt_id: attemptId,
-        unit_id: u.id,
-        depth,
-        prompt: followupPrompt,
-        first_attempt: latestBeforeUpsert?.first_attempt || (body.attempt ?? ""),
-        turns: [
-          ...prevStoredTurns,
-          {
-            user: questionText,
-            coach: verdict.message,
-            ...(body.submitted_starter ? { kind: "starter" as const } : {}),
-            ...(verdict.failed ? { failed: true } : {}),
-            ...(verdict.annotations && verdict.annotations.length > 0 ? { annotations: verdict.annotations } : {}),
-            ...(addedUnits.length > 0 ? { added: addedUnits } : {}),
-          },
-        ],
-        status: verdict.ok && !verdict.failed ? "passed" : "active",
-        assistance_count: nextAssistanceFollowup,
-        active_ms: latencyMs,
-        probe_id: probeId,
-        grade: verdict.ok && !verdict.failed ? finalGrade : null,
-        result: verdict.ok && !verdict.failed ? payload : null,
-        exercise: latestBeforeUpsert?.exercise ?? followupExerciseSnapshot,
-        created_at: latestBeforeUpsert?.created_at ?? now,
-        updated_at: now,
-      });
+      if (verdict.ok && !verdict.failed) {
+        store.db
+          .prepare("UPDATE drill_attempts SET result_json = ? WHERE attempt_id = ?")
+          .run(JSON.stringify(payload), attemptId);
+      }
 
       return payload;
     }, "follow-up");
@@ -4601,6 +4734,355 @@ export function createApp({ registry, stores, webRoot, tutors, sandbox, keys, fi
     judge.closeSession(`drill:${user.id}:${id}`);
     judge.closeSession(`clarify:${user.id}:${id}`);
     return c.json({ ok: true, attempt_id: id });
+  });
+
+  app.get("/api/drill/attempts/:id", (c) => {
+    const { user } = c.get("session");
+    const store = stores.get(user.id);
+    store.catchUp();
+    const id = c.req.param("id");
+    const attempt = store.getAttempt(id);
+    if (!attempt) return c.json({ error: "unknown attempt" }, 404);
+    const isActive = attempt.status === "active";
+    const safeMcq = attempt.mcq
+      ? isActive
+        ? {
+            role: attempt.mcq.role ?? "standalone",
+            phase: attempt.mcq.phase ?? "gate",
+            choices: attempt.mcq.choices.map((ch) => ({ id: ch.id, text: ch.text })),
+            assisted: Boolean(attempt.mcq.assisted),
+          }
+        : attempt.mcq
+      : null;
+    const safeExercise = attempt.exercise
+      ? {
+          prompt: attempt.exercise.prompt,
+          starter: attempt.exercise.starter ?? null,
+          modality: attempt.exercise.modality ?? null,
+          ...(!isActive && attempt.exercise.expected_crux ? { expected_crux: attempt.exercise.expected_crux } : {}),
+        }
+      : null;
+    return c.json({
+      attempt: {
+        attempt_id: attempt.attempt_id,
+        unit_id: attempt.unit_id,
+        depth: attempt.depth,
+        prompt: attempt.prompt,
+        first_attempt: attempt.first_attempt,
+        turns: attempt.turns,
+        post_turns: attempt.post_turns ?? [],
+        revision: attempt.revision ?? 0,
+        promoted_exploration_id: attempt.promoted_exploration_id ?? null,
+        status: attempt.status,
+        assistance_count: attempt.assistance_count,
+        active_ms: attempt.active_ms,
+        probe_id: attempt.probe_id,
+        grade: attempt.grade,
+        result: attempt.result,
+        mcq: safeMcq,
+        exercise: safeExercise,
+        created_at: attempt.created_at,
+        updated_at: attempt.updated_at,
+      },
+    });
+  });
+
+  /** Idempotently promotes a drill attempt (plus its durable post-rep exchanges) into a saved Exploration. */
+  app.post("/api/drill/attempts/:id/promote", async (c) => {
+    const { user } = c.get("session");
+    const store = stores.get(user.id);
+    store.catchUp();
+    const id = c.req.param("id");
+    const body = (await c.req.json().catch(() => null)) as { title?: string } | null;
+    const attempt = store.getAttempt(id);
+    if (!attempt) return c.json({ error: "unknown attempt" }, 404);
+
+    if (attempt.promoted_exploration_id) {
+      const existingExp = store.getExploration(attempt.promoted_exploration_id);
+      if (existingExp) {
+        return c.json({
+          exploration: existingExp,
+          already_promoted: true,
+          attempt_id: attempt.attempt_id,
+          revision: attempt.revision ?? 0,
+        });
+      }
+    }
+
+    const now = Date.now();
+    const unit = resolveUnit(store.state, attempt.unit_id);
+    const originCoach =
+      attempt.mcq && attempt.mcq.choices.length > 0
+        ? `${attempt.prompt}\n\n${attempt.mcq.choices.map((ch, idx) => `${idx + 1}. ${ch.text}`).join("\n")}`
+        : attempt.prompt;
+
+    const promotedTurns: ExplorationRecord["turns"] = [{ user: "", coach: originCoach }];
+    for (const t of attempt.turns) {
+      if (t.failed) continue;
+      promotedTurns.push({
+        user: t.user,
+        coach: t.coach,
+        ...(t.added && t.added.length > 0 ? { added: t.added } : {}),
+      });
+    }
+    if (attempt.mcq && attempt.status === "passed") {
+      const pickedIdx = attempt.mcq.selected_choice_id
+        ? attempt.mcq.choices.findIndex((ch) => ch.id === attempt.mcq!.selected_choice_id)
+        : -1;
+      const pickedText =
+        pickedIdx >= 0
+          ? `${pickedIdx + 1}. ${attempt.mcq.choices[pickedIdx]!.text}`
+          : "I'm not sure · Show answer";
+      const whyWrong =
+        attempt.mcq.selected_choice_id && attempt.mcq.outcome === "wrong"
+          ? attempt.mcq.why_wrong[attempt.mcq.selected_choice_id] ?? ""
+          : "";
+      const coachParts = [whyWrong, attempt.mcq.explanation].filter(Boolean);
+      if (coachParts.length > 0) {
+        promotedTurns.push({ user: pickedText, coach: coachParts.join("\n\n") });
+      }
+    }
+    for (const pt of attempt.post_turns ?? []) {
+      if (pt.failed) continue;
+      promotedTurns.push({
+        user: pt.user,
+        coach: pt.coach,
+        ...(pt.question ? { question: pt.question } : {}),
+        ...(pt.added && pt.added.length > 0 ? { added: pt.added } : {}),
+      });
+    }
+
+    const rawTitle =
+      (typeof body?.title === "string" && body.title.trim()) ||
+      unit?.topic?.trim() ||
+      unit?.text?.slice(0, 56).trim() ||
+      fallbackExplorationTitle(attempt.prompt);
+    const expId = uuidv7(now);
+    const exploration: ExplorationRecord = {
+      id: expId,
+      title: rawTitle,
+      turns: promotedTurns.slice(-60),
+      total_turns: promotedTurns.length,
+      created_at: now,
+      updated_at: now,
+    };
+
+    const updatedAttempt = store.runInTransaction(() => {
+      store.saveExploration(exploration);
+      return store.setAttemptPromotedExploration(attempt.attempt_id, expId, now);
+    });
+    scheduleIdleCrystallize(user.id, store, expId);
+
+    return c.json({
+      exploration,
+      already_promoted: false,
+      attempt_id: attempt.attempt_id,
+      revision: updatedAttempt?.revision ?? (attempt.revision ?? 0),
+    });
+  });
+
+  /**
+   * Canonical drill turn endpoint supporting optimistic concurrency (`expected_revision`)
+   * and idempotent turn receipts (`turn_id` -> `attempt_turn_requests`).
+   */
+  app.post("/api/drill/turn", async (c) => {
+    const { user } = c.get("session");
+    const store = stores.get(user.id);
+    store.catchUp();
+    const body = (await c.req.json().catch(() => null)) as {
+      attempt_id?: string;
+      turn_id?: string;
+      expected_revision?: number;
+      intent?: "clarify" | "check" | "hint" | "reveal" | "post_rep";
+      unit_id?: string;
+      depth?: Depth;
+      prompt?: string;
+      text?: string;
+      choice_id?: string | null;
+      idk?: boolean;
+      continue_to_production?: boolean;
+      sketch_data_url?: string | null;
+      latency_ms?: number | null;
+      hints_used?: number;
+      revised_attempt?: boolean;
+      modality?: RepModality;
+      bundled_unit_ids?: string[];
+      submitted_starter?: boolean;
+    } | null;
+
+    if (!body?.intent || !["clarify", "check", "hint", "reveal", "post_rep"].includes(body.intent)) {
+      return c.json({ error: "valid intent required (clarify|check|hint|reveal|post_rep)" }, 400);
+    }
+
+    const attemptId = typeof body.attempt_id === "string" && body.attempt_id.trim() ? body.attempt_id.trim() : uuidv7();
+    const existing = store.getAttempt(attemptId);
+    const currentRevision = existing?.revision ?? 0;
+
+    if (typeof body.expected_revision === "number" && Number.isFinite(body.expected_revision)) {
+      if (body.expected_revision !== currentRevision) {
+        return c.json({ error: "attempt revision mismatch", attempt_id: attemptId, revision: currentRevision }, 409);
+      }
+    }
+
+    const unitId = existing?.unit_id ?? body.unit_id;
+    if (!unitId) return c.json({ error: "unit_id required" }, 400);
+
+    const turnId = typeof body.turn_id === "string" && body.turn_id.trim() ? body.turn_id.trim() : null;
+    const payloadHash = createHash("sha256")
+      .update(
+        JSON.stringify({
+          intent: body.intent,
+          unit_id: unitId,
+          text: body.text ?? "",
+          choice_id: body.choice_id ?? null,
+          idk: Boolean(body.idk),
+          continue_to_production: Boolean(body.continue_to_production),
+        }),
+      )
+      .digest("hex");
+
+    if (turnId) {
+      const claim = store.claimTurnRequest({
+        attemptId,
+        turnId,
+        payloadHash,
+        expectedRevision: body.expected_revision ?? currentRevision,
+      });
+      if (claim.status === "conflict") {
+        return c.json({ error: "turn_id already used with different payload" }, 409);
+      }
+      if (claim.status === "in_progress") {
+        return c.json({ error: "turn already in progress" }, 409);
+      }
+      if (claim.status === "completed") {
+        return c.json(claim.response as Record<string, unknown>);
+      }
+    }
+
+    const streamQuery = c.req.query("stream") === "1" ? "?stream=1" : "";
+    let targetPath: string;
+    let targetBody: Record<string, unknown>;
+
+    if (body.choice_id || body.idk || body.continue_to_production) {
+      targetPath = "/api/drill/mcq/submit";
+      targetBody = {
+        attempt_id: attemptId,
+        unit_id: unitId,
+        ...(body.choice_id ? { choice_id: body.choice_id } : {}),
+        ...(body.idk ? { idk: true } : {}),
+        ...(body.continue_to_production ? { continue_to_production: true } : {}),
+        latency_ms: body.latency_ms ?? null,
+      };
+    } else if (body.intent === "post_rep") {
+      const unit = resolveUnit(store.state, unitId);
+      const repPrompt = existing?.prompt ?? body.prompt ?? "";
+      targetPath = `/api/drill/explore${streamQuery}`;
+      targetBody = {
+        mode: "post_rep",
+        initial: `Completed practice on: ${repPrompt} (Unit: ${unit?.text ?? unitId})`,
+        reply: body.text ?? "",
+        promote_on_unit: false,
+        origin_prompt: repPrompt,
+        sketch_data_url: body.sketch_data_url ?? null,
+        rep_context: {
+          attempt_id: attemptId,
+          unit_id: unitId,
+          depth: (existing?.depth as Depth | undefined) ?? body.depth,
+          prompt: repPrompt,
+          probe_id: existing?.probe_id ?? null,
+          grade: (existing?.grade as Grade | undefined) ?? "good",
+        },
+      };
+    } else if (body.intent === "clarify" || body.intent === "hint") {
+      targetPath = `/api/drill/followup${streamQuery}`;
+      targetBody = {
+        attempt_id: attemptId,
+        unit_id: unitId,
+        depth: (existing?.depth as Depth | undefined) ?? body.depth,
+        prompt: existing?.prompt ?? body.prompt ?? "",
+        attempt: existing?.first_attempt ?? "",
+        feedback: existing?.turns[0]?.coach ?? "",
+        question: body.text ?? (body.intent === "hint" ? "Can I get a hint?" : ""),
+        clarify: true,
+        sketch_data_url: body.sketch_data_url ?? null,
+        latency_ms: body.latency_ms ?? null,
+        hints_used: body.hints_used ?? 0,
+        modality: body.modality,
+        bundled_unit_ids: body.bundled_unit_ids,
+      };
+    } else {
+      // intent === "check" | "reveal"
+      const hasPriorGradedTurns = Boolean(existing && existing.turns.some((t) => !t.failed && t.kind !== "clarify"));
+      const isReveal = body.intent === "reveal";
+      if (hasPriorGradedTurns) {
+        targetPath = `/api/drill/followup${streamQuery}`;
+        targetBody = {
+          attempt_id: attemptId,
+          unit_id: unitId,
+          depth: (existing?.depth as Depth | undefined) ?? body.depth,
+          prompt: existing?.prompt ?? body.prompt ?? "",
+          attempt: existing?.first_attempt ?? "",
+          feedback: existing?.turns[0]?.coach ?? "",
+          question: body.text ?? "",
+          show_pivot: isReveal,
+          revised_attempt: Boolean(body.revised_attempt),
+          submitted_starter: Boolean(body.submitted_starter),
+          sketch_data_url: body.sketch_data_url ?? null,
+          latency_ms: body.latency_ms ?? null,
+          hints_used: body.hints_used ?? 0,
+          modality: body.modality,
+          bundled_unit_ids: body.bundled_unit_ids,
+        };
+      } else {
+        targetPath = `/api/drill/check${streamQuery}`;
+        targetBody = {
+          attempt_id: attemptId,
+          unit_id: unitId,
+          depth: (existing?.depth as Depth | undefined) ?? body.depth,
+          prompt: existing?.prompt ?? body.prompt ?? "",
+          attempt: body.text ?? "",
+          show_pivot: isReveal,
+          submitted_starter: Boolean(body.submitted_starter),
+          sketch_data_url: body.sketch_data_url ?? null,
+          latency_ms: body.latency_ms ?? null,
+          hints_used: body.hints_used ?? 0,
+          modality: body.modality,
+          bundled_unit_ids: body.bundled_unit_ids,
+        };
+      }
+    }
+
+    const url = new URL(targetPath, c.req.url);
+    const headers = new Headers();
+    headers.set("content-type", "application/json");
+    const cookie = c.req.header("cookie");
+    if (cookie) headers.set("cookie", cookie);
+    const auth = c.req.header("authorization");
+    if (auth) headers.set("authorization", auth);
+
+    try {
+      const forwarded = new Request(url.toString(), {
+        method: "POST",
+        headers,
+        body: JSON.stringify(targetBody),
+        signal: c.req.raw.signal,
+      });
+      const res = await app.fetch(forwarded);
+      const ct = (res.headers.get("content-type") ?? "").toLowerCase();
+      if (turnId && res.ok && ct.includes("application/json")) {
+        const cloned = await res.clone().json().catch(() => null);
+        if (cloned) store.completeTurnRequest(attemptId, turnId, cloned);
+      } else if (turnId && !res.ok) {
+        store.failTurnRequest(attemptId, turnId);
+      } else if (turnId && ct.includes("text/event-stream")) {
+        // Streaming responses complete asynchronously; release in-progress lease so client retries aren't blocked.
+        store.failTurnRequest(attemptId, turnId);
+      }
+      return res;
+    } catch (err) {
+      if (turnId) store.failTurnRequest(attemptId, turnId);
+      throw err;
+    }
   });
 
   app.post("/api/drill/miss", async (c) => {
@@ -4888,8 +5370,10 @@ export function createApp({ registry, stores, webRoot, tutors, sandbox, keys, fi
   app.post("/api/memory/dream", async (c) => {
     const { user } = c.get("session");
     const store = stores.get(user.id);
+    const body = (await c.req.json().catch(() => null)) as { force?: boolean } | null;
+    const force = body?.force !== false;
     try {
-      const result = await runDreamForUser(user.id, store, { force: true });
+      const result = await runDreamForUser(user.id, store, { force });
       const logs = store.listDreamLogs(8);
       return c.json({ ...result, logs });
     } catch (e) {

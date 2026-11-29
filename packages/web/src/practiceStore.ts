@@ -53,6 +53,8 @@ export interface Beat {
 export interface UnitSession {
   scheduler: string;
   attemptId?: string;
+  revision?: number;
+  promotedExplorationId?: string | null;
   activeMs?: number;
   rep: DrillRep | null;
   beats: Beat[];
@@ -249,6 +251,10 @@ function normalizeSession(s: Partial<UnitSession> | null | undefined): UnitSessi
   return {
     scheduler: typeof s.scheduler === "string" ? s.scheduler : "rwkv",
     ...(typeof s.attemptId === "string" && s.attemptId ? { attemptId: s.attemptId } : {}),
+    ...(typeof s.revision === "number" && s.revision >= 0 ? { revision: s.revision } : {}),
+    ...(typeof s.promotedExplorationId === "string" && s.promotedExplorationId
+      ? { promotedExplorationId: s.promotedExplorationId }
+      : {}),
     ...(typeof s.activeMs === "number" && s.activeMs >= 0 ? { activeMs: s.activeMs } : {}),
     rep: s.rep && typeof s.rep.unit_id === "string" ? s.rep : null,
     beats: Array.isArray(s.beats) ? cleanBeats(s.beats, false) : [],
@@ -1675,6 +1681,7 @@ export function createPracticeStore(userId: string, opts: { autoLoad?: boolean }
               res.scheduler,
             );
             restored.attemptId = a.attempt_id;
+            if (typeof a.revision === "number") restored.revision = a.revision;
             if (typeof a.active_ms === "number" && a.active_ms > 0) restored.activeMs = a.active_ms;
             restored.beats = a.turns.map((t) => ({
               user: t.user,
@@ -1686,6 +1693,78 @@ export function createPracticeStore(userId: string, opts: { autoLoad?: boolean }
             }));
             s.sessions[a.unit_id] = restored;
             if (a.prompt && !s.promptMap[a.unit_id]) s.promptMap[a.unit_id] = a.prompt;
+            clearedStale = true;
+          }
+        }
+
+        // Cross-device post-rep sync: reconcile recent completed attempts by exact attempt_id
+        // (never overwriting a newer active attempt on the same unit or any pending local beat).
+        for (const ra of res.recent_attempts ?? []) {
+          if (ra.status !== "passed") continue;
+          const q = itemsById.get(ra.unit_id);
+          const localSess = s.sessions[ra.unit_id];
+          const toPostBeat = (t: (typeof ra.post_turns)[number]): Beat => {
+            const fix = t.rep_fix_applied;
+            const coachText =
+              fix && fix.changes.length > 0
+                ? `${t.coach}\n\n**Applied:** ${fix.changes.join(" · ")}`
+                : t.coach;
+            return {
+              user: t.user,
+              coach: coachText,
+              ...(t.question ? { question: t.question } : {}),
+              ...(t.added && t.added.length > 0 ? { added: t.added } : {}),
+              ...(t.failed ? { failed: true } : {}),
+            };
+          };
+
+          if (localSess && localSess.attemptId === ra.attempt_id) {
+            const hasPendingPost = localSess.postBeats.some((b) => b.pending);
+            const settledLocalPostCount = localSess.postBeats.filter((b) => !b.pending && !b.failed).length;
+            const serverHasMorePost = ra.post_turns.length > settledLocalPostCount;
+            const serverNewerRev = ra.revision > (localSess.revision ?? 0);
+            if (!hasPendingPost && (serverHasMorePost || (serverNewerRev && ra.post_turns.length >= settledLocalPostCount))) {
+              if (ra.post_turns.length > 0) {
+                localSess.postBeats = ra.post_turns.map(toPostBeat);
+              }
+              localSess.revision = ra.revision;
+              if (ra.promoted_exploration_id) localSess.promotedExplorationId = ra.promoted_exploration_id;
+              if (!localSess.passedVerdict && ra.result) localSess.passedVerdict = ra.result;
+              clearedStale = true;
+            }
+          } else if (!sessionHasWork(localSess) && ra.post_turns.length > 0 && !q?.due) {
+            const restored = emptyUnitSession(
+              {
+                unit_id: ra.unit_id,
+                text: q?.text ?? ra.prompt,
+                kind: q?.kind ?? "move",
+                topic: q?.topic ?? null,
+                depth: ra.depth,
+                prompt: ra.prompt,
+                attempt_id: ra.attempt_id,
+                rests_on: [],
+                p_imm: q?.p_imm ?? 0,
+                reviews: q?.reviews ?? 0,
+                prev_latency_ms: null,
+                first_latency_ms: null,
+              },
+              res.scheduler,
+            );
+            restored.attemptId = ra.attempt_id;
+            restored.revision = ra.revision;
+            restored.promotedExplorationId = ra.promoted_exploration_id;
+            restored.passedVerdict = ra.result;
+            restored.beats = ra.turns.map((t) => ({
+              user: t.user,
+              ...(t.kind ? { kind: t.kind } : {}),
+              coach: t.coach,
+              ...(t.failed ? { failed: true } : {}),
+              ...(t.annotations && t.annotations.length > 0 ? { annotations: t.annotations } : {}),
+              ...(t.added && t.added.length > 0 ? { added: t.added } : {}),
+            }));
+            restored.postBeats = ra.post_turns.map(toPostBeat);
+            s.sessions[ra.unit_id] = restored;
+            if (ra.prompt && !s.promptMap[ra.unit_id]) s.promptMap[ra.unit_id] = ra.prompt;
             clearedStale = true;
           }
         }

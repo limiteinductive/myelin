@@ -12,6 +12,7 @@ import {
   newPage,
   PageEditError,
   parseEvent,
+  uuidv7,
   type Depth,
   type McqOutcome,
   type McqRole,
@@ -24,8 +25,37 @@ import {
 export type Appended = MyelinEvent & { seq: number };
 export type Listener = (events: Appended[]) => void;
 
+export type LearningChangeKind =
+  | "unit"
+  | "message"
+  | "page"
+  | "attempt"
+  | "exploration"
+  | "briefing"
+  | "memory";
+
+export interface LearningChangeRecord {
+  seq: number;
+  source_kind: LearningChangeKind;
+  source_id: string;
+  revision: number;
+  reason: string;
+  changed_at: number;
+}
+
+export interface AttemptTurnRequestRecord {
+  attempt_id: string;
+  turn_id: string;
+  payload_hash: string;
+  expected_revision: number;
+  state: "in_progress" | "completed" | "failed";
+  lease_until: number | null;
+  response_json: string | null;
+  updated_at: number;
+}
+
 export class ConflictError extends Error {}
-/** A page edit made against a revision that is no longer current. The device reloads and rebases. */
+/** A page edit or optimistic-concurrency update made against a revision that is no longer current. */
 export class StaleError extends Error {}
 
 export interface StoredInlineAnnotation {
@@ -34,14 +64,25 @@ export interface StoredInlineAnnotation {
   kind: "slip" | "question" | "move";
 }
 
+export interface StoredRepFixApplied {
+  changes: string[];
+  grade?: string;
+  next_in_ms?: number | null;
+  reworded_unit?: string | null;
+}
+
 export interface StoredAttemptTurn {
+  id?: string;
+  revision?: number;
   user: string;
   coach: string;
   kind?: "clarify" | "starter";
+  question?: string;
   sketch?: string | null;
   failed?: boolean;
   annotations?: StoredInlineAnnotation[];
   added?: { unit_id: string; text: string; kind: string; observe_only: boolean }[];
+  rep_fix_applied?: StoredRepFixApplied;
 }
 
 export interface StoredMcqChoice {
@@ -99,6 +140,12 @@ export interface DrillAttemptRecord {
   prompt: string;
   first_attempt: string;
   turns: StoredAttemptTurn[];
+  /** Durable post-rep follow-up exchanges stored separately so they never corrupt practice assistance counts. */
+  post_turns?: StoredAttemptTurn[];
+  /** Monotonic optimistic-concurrency revision bumped on every committed attempt mutation. */
+  revision?: number;
+  /** Set when this attempt's discussion has been promoted into a standalone Exploration (idempotent). */
+  promoted_exploration_id?: string | null;
   status: "active" | "passed" | "abandoned";
   assistance_count: number;
   active_ms: number | null;
@@ -189,6 +236,8 @@ export class EventStore {
   readonly state: State;
   private listeners = new Set<Listener>();
   private dataVersion = 0;
+  private txDepth = 0;
+  private pendingPublish = false;
 
   constructor(
     readonly path: string,
@@ -219,6 +268,9 @@ export class EventStore {
         prompt TEXT NOT NULL,
         first_attempt TEXT NOT NULL,
         turns_json TEXT NOT NULL,
+        post_turns_json TEXT NOT NULL DEFAULT '[]',
+        revision INTEGER NOT NULL DEFAULT 0,
+        promoted_exploration_id TEXT,
         status TEXT NOT NULL,
         assistance_count INTEGER NOT NULL DEFAULT 0,
         active_ms INTEGER,
@@ -229,6 +281,31 @@ export class EventStore {
         updated_at INTEGER NOT NULL
       );
       CREATE INDEX IF NOT EXISTS drill_attempts_unit_status ON drill_attempts(unit_id, status, updated_at);
+      CREATE TABLE IF NOT EXISTS attempt_turn_requests (
+        attempt_id TEXT NOT NULL,
+        turn_id TEXT NOT NULL,
+        payload_hash TEXT NOT NULL,
+        expected_revision INTEGER NOT NULL,
+        state TEXT NOT NULL,
+        lease_until INTEGER,
+        response_json TEXT,
+        updated_at INTEGER NOT NULL,
+        PRIMARY KEY(attempt_id, turn_id)
+      );
+      CREATE TABLE IF NOT EXISTS learning_changes (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT,
+        source_kind TEXT NOT NULL,
+        source_id TEXT NOT NULL,
+        revision INTEGER NOT NULL DEFAULT 0,
+        reason TEXT NOT NULL,
+        changed_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS learning_changes_source_idx ON learning_changes(source_kind, source_id);
+      CREATE TABLE IF NOT EXISTS consumer_checkpoints (
+        consumer TEXT PRIMARY KEY,
+        last_seq INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
       CREATE TABLE IF NOT EXISTS briefings (
         id TEXT PRIMARY KEY,
         title TEXT NOT NULL,
@@ -322,8 +399,120 @@ export class EventStore {
     if (!attemptCols.some((c) => c.name === "exercise_json")) {
       this.db.exec("ALTER TABLE drill_attempts ADD COLUMN exercise_json TEXT");
     }
+    if (!attemptCols.some((c) => c.name === "post_turns_json")) {
+      this.db.exec("ALTER TABLE drill_attempts ADD COLUMN post_turns_json TEXT NOT NULL DEFAULT '[]'");
+    }
+    if (!attemptCols.some((c) => c.name === "revision")) {
+      this.db.exec("ALTER TABLE drill_attempts ADD COLUMN revision INTEGER NOT NULL DEFAULT 0");
+    }
+    if (!attemptCols.some((c) => c.name === "promoted_exploration_id")) {
+      this.db.exec("ALTER TABLE drill_attempts ADD COLUMN promoted_exploration_id TEXT");
+    }
     this.state = emptyState(scheduler);
     this.catchUp();
+  }
+
+  /**
+   * Executes `fn` inside a single immediate SQLite transaction, supporting nested re-entry.
+   * Never hold this transaction open across async/network/LLM work.
+   */
+  runInTransaction<T>(fn: () => T): T {
+    const isOutermost = this.txDepth === 0;
+    if (isOutermost) {
+      this.catchUp();
+      this.db.exec("BEGIN IMMEDIATE");
+    }
+    this.txDepth++;
+    let committed = false;
+    try {
+      const result = fn();
+      this.txDepth--;
+      if (isOutermost) {
+        this.db.exec("COMMIT");
+        committed = true;
+      }
+      if (isOutermost && this.pendingPublish) {
+        this.pendingPublish = false;
+        this.dataVersion = this.readDataVersion();
+        this.publish(this.read(this.state.seq, -1));
+      }
+      return result;
+    } catch (err) {
+      if (!committed) {
+        if (isOutermost) {
+          this.txDepth = 0;
+          this.pendingPublish = false;
+          try {
+            this.db.exec("ROLLBACK");
+          } catch {
+            /* ignore rollback error */
+          }
+        } else {
+          this.txDepth = Math.max(0, this.txDepth - 1);
+        }
+      }
+      throw err;
+    }
+  }
+
+  recordLearningChange(entry: {
+    source_kind: LearningChangeKind;
+    source_id: string;
+    revision?: number;
+    reason: string;
+    changed_at?: number;
+  }): number {
+    const res = this.db
+      .prepare(
+        `INSERT INTO learning_changes (source_kind, source_id, revision, reason, changed_at)
+         VALUES (?, ?, ?, ?, ?)`,
+      )
+      .run(
+        entry.source_kind,
+        entry.source_id,
+        Math.max(0, Math.round(entry.revision ?? 0)),
+        entry.reason,
+        Math.round(entry.changed_at ?? Date.now()),
+      );
+    return Number(res.lastInsertRowid);
+  }
+
+  listLearningChanges(afterSeq = 0, limit = 500): LearningChangeRecord[] {
+    const rows = this.db
+      .prepare("SELECT seq, source_kind, source_id, revision, reason, changed_at FROM learning_changes WHERE seq > ? ORDER BY seq ASC LIMIT ?")
+      .all(Math.max(0, Math.round(afterSeq)), Math.max(1, limit)) as unknown as Record<string, unknown>[];
+    return rows.map((r) => ({
+      seq: Number(r.seq ?? 0),
+      source_kind: String(r.source_kind) as LearningChangeKind,
+      source_id: String(r.source_id),
+      revision: Number(r.revision ?? 0),
+      reason: String(r.reason),
+      changed_at: Number(r.changed_at ?? 0),
+    }));
+  }
+
+  latestLearningChangeSeq(): number {
+    const r = this.db.prepare("SELECT COALESCE(MAX(seq), 0) AS seq FROM learning_changes").get() as { seq?: number } | undefined;
+    return Number(r?.seq ?? 0);
+  }
+
+  getConsumerCheckpoint(consumer: string): number | null {
+    const r = this.db
+      .prepare("SELECT last_seq FROM consumer_checkpoints WHERE consumer = ?")
+      .get(consumer) as { last_seq?: number } | undefined;
+    return r ? Number(r.last_seq ?? 0) : null;
+  }
+
+  setConsumerCheckpoint(consumer: string, lastSeq: number, now = Date.now()): void {
+    this.db
+      .prepare(
+        `INSERT INTO consumer_checkpoints (consumer, last_seq, updated_at)
+         VALUES (?, ?, ?)
+         ON CONFLICT(consumer) DO UPDATE SET
+          last_seq = excluded.last_seq,
+          updated_at = excluded.updated_at`,
+      )
+      .run(consumer, Math.max(0, Math.round(lastSeq)), Math.round(now));
   }
 
   get head(): number {
@@ -347,22 +536,20 @@ export class EventStore {
   /**
    * Appends a batch atomically. Each event is validated first; one bad event rejects the batch.
    * An id already in the log is a retry: it returns the existing seq if the content matches and
-   * throws ConflictError if it does not.
+   * throws ConflictError if it does not. Supports running inside a shared outer `runInTransaction()`.
    */
   append(inputs: unknown[]): { id: string; seq: number; duplicate: boolean }[] {
     const events = inputs.map((i) => parseEvent(i));
-    this.catchUp();
-    const out: { id: string; seq: number; duplicate: boolean }[] = [];
-    const find = this.db.prepare("SELECT * FROM events WHERE id = ?");
-    const insert = this.db.prepare("INSERT INTO events (id, device_id, ts, type, v, payload) VALUES (?, ?, ?, ?, ?, ?)");
-    // Page events are checked against scratch copies of the pages, so later edits in the batch see earlier ones.
-    const scratch = new Map<string, PageState | null>();
-    const page = (id: string) => {
-      if (!scratch.has(id)) scratch.set(id, this.state.pages[id] ? structuredClone(this.state.pages[id]) : null);
-      return scratch.get(id)!;
-    };
-    this.db.exec("BEGIN IMMEDIATE");
-    try {
+    return this.runInTransaction(() => {
+      const out: { id: string; seq: number; duplicate: boolean }[] = [];
+      const find = this.db.prepare("SELECT * FROM events WHERE id = ?");
+      const insert = this.db.prepare("INSERT INTO events (id, device_id, ts, type, v, payload) VALUES (?, ?, ?, ?, ?, ?)");
+      // Page events are checked against scratch copies of the pages, so later edits in the batch see earlier ones.
+      const scratch = new Map<string, PageState | null>();
+      const page = (id: string) => {
+        if (!scratch.has(id)) scratch.set(id, this.state.pages[id] ? structuredClone(this.state.pages[id]) : null);
+        return scratch.get(id)!;
+      };
       for (const e of events) {
         const existing = find.get(e.id) as unknown as Row | undefined;
         if (existing) {
@@ -387,17 +574,72 @@ export class EventStore {
           if (!page(e.payload.page_id)) throw new EventError(`no page ${e.payload.page_id}`);
         }
         const r = insert.run(e.id, e.device_id, e.ts, e.type, e.v, JSON.stringify(e.payload));
-        out.push({ id: e.id, seq: Number(r.lastInsertRowid), duplicate: false });
+        const seq = Number(r.lastInsertRowid);
+        out.push({ id: e.id, seq, duplicate: false });
+        this.pendingPublish = true;
+        this.recordEventLearningChanges(e, seq);
       }
-      this.db.exec("COMMIT");
-    } catch (err) {
-      this.db.exec("ROLLBACK");
-      throw err;
+      return out;
+    });
+  }
+
+  private recordEventLearningChanges(e: MyelinEvent, seq: number): void {
+    switch (e.type) {
+      case "unit.found":
+      case "unit.reworded":
+      case "unit.retired":
+      case "unit.linked":
+      case "unit.probed":
+      case "unit.observed":
+        this.recordLearningChange({
+          source_kind: "unit",
+          source_id: e.payload.unit_id,
+          revision: seq,
+          reason: e.type,
+          changed_at: e.ts,
+        });
+        break;
+      case "unit.merged":
+        this.recordLearningChange({
+          source_kind: "unit",
+          source_id: e.payload.unit_id,
+          revision: seq,
+          reason: e.type,
+          changed_at: e.ts,
+        });
+        for (const mid of e.payload.merged) {
+          this.recordLearningChange({
+            source_kind: "unit",
+            source_id: mid,
+            revision: seq,
+            reason: "unit.merged.source",
+            changed_at: e.ts,
+          });
+        }
+        break;
+      case "message.added":
+        this.recordLearningChange({
+          source_kind: "message",
+          source_id: e.id,
+          revision: seq,
+          reason: e.type,
+          changed_at: e.ts,
+        });
+        break;
+      case "page.created":
+      case "page.edited":
+      case "page.ran":
+        this.recordLearningChange({
+          source_kind: "page",
+          source_id: e.payload.page_id,
+          revision: seq,
+          reason: e.type,
+          changed_at: e.ts,
+        });
+        break;
+      default:
+        break;
     }
-    // Read back rather than publish the batch alone: another process may have appended just before it.
-    this.dataVersion = this.readDataVersion();
-    this.publish(this.read(this.state.seq, -1));
-    return out;
   }
 
   subscribe(fn: Listener): () => void {
@@ -437,6 +679,9 @@ export class EventStore {
       prompt: String(r.prompt),
       first_attempt: String(r.first_attempt),
       turns: JSON.parse(String(r.turns_json || "[]")) as StoredAttemptTurn[],
+      post_turns: JSON.parse(String(r.post_turns_json || "[]")) as StoredAttemptTurn[],
+      revision: Number(r.revision ?? 0),
+      promoted_exploration_id: typeof r.promoted_exploration_id === "string" && r.promoted_exploration_id ? r.promoted_exploration_id : null,
       status: (r.status === "passed" || r.status === "abandoned" ? r.status : "active"),
       assistance_count: Number(r.assistance_count ?? 0),
       active_ms: typeof r.active_ms === "number" ? r.active_ms : null,
@@ -473,6 +718,30 @@ export class EventStore {
           .prepare("SELECT * FROM drill_attempts WHERE updated_at >= ? ORDER BY updated_at DESC LIMIT ?")
           .all(sinceTs, Math.max(1, limit)) as unknown as Record<string, unknown>[]);
     return rows.map((r) => this.parseAttemptRow(r));
+  }
+
+  /**
+   * Returns bounded recent completed attempts (at most one newest completed attempt per unit)
+   * so `/api/drill/queue` can hydrate post-rep discussions and verdicts across reloads/devices.
+   */
+  listRecentCompletedAttempts(limit = 16, sinceTs = 0): DrillAttemptRecord[] {
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM drill_attempts
+         WHERE status = 'passed' AND (updated_at >= ? OR post_turns_json != '[]')
+         ORDER BY updated_at DESC LIMIT ?`,
+      )
+      .all(sinceTs, Math.max(1, limit * 3)) as unknown as Record<string, unknown>[];
+    const seen = new Set<string>();
+    const out: DrillAttemptRecord[] = [];
+    for (const r of rows) {
+      const rec = this.parseAttemptRow(r);
+      if (seen.has(rec.unit_id)) continue;
+      seen.add(rec.unit_id);
+      out.push(rec);
+      if (out.length >= limit) break;
+    }
+    return out;
   }
 
   /**
@@ -529,45 +798,234 @@ export class EventStore {
     return out;
   }
 
-  upsertAttempt(rec: DrillAttemptRecord): void {
+  /**
+   * Inserts or updates a drill attempt while preserving existing `post_turns_json` and
+   * `promoted_exploration_id` when omitted, bumping `revision` atomically, and emitting a
+   * `learning_changes` row. Returns the new committed `revision`.
+   */
+  upsertAttempt(rec: DrillAttemptRecord): number {
+    return this.runInTransaction(() => {
+      const existing = this.getAttempt(rec.attempt_id);
+      const nextRevision = Math.max((existing?.revision ?? 0) + 1, rec.revision ?? 0);
+      const postTurnsJson =
+        rec.post_turns !== undefined
+          ? JSON.stringify(rec.post_turns)
+          : JSON.stringify(existing?.post_turns ?? []);
+      const promotedId =
+        rec.promoted_exploration_id !== undefined
+          ? rec.promoted_exploration_id
+          : (existing?.promoted_exploration_id ?? null);
+      this.db
+        .prepare(
+          `INSERT INTO drill_attempts
+            (attempt_id, unit_id, depth, prompt, first_attempt, turns_json, post_turns_json, revision, promoted_exploration_id, status, assistance_count, active_ms, probe_id, grade, result_json, mcq_json, exercise_json, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(attempt_id) DO UPDATE SET
+            depth = excluded.depth,
+            prompt = excluded.prompt,
+            first_attempt = excluded.first_attempt,
+            turns_json = excluded.turns_json,
+            post_turns_json = excluded.post_turns_json,
+            revision = excluded.revision,
+            promoted_exploration_id = excluded.promoted_exploration_id,
+            status = excluded.status,
+            assistance_count = excluded.assistance_count,
+            active_ms = excluded.active_ms,
+            probe_id = COALESCE(excluded.probe_id, drill_attempts.probe_id),
+            grade = COALESCE(excluded.grade, drill_attempts.grade),
+            result_json = COALESCE(excluded.result_json, drill_attempts.result_json),
+            mcq_json = COALESCE(excluded.mcq_json, drill_attempts.mcq_json),
+            exercise_json = COALESCE(drill_attempts.exercise_json, excluded.exercise_json),
+            updated_at = excluded.updated_at`,
+        )
+        .run(
+          rec.attempt_id,
+          rec.unit_id,
+          rec.depth,
+          rec.prompt,
+          rec.first_attempt,
+          JSON.stringify(rec.turns),
+          postTurnsJson,
+          nextRevision,
+          promotedId,
+          rec.status,
+          rec.assistance_count,
+          rec.active_ms,
+          rec.probe_id,
+          rec.grade,
+          rec.result ? JSON.stringify(rec.result) : null,
+          rec.mcq ? JSON.stringify(rec.mcq) : null,
+          rec.exercise ? JSON.stringify(rec.exercise) : null,
+          rec.created_at,
+          rec.updated_at,
+        );
+      this.recordLearningChange({
+        source_kind: "attempt",
+        source_id: rec.attempt_id,
+        revision: nextRevision,
+        reason: rec.status === "abandoned" ? "attempt.abandoned" : "attempt.upserted",
+        changed_at: rec.updated_at,
+      });
+      return nextRevision;
+    });
+  }
+
+  /**
+   * Appends a single post-rep follow-up exchange onto `drill_attempts.post_turns_json`,
+   * incrementing `revision` and emitting a `learning_changes` entry so FTS5 and Dreaming see it.
+   */
+  appendAttemptPostTurn(
+    attemptId: string,
+    turn: StoredAttemptTurn,
+    opts?: { expectedRevision?: number; now?: number; updatedResult?: Record<string, unknown> | null; updatedGrade?: string | null },
+  ): DrillAttemptRecord | null {
+    return this.runInTransaction(() => {
+      const existing = this.getAttempt(attemptId);
+      if (!existing) return null;
+      const curRev = existing.revision ?? 0;
+      if (opts?.expectedRevision !== undefined && opts.expectedRevision !== curRev) {
+        throw new StaleError(`attempt ${attemptId} revision mismatch (expected ${opts.expectedRevision}, current ${curRev})`);
+      }
+      const now = opts?.now ?? Date.now();
+      const nextRevision = curRev + 1;
+      const stamped: StoredAttemptTurn = {
+        ...turn,
+        id: turn.id || uuidv7(now),
+        revision: nextRevision,
+      };
+      const nextPostTurns = [...(existing.post_turns ?? []), stamped].slice(-60);
+      const nextResult = opts?.updatedResult !== undefined ? opts.updatedResult : existing.result;
+      const nextGrade = opts?.updatedGrade !== undefined ? opts.updatedGrade : existing.grade;
+      this.db
+        .prepare(
+          `UPDATE drill_attempts
+           SET post_turns_json = ?, revision = ?, grade = ?, result_json = ?, updated_at = ?
+           WHERE attempt_id = ?`,
+        )
+        .run(
+          JSON.stringify(nextPostTurns),
+          nextRevision,
+          nextGrade,
+          nextResult ? JSON.stringify(nextResult) : null,
+          now,
+          attemptId,
+        );
+      this.recordLearningChange({
+        source_kind: "attempt",
+        source_id: attemptId,
+        revision: nextRevision,
+        reason: "attempt.post_turn",
+        changed_at: now,
+      });
+      return this.getAttempt(attemptId);
+    });
+  }
+
+  /** Records the promoted Exploration ID on an attempt atomically (idempotent promotion provenance). */
+  setAttemptPromotedExploration(attemptId: string, explorationId: string, now = Date.now()): DrillAttemptRecord | null {
+    return this.runInTransaction(() => {
+      const existing = this.getAttempt(attemptId);
+      if (!existing) return null;
+      const nextRevision = (existing.revision ?? 0) + 1;
+      this.db
+        .prepare(
+          `UPDATE drill_attempts
+           SET promoted_exploration_id = ?, revision = ?, updated_at = ?
+           WHERE attempt_id = ?`,
+        )
+        .run(explorationId, nextRevision, now, attemptId);
+      this.recordLearningChange({
+        source_kind: "attempt",
+        source_id: attemptId,
+        revision: nextRevision,
+        reason: "attempt.promoted",
+        changed_at: now,
+      });
+      return this.getAttempt(attemptId);
+    });
+  }
+
+  // --- Idempotent Turn Receipts (`attempt_turn_requests`) ---
+
+  getTurnRequest(attemptId: string, turnId: string): AttemptTurnRequestRecord | null {
+    const r = this.db
+      .prepare("SELECT * FROM attempt_turn_requests WHERE attempt_id = ? AND turn_id = ?")
+      .get(attemptId, turnId) as Record<string, unknown> | undefined;
+    if (!r) return null;
+    const state = r.state === "completed" || r.state === "failed" ? r.state : "in_progress";
+    return {
+      attempt_id: String(r.attempt_id),
+      turn_id: String(r.turn_id),
+      payload_hash: String(r.payload_hash),
+      expected_revision: Number(r.expected_revision ?? 0),
+      state,
+      lease_until: typeof r.lease_until === "number" ? r.lease_until : null,
+      response_json: typeof r.response_json === "string" ? r.response_json : null,
+      updated_at: Number(r.updated_at ?? 0),
+    };
+  }
+
+  claimTurnRequest(args: {
+    attemptId: string;
+    turnId: string;
+    payloadHash: string;
+    expectedRevision: number;
+    leaseMs?: number;
+    now?: number;
+  }):
+    | { status: "claimed" }
+    | { status: "completed"; response: unknown }
+    | { status: "in_progress" }
+    | { status: "conflict" } {
+    return this.runInTransaction(() => {
+      const now = args.now ?? Date.now();
+      const leaseUntil = now + (args.leaseMs ?? 120_000);
+      const existing = this.getTurnRequest(args.attemptId, args.turnId);
+      if (existing) {
+        if (existing.payload_hash !== args.payloadHash) return { status: "conflict" };
+        if (existing.state === "completed" && existing.response_json) {
+          return { status: "completed", response: JSON.parse(existing.response_json) };
+        }
+        if (existing.state === "in_progress" && existing.lease_until && existing.lease_until > now) {
+          return { status: "in_progress" };
+        }
+        this.db
+          .prepare(
+            `UPDATE attempt_turn_requests
+             SET state = 'in_progress', lease_until = ?, updated_at = ?
+             WHERE attempt_id = ? AND turn_id = ?`,
+          )
+          .run(leaseUntil, now, args.attemptId, args.turnId);
+        return { status: "claimed" };
+      }
+      this.db
+        .prepare(
+          `INSERT INTO attempt_turn_requests (attempt_id, turn_id, payload_hash, expected_revision, state, lease_until, response_json, updated_at)
+           VALUES (?, ?, ?, ?, 'in_progress', ?, NULL, ?)`,
+        )
+        .run(args.attemptId, args.turnId, args.payloadHash, args.expectedRevision, leaseUntil, now);
+      return { status: "claimed" };
+    });
+  }
+
+  completeTurnRequest(attemptId: string, turnId: string, response: unknown, now = Date.now()): void {
     this.db
       .prepare(
-        `INSERT INTO drill_attempts
-          (attempt_id, unit_id, depth, prompt, first_attempt, turns_json, status, assistance_count, active_ms, probe_id, grade, result_json, mcq_json, exercise_json, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT(attempt_id) DO UPDATE SET
-          depth = excluded.depth,
-          prompt = excluded.prompt,
-          first_attempt = excluded.first_attempt,
-          turns_json = excluded.turns_json,
-          status = excluded.status,
-          assistance_count = excluded.assistance_count,
-          active_ms = excluded.active_ms,
-          probe_id = COALESCE(excluded.probe_id, drill_attempts.probe_id),
-          grade = COALESCE(excluded.grade, drill_attempts.grade),
-          result_json = COALESCE(excluded.result_json, drill_attempts.result_json),
-          mcq_json = COALESCE(excluded.mcq_json, drill_attempts.mcq_json),
-          exercise_json = COALESCE(drill_attempts.exercise_json, excluded.exercise_json),
-          updated_at = excluded.updated_at`,
+        `UPDATE attempt_turn_requests
+         SET state = 'completed', lease_until = NULL, response_json = ?, updated_at = ?
+         WHERE attempt_id = ? AND turn_id = ?`,
       )
-      .run(
-        rec.attempt_id,
-        rec.unit_id,
-        rec.depth,
-        rec.prompt,
-        rec.first_attempt,
-        JSON.stringify(rec.turns),
-        rec.status,
-        rec.assistance_count,
-        rec.active_ms,
-        rec.probe_id,
-        rec.grade,
-        rec.result ? JSON.stringify(rec.result) : null,
-        rec.mcq ? JSON.stringify(rec.mcq) : null,
-        rec.exercise ? JSON.stringify(rec.exercise) : null,
-        rec.created_at,
-        rec.updated_at,
-      );
+      .run(JSON.stringify(response), now, attemptId, turnId);
+  }
+
+  failTurnRequest(attemptId: string, turnId: string, now = Date.now()): void {
+    this.db
+      .prepare(
+        `UPDATE attempt_turn_requests
+         SET state = 'failed', lease_until = NULL, updated_at = ?
+         WHERE attempt_id = ? AND turn_id = ?`,
+      )
+      .run(now, attemptId, turnId);
   }
 
   /** Returns the latest MCQ issued for a given sitting (if any). */
@@ -620,47 +1078,53 @@ export class EventStore {
     maxForRole = 1,
   ): boolean {
     if (maxForRole <= 0) return false;
-    this.db.exec("BEGIN IMMEDIATE");
-    try {
+    return this.runInTransaction(() => {
       const existingUnit = this.db
         .prepare("SELECT 1 FROM mcq_issuances WHERE sitting_id = ? AND unit_id = ? LIMIT 1")
         .get(sittingId, unitId);
-      if (existingUnit) {
-        this.db.exec("ROLLBACK");
-        return false;
-      }
+      if (existingUnit) return false;
       const row = this.db
         .prepare("SELECT COUNT(*) as n FROM mcq_issuances WHERE sitting_id = ? AND role = ?")
         .get(sittingId, role) as { n?: number } | undefined;
-      if (Number(row?.n ?? 0) >= maxForRole) {
-        this.db.exec("ROLLBACK");
-        return false;
-      }
+      if (Number(row?.n ?? 0) >= maxForRole) return false;
       const res = this.db
         .prepare("INSERT OR IGNORE INTO mcq_issuances (attempt_id, sitting_id, unit_id, role, created_at) VALUES (?, ?, ?, ?, ?)")
         .run(attemptId, sittingId, unitId, role, now);
-      this.db.exec("COMMIT");
       return Number(res.changes ?? 0) > 0;
-    } catch (err) {
-      try {
-        this.db.exec("ROLLBACK");
-      } catch {
-        /* ignore */
-      }
-      throw err;
-    }
+    });
   }
 
   abandonActiveAttempts(unitId: string, exceptAttemptId?: string, now = Date.now()): void {
-    if (exceptAttemptId) {
-      this.db
-        .prepare("UPDATE drill_attempts SET status = 'abandoned', updated_at = ? WHERE unit_id = ? AND status = 'active' AND attempt_id != ?")
-        .run(now, unitId, exceptAttemptId);
-    } else {
-      this.db
-        .prepare("UPDATE drill_attempts SET status = 'abandoned', updated_at = ? WHERE unit_id = ? AND status = 'active'")
-        .run(now, unitId);
-    }
+    this.runInTransaction(() => {
+      const affected = (
+        exceptAttemptId
+          ? this.db
+              .prepare("SELECT attempt_id, revision FROM drill_attempts WHERE unit_id = ? AND status = 'active' AND attempt_id != ?")
+              .all(unitId, exceptAttemptId)
+          : this.db
+              .prepare("SELECT attempt_id, revision FROM drill_attempts WHERE unit_id = ? AND status = 'active'")
+              .all(unitId)
+      ) as unknown as { attempt_id: string; revision: number }[];
+      if (affected.length === 0) return;
+      if (exceptAttemptId) {
+        this.db
+          .prepare("UPDATE drill_attempts SET status = 'abandoned', revision = revision + 1, updated_at = ? WHERE unit_id = ? AND status = 'active' AND attempt_id != ?")
+          .run(now, unitId, exceptAttemptId);
+      } else {
+        this.db
+          .prepare("UPDATE drill_attempts SET status = 'abandoned', revision = revision + 1, updated_at = ? WHERE unit_id = ? AND status = 'active'")
+          .run(now, unitId);
+      }
+      for (const row of affected) {
+        this.recordLearningChange({
+          source_kind: "attempt",
+          source_id: String(row.attempt_id),
+          revision: Number(row.revision ?? 0) + 1,
+          reason: "attempt.abandoned",
+          changed_at: now,
+        });
+      }
+    });
   }
 
   // --- Durable per-user Briefings (atomic SQLite storage + cross-device discussion & crux progress) ---
@@ -691,44 +1155,72 @@ export class EventStore {
   }
 
   saveBriefing(b: BriefingRecord): void {
-    this.db
-      .prepare(
-        `INSERT INTO briefings
-          (id, title, source, body, skipped_known_json, cruxes_json, demonstrated_cruxes_json, turns_json, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT(id) DO UPDATE SET
-          title = excluded.title,
-          source = excluded.source,
-          body = excluded.body,
-          skipped_known_json = excluded.skipped_known_json,
-          cruxes_json = excluded.cruxes_json,
-          demonstrated_cruxes_json = excluded.demonstrated_cruxes_json,
-          turns_json = excluded.turns_json,
-          updated_at = excluded.updated_at`,
-      )
-      .run(
-        b.id,
-        b.title,
-        b.source,
-        b.body,
-        JSON.stringify(b.skipped_known),
-        JSON.stringify(b.cruxes),
-        JSON.stringify(b.demonstrated_cruxes),
-        JSON.stringify(b.turns),
-        b.created_at,
-        b.updated_at,
-      );
+    this.runInTransaction(() => {
+      this.db
+        .prepare(
+          `INSERT INTO briefings
+            (id, title, source, body, skipped_known_json, cruxes_json, demonstrated_cruxes_json, turns_json, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(id) DO UPDATE SET
+            title = excluded.title,
+            source = excluded.source,
+            body = excluded.body,
+            skipped_known_json = excluded.skipped_known_json,
+            cruxes_json = excluded.cruxes_json,
+            demonstrated_cruxes_json = excluded.demonstrated_cruxes_json,
+            turns_json = excluded.turns_json,
+            updated_at = excluded.updated_at`,
+        )
+        .run(
+          b.id,
+          b.title,
+          b.source,
+          b.body,
+          JSON.stringify(b.skipped_known),
+          JSON.stringify(b.cruxes),
+          JSON.stringify(b.demonstrated_cruxes),
+          JSON.stringify(b.turns),
+          b.created_at,
+          b.updated_at,
+        );
+      this.recordLearningChange({
+        source_kind: "briefing",
+        source_id: b.id,
+        revision: b.turns.length,
+        reason: "briefing.saved",
+        changed_at: b.updated_at,
+      });
+    });
   }
 
   updateBriefingProgress(id: string, turns: StoredBriefingTurn[], demonstratedCruxes: number[], now = Date.now()): void {
-    this.db
-      .prepare("UPDATE briefings SET turns_json = ?, demonstrated_cruxes_json = ?, updated_at = ? WHERE id = ?")
-      .run(JSON.stringify(turns), JSON.stringify(demonstratedCruxes), now, id);
+    this.runInTransaction(() => {
+      this.db
+        .prepare("UPDATE briefings SET turns_json = ?, demonstrated_cruxes_json = ?, updated_at = ? WHERE id = ?")
+        .run(JSON.stringify(turns), JSON.stringify(demonstratedCruxes), now, id);
+      this.recordLearningChange({
+        source_kind: "briefing",
+        source_id: id,
+        revision: turns.length,
+        reason: "briefing.progress",
+        changed_at: now,
+      });
+    });
   }
 
   deleteBriefing(id: string): boolean {
-    const info = this.db.prepare("DELETE FROM briefings WHERE id = ?").run(id);
-    return Number(info.changes ?? 0) > 0;
+    return this.runInTransaction(() => {
+      const info = this.db.prepare("DELETE FROM briefings WHERE id = ?").run(id);
+      const deleted = Number(info.changes ?? 0) > 0;
+      if (deleted) {
+        this.recordLearningChange({
+          source_kind: "briefing",
+          source_id: id,
+          reason: "briefing.deleted",
+        });
+      }
+      return deleted;
+    });
   }
 
   // --- Durable per-user Explorations (atomic SQLite storage + sidebar + cross-device sync) ---
@@ -769,35 +1261,44 @@ export class EventStore {
   }
 
   saveExploration(e: ExplorationRecord): void {
-    const existing = this.getExploration(e.id);
-    const archivedFlag = e.archived !== undefined ? (e.archived ? 1 : 0) : existing?.archived ? 1 : 0;
-    const totalTurns = Math.max(e.total_turns ?? 0, existing?.total_turns ?? 0, e.turns.length);
-    const turnCount = e.crystallized_turn_count ?? existing?.crystallized_turn_count ?? 0;
-    const crystallizedUnits = e.crystallized_units ?? existing?.crystallized_units ?? [];
-    this.db
-      .prepare(
-        `INSERT INTO explorations (id, title, turns_json, archived, total_turns, crystallized_turn_count, crystallized_units_json, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT(id) DO UPDATE SET
-          title = excluded.title,
-          turns_json = excluded.turns_json,
-          archived = excluded.archived,
-          total_turns = excluded.total_turns,
-          crystallized_turn_count = excluded.crystallized_turn_count,
-          crystallized_units_json = excluded.crystallized_units_json,
-          updated_at = excluded.updated_at`,
-      )
-      .run(
-        e.id,
-        e.title,
-        JSON.stringify(e.turns),
-        archivedFlag,
-        totalTurns,
-        turnCount,
-        JSON.stringify(crystallizedUnits),
-        e.created_at,
-        e.updated_at,
-      );
+    this.runInTransaction(() => {
+      const existing = this.getExploration(e.id);
+      const archivedFlag = e.archived !== undefined ? (e.archived ? 1 : 0) : existing?.archived ? 1 : 0;
+      const totalTurns = Math.max(e.total_turns ?? 0, existing?.total_turns ?? 0, e.turns.length);
+      const turnCount = e.crystallized_turn_count ?? existing?.crystallized_turn_count ?? 0;
+      const crystallizedUnits = e.crystallized_units ?? existing?.crystallized_units ?? [];
+      this.db
+        .prepare(
+          `INSERT INTO explorations (id, title, turns_json, archived, total_turns, crystallized_turn_count, crystallized_units_json, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(id) DO UPDATE SET
+            title = excluded.title,
+            turns_json = excluded.turns_json,
+            archived = excluded.archived,
+            total_turns = excluded.total_turns,
+            crystallized_turn_count = excluded.crystallized_turn_count,
+            crystallized_units_json = excluded.crystallized_units_json,
+            updated_at = excluded.updated_at`,
+        )
+        .run(
+          e.id,
+          e.title,
+          JSON.stringify(e.turns),
+          archivedFlag,
+          totalTurns,
+          turnCount,
+          JSON.stringify(crystallizedUnits),
+          e.created_at,
+          e.updated_at,
+        );
+      this.recordLearningChange({
+        source_kind: "exploration",
+        source_id: e.id,
+        revision: totalTurns,
+        reason: "exploration.saved",
+        changed_at: e.updated_at,
+      });
+    });
   }
 
   updateExplorationCrystallization(
@@ -824,15 +1325,36 @@ export class EventStore {
   }
 
   archiveExploration(id: string, archived = true, now = Date.now()): boolean {
-    const info = this.db
-      .prepare("UPDATE explorations SET archived = ?, updated_at = ? WHERE id = ?")
-      .run(archived ? 1 : 0, now, id);
-    return Number(info.changes ?? 0) > 0;
+    return this.runInTransaction(() => {
+      const info = this.db
+        .prepare("UPDATE explorations SET archived = ?, updated_at = ? WHERE id = ?")
+        .run(archived ? 1 : 0, now, id);
+      const changed = Number(info.changes ?? 0) > 0;
+      if (changed) {
+        this.recordLearningChange({
+          source_kind: "exploration",
+          source_id: id,
+          reason: archived ? "exploration.archived" : "exploration.unarchived",
+          changed_at: now,
+        });
+      }
+      return changed;
+    });
   }
 
   deleteExploration(id: string): boolean {
-    const info = this.db.prepare("DELETE FROM explorations WHERE id = ?").run(id);
-    return Number(info.changes ?? 0) > 0;
+    return this.runInTransaction(() => {
+      const info = this.db.prepare("DELETE FROM explorations WHERE id = ?").run(id);
+      const deleted = Number(info.changes ?? 0) > 0;
+      if (deleted) {
+        this.recordLearningChange({
+          source_kind: "exploration",
+          source_id: id,
+          reason: "exploration.deleted",
+        });
+      }
+      return deleted;
+    });
   }
 
   // --- Lean Agent Memory (learner.md) & Offline Dreaming Consolidation Logs ---
@@ -852,27 +1374,36 @@ export class EventStore {
   }
 
   saveAgentMemory(rec: AgentMemoryRecord): void {
-    this.db
-      .prepare(
-        `INSERT INTO agent_memory (key, content, last_dream_seq, last_dream_at, dream_count, updated_at, updated_by)
-         VALUES (?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT(key) DO UPDATE SET
-          content = excluded.content,
-          last_dream_seq = excluded.last_dream_seq,
-          last_dream_at = excluded.last_dream_at,
-          dream_count = excluded.dream_count,
-          updated_at = excluded.updated_at,
-          updated_by = excluded.updated_by`,
-      )
-      .run(
-        rec.key,
-        rec.content,
-        rec.last_dream_seq,
-        rec.last_dream_at,
-        rec.dream_count,
-        rec.updated_at,
-        rec.updated_by,
-      );
+    this.runInTransaction(() => {
+      this.db
+        .prepare(
+          `INSERT INTO agent_memory (key, content, last_dream_seq, last_dream_at, dream_count, updated_at, updated_by)
+           VALUES (?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(key) DO UPDATE SET
+            content = excluded.content,
+            last_dream_seq = excluded.last_dream_seq,
+            last_dream_at = excluded.last_dream_at,
+            dream_count = excluded.dream_count,
+            updated_at = excluded.updated_at,
+            updated_by = excluded.updated_by`,
+        )
+        .run(
+          rec.key,
+          rec.content,
+          rec.last_dream_seq,
+          rec.last_dream_at,
+          rec.dream_count,
+          rec.updated_at,
+          rec.updated_by,
+        );
+      this.recordLearningChange({
+        source_kind: "memory",
+        source_id: rec.key,
+        revision: rec.dream_count,
+        reason: rec.updated_by === "dream" ? "memory.dream" : "memory.learner",
+        changed_at: rec.updated_at,
+      });
+    });
   }
 
   addDreamLog(log: DreamLogRecord): void {

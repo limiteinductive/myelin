@@ -19,6 +19,7 @@ import {
   createQuickUnit,
   exploreDrill,
   fetchNextDrill,
+  promoteDrillAttempt,
   rescheduleDrillUnit,
   respondFrontier,
   saveExploration,
@@ -2575,6 +2576,7 @@ export function DrillView() {
         return;
       }
       practice.updateUnitSession(ownerKey, (d) => {
+        if (typeof res.revision === "number") d.revision = res.revision;
         const idx = d.postBeats.findIndex((b) => b.pending && b.pendingId === pendingId);
         if (idx >= 0) d.postBeats[idx] = resolved;
         else d.postBeats.push(resolved);
@@ -2665,20 +2667,32 @@ export function DrillView() {
     setBranchingExplore(true);
     try {
       const title = (r.topic?.trim() || r.text.slice(0, 52)).trim();
-      const { exploration } = await saveExploration({
-        title,
-        turns: promotedBeats.map((b) => ({
-          user: beatUserPayload(b),
-          coach: b.coach,
-          ...(b.added && b.added.length > 0 ? { added: b.added } : {}),
-        })),
-      });
+      const activeAttemptId = vNow?.attempt_id ?? unitSession()?.attemptId ?? r.attempt_id ?? null;
+      const { exploration } = activeAttemptId
+        ? await promoteDrillAttempt(activeAttemptId, { title })
+        : await saveExploration({
+            title,
+            turns: promotedBeats.map((b) => ({
+              user: beatUserPayload(b),
+              coach: b.coach,
+              ...(b.added && b.added.length > 0 ? { added: b.added } : {}),
+            })),
+          });
       if (disposed) return;
       if (practice.stageKey() !== ownerKey) {
         void practice.refreshExplorations();
         return;
       }
-      practice.promotePostFollowUpToExploration(ownerKey, exploration, promotedBeats);
+      const hydratedBeats: Beat[] =
+        exploration.turns && exploration.turns.length > 0
+          ? exploration.turns.map((t) => ({
+              user: t.user,
+              coach: t.coach,
+              ...(t.question ? { question: t.question } : {}),
+              ...(t.added && t.added.length > 0 ? { added: t.added } : {}),
+            }))
+          : promotedBeats;
+      practice.promotePostFollowUpToExploration(ownerKey, exploration, hydratedBeats);
       requestAnimationFrame(() => {
         autoGrow();
         scrollPadIntoView();

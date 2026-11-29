@@ -310,6 +310,7 @@ export interface DreamInput {
     grade: string | null;
     status: string;
     turns: { user: string; coach: string }[];
+    postTurns?: { user: string; coach: string }[];
   }[];
   recentExplorations: {
     title: string;
@@ -3357,7 +3358,14 @@ Return ONLY valid JSON:
                 .slice(-4)
                 .map((t) => `  Learner: ${t.user.slice(0, 260)}\n  Coach: ${t.coach.slice(0, 220)}`)
                 .join("\n");
-              return `Rep ${i + 1} [${a.status}, grade=${a.grade ?? "?"}] Unit: ${a.unitText.slice(0, 160)}\nPrompt: ${a.prompt.slice(0, 180)}\n${turnLines}`;
+              const postLines =
+                a.postTurns && a.postTurns.length > 0
+                  ? `\n  Post-rep follow-up:\n${a.postTurns
+                      .slice(-4)
+                      .map((t) => `    Learner: ${t.user.slice(0, 260)}\n    Coach: ${t.coach.slice(0, 220)}`)
+                      .join("\n")}`
+                  : "";
+              return `Rep ${i + 1} [${a.status}, grade=${a.grade ?? "?"}] Unit: ${a.unitText.slice(0, 160)}\nPrompt: ${a.prompt.slice(0, 180)}\n${turnLines}${postLines}`;
             })
             .join("\n\n")
         : "(no recent drill transcripts)";

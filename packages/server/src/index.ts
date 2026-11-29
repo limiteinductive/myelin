@@ -14,3 +14,4 @@ export * from "./rwkv.js";
 export * from "./perf.js";
 export * from "./agy-acp.js";
 export * from "./judge.js";
+export * from "./learning/memory-index.js";
