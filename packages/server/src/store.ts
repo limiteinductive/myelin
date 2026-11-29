@@ -21,6 +21,7 @@ import {
   type Scheduler,
   type State,
 } from "@myelin/core";
+import type { AttemptState, ExerciseV2 } from "./learning/exercise-contract.js";
 
 export type Appended = MyelinEvent & { seq: number };
 export type Listener = (events: Appended[]) => void;
@@ -125,12 +126,15 @@ export interface StoredMcqAttempt {
 }
 
 export interface StoredDrillExercise {
+  id?: string | null;
   prompt: string;
   expected_crux?: string | null;
   starter?: string | null;
   modality?: string | null;
   model?: string | null;
   policy_version?: string | null;
+  /** Immutable ExerciseV2 contract bound when this card was served. */
+  v2?: ExerciseV2 | null;
 }
 
 export interface DrillAttemptRecord {
@@ -153,8 +157,10 @@ export interface DrillAttemptRecord {
   grade: string | null;
   result: Record<string, unknown> | null;
   mcq?: StoredMcqAttempt | null;
-  /** Immutable exercise snapshot (prompt + expected_crux + starter + modality) captured on first contact with this attempt. */
+  /** Immutable exercise snapshot (prompt + expected_crux + starter + modality + ExerciseV2) captured on first contact or at /next. */
   exercise?: StoredDrillExercise | null;
+  /** Durable per-criterion attempt state (evidence, support, probe counts, lastQuestion). */
+  attempt_state?: AttemptState | null;
   created_at: number;
   updated_at: number;
 }
@@ -357,6 +363,15 @@ export class EventStore {
         created_at INTEGER NOT NULL
       );
       CREATE INDEX IF NOT EXISTS mcq_issuances_unit_idx ON mcq_issuances(unit_id);
+      CREATE TABLE IF NOT EXISTS drill_exercises (
+        exercise_id TEXT PRIMARY KEY,
+        unit_id TEXT NOT NULL,
+        depth TEXT NOT NULL,
+        modality TEXT NOT NULL,
+        exercise_json TEXT NOT NULL,
+        created_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS drill_exercises_unit_idx ON drill_exercises(unit_id, created_at);
     `);
     const mcqCols = this.db.prepare("PRAGMA table_info(mcq_issuances)").all() as unknown as { name?: string; pk?: number }[];
     if (!mcqCols.some((c) => c.name === "role") || mcqCols.find((c) => c.name === "attempt_id")?.pk !== 1) {
@@ -407,6 +422,9 @@ export class EventStore {
     }
     if (!attemptCols.some((c) => c.name === "promoted_exploration_id")) {
       this.db.exec("ALTER TABLE drill_attempts ADD COLUMN promoted_exploration_id TEXT");
+    }
+    if (!attemptCols.some((c) => c.name === "attempt_state_json")) {
+      this.db.exec("ALTER TABLE drill_attempts ADD COLUMN attempt_state_json TEXT");
     }
     this.state = emptyState(scheduler);
     this.catchUp();
@@ -690,9 +708,39 @@ export class EventStore {
       result: typeof r.result_json === "string" && r.result_json ? (JSON.parse(r.result_json) as Record<string, unknown>) : null,
       mcq: typeof r.mcq_json === "string" && r.mcq_json ? (JSON.parse(r.mcq_json) as StoredMcqAttempt) : null,
       exercise: typeof r.exercise_json === "string" && r.exercise_json ? (JSON.parse(r.exercise_json) as StoredDrillExercise) : null,
+      attempt_state:
+        typeof r.attempt_state_json === "string" && r.attempt_state_json
+          ? (JSON.parse(r.attempt_state_json) as AttemptState)
+          : null,
       created_at: Number(r.created_at ?? 0),
       updated_at: Number(r.updated_at ?? 0),
     };
+  }
+
+  /** Persists an immutable ExerciseV2 contract when served by `/api/drill/next` (insert-only, idempotent). */
+  saveExercise(exercise: ExerciseV2, now = Date.now()): void {
+    const primaryUnitId = exercise.unitIds[0] ?? "";
+    if (!exercise.id || !primaryUnitId) return;
+    this.db
+      .prepare(
+        `INSERT OR IGNORE INTO drill_exercises (exercise_id, unit_id, depth, modality, exercise_json, created_at)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+      )
+      .run(exercise.id, primaryUnitId, exercise.depth, exercise.modality, JSON.stringify(exercise), now);
+  }
+
+  /** Loads an immutable ExerciseV2 contract by its served `exercise_id`. */
+  getExercise(exerciseId: string): ExerciseV2 | null {
+    if (!exerciseId) return null;
+    const row = this.db
+      .prepare("SELECT exercise_json FROM drill_exercises WHERE exercise_id = ?")
+      .get(exerciseId) as { exercise_json?: string } | undefined;
+    if (!row?.exercise_json) return null;
+    try {
+      return JSON.parse(row.exercise_json) as ExerciseV2;
+    } catch {
+      return null;
+    }
   }
 
   getAttempt(attemptId: string): DrillAttemptRecord | null {
@@ -803,10 +851,14 @@ export class EventStore {
    * `promoted_exploration_id` when omitted, bumping `revision` atomically, and emitting a
    * `learning_changes` row. Returns the new committed `revision`.
    */
-  upsertAttempt(rec: DrillAttemptRecord): number {
+  upsertAttempt(rec: DrillAttemptRecord, opts?: { expectedRevision?: number }): number {
     return this.runInTransaction(() => {
       const existing = this.getAttempt(rec.attempt_id);
-      const nextRevision = Math.max((existing?.revision ?? 0) + 1, rec.revision ?? 0);
+      const curRev = existing?.revision ?? 0;
+      if (opts?.expectedRevision !== undefined && opts.expectedRevision !== curRev) {
+        throw new StaleError(`attempt ${rec.attempt_id} revision mismatch (expected ${opts.expectedRevision}, current ${curRev})`);
+      }
+      const nextRevision = Math.max(curRev + 1, rec.revision ?? 0);
       const postTurnsJson =
         rec.post_turns !== undefined
           ? JSON.stringify(rec.post_turns)
@@ -815,11 +867,16 @@ export class EventStore {
         rec.promoted_exploration_id !== undefined
           ? rec.promoted_exploration_id
           : (existing?.promoted_exploration_id ?? null);
+      const attemptState =
+        rec.attempt_state !== undefined
+          ? rec.attempt_state
+          : (existing?.attempt_state ?? null);
+      const stampedAttemptState = attemptState ? { ...attemptState, revision: nextRevision } : null;
       this.db
         .prepare(
           `INSERT INTO drill_attempts
-            (attempt_id, unit_id, depth, prompt, first_attempt, turns_json, post_turns_json, revision, promoted_exploration_id, status, assistance_count, active_ms, probe_id, grade, result_json, mcq_json, exercise_json, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            (attempt_id, unit_id, depth, prompt, first_attempt, turns_json, post_turns_json, revision, promoted_exploration_id, status, assistance_count, active_ms, probe_id, grade, result_json, mcq_json, exercise_json, attempt_state_json, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
            ON CONFLICT(attempt_id) DO UPDATE SET
             depth = excluded.depth,
             prompt = excluded.prompt,
@@ -836,6 +893,7 @@ export class EventStore {
             result_json = COALESCE(excluded.result_json, drill_attempts.result_json),
             mcq_json = COALESCE(excluded.mcq_json, drill_attempts.mcq_json),
             exercise_json = COALESCE(drill_attempts.exercise_json, excluded.exercise_json),
+            attempt_state_json = COALESCE(excluded.attempt_state_json, drill_attempts.attempt_state_json),
             updated_at = excluded.updated_at`,
         )
         .run(
@@ -856,6 +914,7 @@ export class EventStore {
           rec.result ? JSON.stringify(rec.result) : null,
           rec.mcq ? JSON.stringify(rec.mcq) : null,
           rec.exercise ? JSON.stringify(rec.exercise) : null,
+          stampedAttemptState ? JSON.stringify(stampedAttemptState) : null,
           rec.created_at,
           rec.updated_at,
         );

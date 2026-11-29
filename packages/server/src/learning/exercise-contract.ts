@@ -1,0 +1,932 @@
+// Immutable Exercise Contract (ExerciseV2), durable per-criterion AttemptState,
+// server-owned turn decision function (`decideAttemptTurn`), and canonical low-noise
+// turn packet builder shared across CHECK, CLARIFY, HINT, REVEAL, and POST_REP.
+import { uuidv7, type Depth, type Grade } from "@myelin/core";
+import type { RepModality } from "../judge.js";
+
+export type Deliverable =
+  | "causal_explanation"
+  | "derivation"
+  | "application"
+  | "short_answer"
+  | "code";
+
+export interface ExercisePublicRequest {
+  id: string;
+  text: string;
+  deliverable: Deliverable;
+}
+
+export interface ExerciseCriterion {
+  id: string;
+  requestId: string;
+  unitId: string;
+  /** Semantic claim or behavior to satisfy (including mathematically equivalent arguments). */
+  accepts: string;
+}
+
+export interface ExerciseV2 {
+  version: 2;
+  id: string;
+  depth: Depth;
+  modality: RepModality;
+  unitIds: string[];
+  public: {
+    setup: string;
+    requests: ExercisePublicRequest[];
+    starter: string | null;
+  };
+  required: ExerciseCriterion[];
+}
+
+export type CriterionEvidenceRef =
+  | { turnId: string; quote: string }
+  | { turnId: string; attachmentId: string; observation: string };
+
+export type CriterionSupport = "none" | "nudge" | "step" | "solution";
+
+export interface CriterionState {
+  id: string;
+  status: "open" | "met" | "contradicted";
+  evidence: CriterionEvidenceRef[];
+  support: CriterionSupport;
+  probesWithoutProgress: number;
+}
+
+export type AttemptPhase =
+  | "active"
+  | "demonstrated"
+  | "assisted_completion"
+  | "revealed"
+  | "unscored";
+
+export interface AttemptLastQuestion {
+  turnId: string;
+  criterionId: string;
+  text: string;
+}
+
+export interface AttemptState {
+  exerciseId: string;
+  revision: number;
+  phase: AttemptPhase;
+  criteria: CriterionState[];
+  lastQuestion: AttemptLastQuestion | null;
+}
+
+export interface TurnCriterionObservation {
+  criterion_id: string;
+  judgment: "met" | "contradicted" | "open";
+  quote?: string | undefined;
+  observation?: string | undefined;
+  /** True when the learner gave a valid alternative proof/counterexample that legitimately settles the public request. */
+  equivalent_proof?: boolean | undefined;
+}
+
+export type CoachDirective =
+  | { kind: "confirm" }
+  | {
+      kind: "ask_one";
+      criterionId: string;
+      accepts: string;
+      requestText: string;
+      probeNumber: number;
+    }
+  | {
+      kind: "teach_then_close";
+      criterionId: string;
+      accepts: string;
+      reason: "probe_limit" | "reveal";
+    }
+  | { kind: "settle_unscored"; reason: string }
+  | { kind: "clarify_keep_open"; helpLevel: CriterionSupport };
+
+export interface ServerTurnDecision {
+  nextState: AttemptState;
+  directive: CoachDirective;
+  closed: boolean;
+  demonstrated: boolean;
+  unscored: boolean;
+  derivedGrade: Grade | null;
+  supportLevel: CriterionSupport;
+  quality: "fluent" | "solid" | "hesitant" | null;
+  effectiveHints: number;
+}
+
+const VALID_DELIVERABLES: ReadonlySet<string> = new Set<Deliverable>([
+  "causal_explanation",
+  "derivation",
+  "application",
+  "short_answer",
+  "code",
+]);
+
+const SUPPORT_RANK: Record<CriterionSupport, number> = {
+  none: 0,
+  nudge: 1,
+  step: 2,
+  solution: 3,
+};
+
+export function maxSupport(a: CriterionSupport, b: CriterionSupport): CriterionSupport {
+  return SUPPORT_RANK[a] >= SUPPORT_RANK[b] ? a : b;
+}
+
+/**
+ * Picks the target deliverable from unit content, kind, scheduled depth, and modality
+ * BEFORE applying variation/register cues, so `depth: rebuild` never silently demands
+ * a full symbolic derivation for a conceptual dependency unit.
+ */
+export function chooseDeliverable(args: {
+  unitText: string;
+  unitKind: string;
+  depth: Depth;
+  modality: RepModality;
+}): Deliverable {
+  const kind = args.unitKind.trim().toLowerCase();
+  const text = args.unitText;
+  const looksCode =
+    /\b(torch\.|np\.|einsum|def\s|lambda\b|tensor\.|nn\.|python|pytorch|numpy|code|kernel|triton|cuda|implement|snippet|function|broadcasting\s+a\s+tensor)\b/i.test(
+      text,
+    ) || /`[^`]+`/.test(text);
+  const looksExplicitFormula =
+    /\b(derive|derivation|formula|closed[- ]form|update\s+rule|recurrence|identity|equation|vjp|jacobian|gradient\s+expression)\b/i.test(
+      text,
+    ) || /\\frac|\\sum|=/.test(text);
+
+  if (args.modality === "faded_skeleton" || (args.modality === "fix_bug" && looksCode)) {
+    return "code";
+  }
+  if (args.modality === "contrast") {
+    return "causal_explanation";
+  }
+  if (kind === "definition" || kind === "fact") {
+    return args.depth === "use" ? "application" : "short_answer";
+  }
+  if (args.depth === "explain") {
+    return "causal_explanation";
+  }
+  if (args.depth === "use") {
+    return looksCode ? "code" : "application";
+  }
+  if (args.depth === "rebuild") {
+    if (looksCode && !looksExplicitFormula) return "code";
+    if (looksExplicitFormula && kind !== "concept") return "derivation";
+    return "causal_explanation";
+  }
+  // recall
+  if (looksCode && kind === "move") return "code";
+  return "short_answer";
+}
+
+/** Renders the concise, learner-facing prompt from an ExerciseV2's public section. */
+export function renderExercisePrompt(ex: ExerciseV2): string {
+  const setup = ex.public.setup.trim();
+  const reqs = ex.public.requests.map((r) => r.text.trim()).filter(Boolean);
+  if (reqs.length === 0) return setup;
+  if (!setup) {
+    return reqs.length === 1 ? reqs[0]! : reqs.join(" ");
+  }
+  if (reqs.length === 1) {
+    const r = reqs[0]!;
+    if (setup.includes(r)) return setup;
+    const sep = /[.?!:]$/.test(setup) ? " " : ". ";
+    return `${setup}${sep}${r}`;
+  }
+  // Max 2 requests (synthesis only): join cleanly without exam-rubric clutter.
+  const sep = /[.?!:]$/.test(setup) ? " " : ". ";
+  return `${setup}${sep}${reqs.join(" ")}`;
+}
+
+/** Produces a concise text summary of required criteria for legacy logging/display surfaces. */
+export function summarizeExerciseCrux(ex: ExerciseV2): string {
+  return ex.required
+    .map((c) => c.accepts.trim())
+    .filter(Boolean)
+    .join(" AND ");
+}
+
+/**
+ * Validates and normalizes model-generated ExerciseV2 JSON.
+ * Enforces:
+ * - 1 public request for single-unit cards (max 2 for synthesis)
+ * - 1–2 required criteria for single-unit cards (max 3 for synthesis)
+ * - Every criterion references an existing public `requestId` and valid `unitId`
+ */
+export function validateExerciseV2(
+  raw: unknown,
+  opts: {
+    id?: string;
+    depth: Depth;
+    modality: RepModality;
+    primaryUnitId: string;
+    bundledUnitIds?: string[];
+    defaultDeliverable: Deliverable;
+    starterOverride?: string | null;
+  },
+): ExerciseV2 | null {
+  if (!raw || typeof raw !== "object") return null;
+  const obj = raw as Record<string, unknown>;
+  const pub = (obj.public && typeof obj.public === "object" ? obj.public : obj) as Record<string, unknown>;
+  const setup = typeof pub.setup === "string" ? pub.setup.trim() : "";
+
+  const isSynthesis = opts.modality === "synthesis" || (opts.bundledUnitIds?.length ?? 0) > 0;
+  const maxRequests = isSynthesis ? 2 : 1;
+  const maxCriteria = isSynthesis ? 3 : 2;
+
+  const rawRequests = Array.isArray(pub.requests) ? pub.requests : [];
+  const requests: ExercisePublicRequest[] = [];
+  const seenReqIds = new Set<string>();
+  for (const item of rawRequests) {
+    if (!item || typeof item !== "object") continue;
+    const r = item as Record<string, unknown>;
+    const id = typeof r.id === "string" ? r.id.trim().slice(0, 40) : "";
+    const text = typeof r.text === "string" ? r.text.trim() : "";
+    const deliv =
+      typeof r.deliverable === "string" && VALID_DELIVERABLES.has(r.deliverable.trim())
+        ? (r.deliverable.trim() as Deliverable)
+        : opts.defaultDeliverable;
+    if (!id || text.length < 4 || seenReqIds.has(id)) continue;
+    seenReqIds.add(id);
+    requests.push({ id, text, deliverable: deliv });
+    if (requests.length >= maxRequests) break;
+  }
+
+  // Fallback if model returned legacy `prompt` alongside `required`
+  if (requests.length === 0 && typeof obj.prompt === "string" && obj.prompt.trim().length > 6) {
+    requests.push({
+      id: "main",
+      text: obj.prompt.trim(),
+      deliverable: opts.defaultDeliverable,
+    });
+    seenReqIds.add("main");
+  }
+  if (requests.length === 0) return null;
+
+  const validUnitIds = [opts.primaryUnitId, ...(opts.bundledUnitIds ?? [])];
+  const validUnitSet = new Set(validUnitIds);
+
+  const rawRequired = Array.isArray(obj.required) ? obj.required : [];
+  const required: ExerciseCriterion[] = [];
+  const seenCritIds = new Set<string>();
+  for (const item of rawRequired) {
+    if (!item || typeof item !== "object") continue;
+    const c = item as Record<string, unknown>;
+    const id = typeof c.id === "string" ? c.id.trim().slice(0, 48) : "";
+    const reqId = typeof c.requestId === "string" ? c.requestId.trim() : requests[0]!.id;
+    const accepts = typeof c.accepts === "string" ? c.accepts.trim() : "";
+    const rawUnitId = typeof c.unitId === "string" ? c.unitId.trim() : opts.primaryUnitId;
+    if (!id || accepts.length < 5 || seenCritIds.has(id)) continue;
+    if (!seenReqIds.has(reqId)) continue;
+    seenCritIds.add(id);
+    required.push({
+      id,
+      requestId: reqId,
+      unitId: validUnitSet.has(rawUnitId) ? rawUnitId : opts.primaryUnitId,
+      accepts,
+    });
+    if (required.length >= maxCriteria) break;
+  }
+
+  if (required.length === 0) return null;
+
+  const rendered = setup ? `${setup} ${requests.map((r) => r.text).join(" ")}` : requests.map((r) => r.text).join(" ");
+  if (rendered.trim().length < 8) return null;
+
+  const starter =
+    opts.starterOverride !== undefined
+      ? opts.starterOverride
+      : typeof pub.starter === "string" && pub.starter.trim().length >= 6
+        ? pub.starter.trim()
+        : null;
+
+  return {
+    version: 2,
+    id: opts.id ?? uuidv7(),
+    depth: opts.depth,
+    modality: opts.modality,
+    unitIds: validUnitIds,
+    public: {
+      setup,
+      requests,
+      starter,
+    },
+    required,
+  };
+}
+
+/**
+ * Wraps a legacy `{ prompt, expected_crux, starter }` exercise snapshot into an immutable
+ * single-criterion ExerciseV2 so legacy active attempts and fallback prompts run through
+ * the exact same server decision engine.
+ */
+export function synthesizeLegacyExerciseV2(args: {
+  id?: string;
+  unitId: string;
+  unitText: string;
+  unitKind: string;
+  depth: Depth;
+  modality: RepModality;
+  prompt: string;
+  expectedCrux?: string | null;
+  starter?: string | null;
+  bundledUnitIds?: string[];
+}): ExerciseV2 {
+  const deliverable = chooseDeliverable({
+    unitText: args.unitText,
+    unitKind: args.unitKind,
+    depth: args.depth,
+    modality: args.modality,
+  });
+  const accepts =
+    (args.expectedCrux ?? "").trim() ||
+    `Demonstrate the core mechanism or claim asked by the prompt (${args.unitText.trim().slice(0, 220)}), accepting valid equivalent formulations.`;
+  return {
+    version: 2,
+    id: args.id ?? `legacy:${args.unitId}:${args.depth}`,
+    depth: args.depth,
+    modality: args.modality,
+    unitIds: [args.unitId, ...(args.bundledUnitIds ?? [])],
+    public: {
+      setup: "",
+      requests: [{ id: "main", text: args.prompt.trim(), deliverable }],
+      starter: args.starter ?? null,
+    },
+    required: [
+      {
+        id: "crux",
+        requestId: "main",
+        unitId: args.unitId,
+        accepts,
+      },
+    ],
+  };
+}
+
+/** Initializes durable per-criterion AttemptState for a new attempt on `exercise`. */
+export function initAttemptState(exercise: ExerciseV2, revision = 0): AttemptState {
+  return {
+    exerciseId: exercise.id,
+    revision,
+    phase: "active",
+    criteria: exercise.required.map((c) => ({
+      id: c.id,
+      status: "open",
+      evidence: [],
+      support: "none",
+      probesWithoutProgress: 0,
+    })),
+    lastQuestion: null,
+  };
+}
+
+/** Ensures an existing AttemptState aligns with `exercise` (handles legacy hydration cleanly). */
+export function normalizeAttemptState(
+  existing: AttemptState | null | undefined,
+  exercise: ExerciseV2,
+  revision = 0,
+): AttemptState {
+  if (!existing || existing.exerciseId !== exercise.id || !Array.isArray(existing.criteria)) {
+    return initAttemptState(exercise, revision);
+  }
+  const byId = new Map(existing.criteria.map((c) => [c.id, c]));
+  const criteria: CriterionState[] = exercise.required.map((req) => {
+    const prev = byId.get(req.id);
+    if (!prev) {
+      return {
+        id: req.id,
+        status: "open",
+        evidence: [],
+        support: "none",
+        probesWithoutProgress: 0,
+      };
+    }
+    return {
+      id: req.id,
+      status: prev.status,
+      evidence: Array.isArray(prev.evidence) ? [...prev.evidence] : [],
+      support: prev.support ?? "none",
+      probesWithoutProgress: Math.max(0, prev.probesWithoutProgress ?? 0),
+    };
+  });
+  return {
+    exerciseId: exercise.id,
+    revision: Math.max(revision, existing.revision ?? 0),
+    phase: existing.phase ?? "active",
+    criteria,
+    lastQuestion: existing.lastQuestion ? { ...existing.lastQuestion } : null,
+  };
+}
+
+function inferIndependentGrade(
+  quality: "fluent" | "solid" | "hesitant" | null,
+  latencyMs: number | null | undefined,
+  learnerText: string,
+): Grade {
+  if (quality === "hesitant") return "hard";
+  if (quality === "fluent") {
+    if (latencyMs !== null && latencyMs !== undefined && latencyMs > 45_000) return "good";
+    return "easy";
+  }
+  if (quality === "solid") {
+    if (latencyMs !== null && latencyMs !== undefined && latencyMs > 45_000) return "hard";
+    return "good";
+  }
+  // quality unspecified
+  if (latencyMs !== null && latencyMs !== undefined && latencyMs <= 12_000 && learnerText.trim().length >= 20) {
+    return "easy";
+  }
+  if (latencyMs !== null && latencyMs !== undefined && latencyMs > 45_000) return "hard";
+  return "good";
+}
+
+/**
+ * Derives the scheduling grade strictly from durable per-criterion independent vs assisted
+ * performance (never from blunt raw turn count).
+ */
+export function deriveSchedulingGrade(args: {
+  phase: AttemptPhase;
+  criteria: CriterionState[];
+  quality: "fluent" | "solid" | "hesitant" | null;
+  latencyMs?: number | null | undefined;
+  learnerText?: string | undefined;
+  clientHints?: number | undefined;
+}): { grade: Grade | null; effectiveHints: number } {
+  if (args.phase === "active" || args.phase === "unscored") {
+    return { grade: null, effectiveHints: 0 };
+  }
+  if (args.phase === "revealed") {
+    return { grade: "again", effectiveHints: Math.max(2, args.clientHints ?? 1) };
+  }
+
+  const total = Math.max(1, args.criteria.length);
+  const independentCount = args.criteria.filter((c) => c.status === "met" && c.support === "none").length;
+  const anySolution = args.criteria.some((c) => c.support === "solution");
+  const anyNotMet = args.criteria.some((c) => c.status !== "met");
+  const stepCount = args.criteria.filter((c) => c.support === "step").length;
+  const nudgeCount = args.criteria.filter((c) => c.support === "nudge").length;
+  const effectiveHints = Math.max(
+    args.clientHints ?? 0,
+    anySolution ? 2 : stepCount > 0 ? 1 + (stepCount === total ? 1 : 0) : nudgeCount > 0 ? 1 : 0,
+  );
+
+  if (anySolution || anyNotMet) {
+    return { grade: "again", effectiveHints: Math.max(2, effectiveHints) };
+  }
+  if (independentCount === total && (args.clientHints ?? 0) === 0) {
+    return {
+      grade: inferIndependentGrade(args.quality, args.latencyMs, args.learnerText ?? ""),
+      effectiveHints: 0,
+    };
+  }
+  // If every single criterion required a substantive step or heavy hints, schedule as again;
+  // if the learner got at least part independently or recovered with a nudge/single step, schedule as hard.
+  if (stepCount === total && independentCount === 0) {
+    return { grade: "again", effectiveHints: Math.max(2, effectiveHints) };
+  }
+  return { grade: "hard", effectiveHints: Math.max(1, effectiveHints) };
+}
+
+export interface DecideTurnInput {
+  mode: "CHECK" | "CLARIFY" | "HINT" | "REVEAL";
+  exercise: ExerciseV2;
+  prevState: AttemptState;
+  turnId: string;
+  learnerText: string;
+  observations?: TurnCriterionObservation[] | undefined;
+  ambiguousRequest?: string | undefined;
+  /** Optional explicit help level for CLARIFY / HINT or legacy compatibility. */
+  helpGiven?: CriterionSupport | undefined;
+  /** Optional legacy closed/demonstrated fallback when observations are omitted. */
+  legacyClosed?: boolean | undefined;
+  legacyDemonstrated?: boolean | undefined;
+  quality?: "fluent" | "solid" | "hesitant" | null | undefined;
+  latencyMs?: number | null | undefined;
+  clientHints?: number | undefined;
+  /** Max targeted probes on the SAME criterion without progress before teaching & closing (default 2). */
+  maxProbesPerCriterion?: number | undefined;
+}
+
+/**
+ * Single server-owned decision function shared across MCP tool assessment, JSON fallback,
+ * Jev fast-pass, CLARIFY, HINT, and REVEAL.
+ *
+ * The model interprets what the learner said (`observations` or `ambiguousRequest`).
+ * The server decides which criteria remain, whether another question is warranted,
+ * what directive the coach must follow, and what grade reaches the scheduler.
+ */
+export function decideAttemptTurn(input: DecideTurnInput): ServerTurnDecision {
+  const maxProbes = input.maxProbesPerCriterion ?? 2;
+  const reqById = new Map(input.exercise.public.requests.map((r) => [r.id, r]));
+  const critDefById = new Map(input.exercise.required.map((c) => [c.id, c]));
+
+  const nextCriteria: CriterionState[] = input.prevState.criteria.map((c) => ({
+    ...c,
+    evidence: [...c.evidence],
+  }));
+  const critStateById = new Map(nextCriteria.map((c) => [c.id, c]));
+
+  // 1. Ambiguous / broken card -> settle unscored with zero learner penalty.
+  if (input.ambiguousRequest && input.ambiguousRequest.trim().length > 0 && input.mode === "CHECK") {
+    const reason = input.ambiguousRequest.trim();
+    const nextState: AttemptState = {
+      exerciseId: input.exercise.id,
+      revision: input.prevState.revision + 1,
+      phase: "unscored",
+      criteria: nextCriteria,
+      lastQuestion: null,
+    };
+    return {
+      nextState,
+      directive: { kind: "settle_unscored", reason },
+      closed: true,
+      demonstrated: false,
+      unscored: true,
+      derivedGrade: null,
+      supportLevel: "none",
+      quality: null,
+      effectiveHints: 0,
+    };
+  }
+
+  // 2. REVEAL mode -> mark remaining open/contradicted criteria as solution-assisted and close.
+  if (input.mode === "REVEAL") {
+    const firstUnmet =
+      nextCriteria.find((c) => c.status !== "met") ?? nextCriteria[0]!;
+    for (const c of nextCriteria) {
+      if (c.status !== "met") {
+        c.support = "solution";
+      }
+    }
+    const def = critDefById.get(firstUnmet.id) ?? input.exercise.required[0]!;
+    const nextState: AttemptState = {
+      exerciseId: input.exercise.id,
+      revision: input.prevState.revision + 1,
+      phase: "revealed",
+      criteria: nextCriteria,
+      lastQuestion: null,
+    };
+    return {
+      nextState,
+      directive: {
+        kind: "teach_then_close",
+        criterionId: def.id,
+        accepts: def.accepts,
+        reason: "reveal",
+      },
+      closed: true,
+      demonstrated: false,
+      unscored: false,
+      derivedGrade: "again",
+      supportLevel: "solution",
+      quality: null,
+      effectiveHints: Math.max(2, input.clientHints ?? 1),
+    };
+  }
+
+  // 3. CLARIFY / HINT mode -> keep open, record any substantive help against the target criterion (not a miss).
+  if (input.mode === "CLARIFY" || input.mode === "HINT") {
+    const helpLevel: CriterionSupport =
+      input.helpGiven ?? (input.mode === "HINT" ? "nudge" : "none");
+    if (helpLevel !== "none") {
+      const targetId =
+        input.prevState.lastQuestion?.criterionId ??
+        nextCriteria.find((c) => c.status !== "met")?.id;
+      const target = targetId ? critStateById.get(targetId) : undefined;
+      if (target && target.status !== "met") {
+        target.support = maxSupport(target.support, helpLevel);
+      }
+    }
+    const nextState: AttemptState = {
+      exerciseId: input.exercise.id,
+      revision: input.prevState.revision + 1,
+      phase: "active",
+      criteria: nextCriteria,
+      lastQuestion: input.prevState.lastQuestion,
+    };
+    return {
+      nextState,
+      directive: { kind: "clarify_keep_open", helpLevel },
+      closed: false,
+      demonstrated: false,
+      unscored: false,
+      derivedGrade: null,
+      supportLevel: helpLevel,
+      quality: null,
+      effectiveHints: helpLevel === "solution" ? 2 : helpLevel === "none" ? 0 : 1,
+    };
+  }
+
+  // 4. CHECK mode -> merge criterion observations (or legacy fallback) onto durable state.
+  const observations = input.observations ?? [];
+  const newlyMetIds = new Set<string>();
+
+  if (observations.length > 0) {
+    for (const obs of observations) {
+      const state = critStateById.get(obs.criterion_id);
+      const def = critDefById.get(obs.criterion_id);
+      if (!state || !def) continue;
+
+      const ref: CriterionEvidenceRef | null = obs.quote?.trim()
+        ? { turnId: input.turnId, quote: obs.quote.trim() }
+        : obs.observation?.trim()
+          ? { turnId: input.turnId, attachmentId: "sketch", observation: obs.observation.trim() }
+          : null;
+
+      if (obs.judgment === "met") {
+        if (state.status !== "met") newlyMetIds.add(state.id);
+        state.status = "met";
+        if (ref) state.evidence.push(ref);
+
+        // Equivalent proof (e.g., valid counterexample L = sum x_hat_j = 0) settles all sibling
+        // criteria tied to the same public request without forcing unasked rubric steps.
+        if (obs.equivalent_proof) {
+          for (const siblingDef of input.exercise.required) {
+            if (siblingDef.requestId !== def.requestId) continue;
+            const sib = critStateById.get(siblingDef.id);
+            if (sib && sib.status !== "met") {
+              newlyMetIds.add(sib.id);
+              sib.status = "met";
+              if (ref) sib.evidence.push(ref);
+            }
+          }
+        }
+      } else if (obs.judgment === "contradicted") {
+        // Never erase previously met criteria unless explicitly contradicted; record contradiction.
+        if (state.status !== "met") {
+          state.status = "contradicted";
+          if (ref) state.evidence.push(ref);
+        }
+      }
+      // "open" leaves existing status intact (never demotes an already-met criterion).
+    }
+  } else if (input.legacyDemonstrated) {
+    // Legacy compatibility: mark all remaining criteria as met.
+    for (const c of nextCriteria) {
+      if (c.status !== "met") {
+        newlyMetIds.add(c.id);
+        c.status = "met";
+        if (input.learnerText.trim()) {
+          c.evidence.push({ turnId: input.turnId, quote: input.learnerText.trim().slice(0, 180) });
+        }
+      }
+    }
+  }
+
+  // Criterion-local probe accounting: ONLY increment `probesWithoutProgress` on the criterion
+  // that was actually targeted by `prevState.lastQuestion` if it did NOT become `met` on this turn.
+  const prevProbedId = input.prevState.lastQuestion?.criterionId ?? null;
+  if (prevProbedId && !newlyMetIds.has(prevProbedId)) {
+    const probed = critStateById.get(prevProbedId);
+    if (probed && probed.status !== "met") {
+      probed.probesWithoutProgress += 1;
+    }
+  }
+
+  // Check if all required criteria are now met!
+  const remaining = nextCriteria.filter((c) => c.status !== "met");
+  if (remaining.length === 0) {
+    const allIndependent = nextCriteria.every((c) => c.support === "none") && (input.clientHints ?? 0) === 0;
+    const phase: AttemptPhase = allIndependent ? "demonstrated" : "assisted_completion";
+    const quality = input.quality ?? "solid";
+    const { grade, effectiveHints } = deriveSchedulingGrade({
+      phase,
+      criteria: nextCriteria,
+      quality,
+      latencyMs: input.latencyMs,
+      learnerText: input.learnerText,
+      clientHints: input.clientHints,
+    });
+    const nextState: AttemptState = {
+      exerciseId: input.exercise.id,
+      revision: input.prevState.revision + 1,
+      phase,
+      criteria: nextCriteria,
+      lastQuestion: null,
+    };
+    return {
+      nextState,
+      directive: { kind: "confirm" },
+      closed: true,
+      demonstrated: true,
+      unscored: false,
+      derivedGrade: grade,
+      supportLevel: "none",
+      quality,
+      effectiveHints,
+    };
+  }
+
+  // Pick ONE criterion to address next:
+  // 1) Stay on the previously probed criterion if it's still unmet (criterion-local focus)
+  // 2) Otherwise prefer a contradicted criterion over an untouched open criterion
+  // 3) Otherwise first open criterion in contract order.
+  const target =
+    (prevProbedId ? remaining.find((c) => c.id === prevProbedId) : undefined) ??
+    remaining.find((c) => c.status === "contradicted") ??
+    remaining[0]!;
+  const targetDef = critDefById.get(target.id)!;
+  const targetReq = reqById.get(targetDef.requestId) ?? input.exercise.public.requests[0]!;
+
+  // Convergence guard: if this criterion has hit `maxProbes` probes without progress (or legacy closed=true without demonstrated),
+  // stop pulling teeth — issue `teach_then_close` and settle cleanly.
+  if (target.probesWithoutProgress >= maxProbes || (input.legacyClosed && !input.legacyDemonstrated)) {
+    target.support = "solution";
+    const nextState: AttemptState = {
+      exerciseId: input.exercise.id,
+      revision: input.prevState.revision + 1,
+      phase: "revealed",
+      criteria: nextCriteria,
+      lastQuestion: null,
+    };
+    return {
+      nextState,
+      directive: {
+        kind: "teach_then_close",
+        criterionId: target.id,
+        accepts: targetDef.accepts,
+        reason: "probe_limit",
+      },
+      closed: true,
+      demonstrated: false,
+      unscored: false,
+      derivedGrade: "again",
+      supportLevel: "solution",
+      quality: null,
+      effectiveHints: Math.max(2, input.clientHints ?? 1),
+    };
+  }
+
+  // Server-derived support escalation on the targeted criterion:
+  // - First probe on an untouched open criterion -> "nudge"
+  // - Contradiction or second probe on the same criterion -> "step"
+  const probeNumber = target.probesWithoutProgress + 1;
+  const assignedSupport: CriterionSupport =
+    target.status === "contradicted" || probeNumber >= 2 ? "step" : "nudge";
+  target.support = maxSupport(target.support, assignedSupport);
+
+  const nextState: AttemptState = {
+    exerciseId: input.exercise.id,
+    revision: input.prevState.revision + 1,
+    phase: "active",
+    criteria: nextCriteria,
+    // `lastQuestion` is stamped with the actual coach message once prose completes; placeholder preserves criterionId.
+    lastQuestion: {
+      turnId: input.turnId,
+      criterionId: target.id,
+      text: "",
+    },
+  };
+
+  return {
+    nextState,
+    directive: {
+      kind: "ask_one",
+      criterionId: target.id,
+      accepts: targetDef.accepts,
+      requestText: targetReq.text,
+      probeNumber,
+    },
+    closed: false,
+    demonstrated: false,
+    unscored: false,
+    derivedGrade: null,
+    supportLevel: assignedSupport,
+    quality: null,
+    effectiveHints: probeNumber,
+  };
+}
+
+/**
+ * Extracts concise notation / style preferences from learner memory for the stable prefix
+ * without dumping noisy biographical history or unrelated sitting context into the hot turn.
+ */
+function compactNotationPreferences(learnerMemory: string | null | undefined): string {
+  const raw = (learnerMemory ?? "").trim();
+  if (!raw) return "";
+  return raw.length > 520 ? `${raw.slice(0, 520).trimEnd()}…` : raw;
+}
+
+export interface CanonicalTurnPacket {
+  /** Stable contract prefix sent on Turn 1 / cold start (omitted on warm ACP delta). */
+  stablePrefix: string;
+  /** Compact current-state + latest-input delta sent on EVERY turn (both warm and cold). */
+  turnDelta: string;
+  /** Full prompt for Turn 1 / cold start / stateless OpenRouter calls. */
+  fullPrompt: string;
+}
+
+/**
+ * Single canonical turn packet builder shared by CHECK, CLARIFY, HINT, REVEAL, and POST_REP.
+ * Keeps the hot context strictly focused on the immutable exercise contract, current per-criterion
+ * state, `lastQuestion`, and latest learner input. Broader history (sitting, origin, neighbors)
+ * is retrieved on demand via Myelin MCP read tools.
+ */
+export function buildCanonicalTurnPacket(args: {
+  exercise: ExerciseV2;
+  attemptState: AttemptState;
+  mode: "CHECK" | "CLARIFY" | "HINT" | "REVEAL" | "POST_REP";
+  unitId: string;
+  unitText: string;
+  unitKind: string;
+  firstContact?: boolean | undefined;
+  learnerInput: string;
+  revisedAttempt?: boolean | undefined;
+  learnerMemory?: string | null | undefined;
+  activeHabits?: { id: string; text: string }[] | undefined;
+  /** Durable prior turns for cold-start pronoun/context resolution (capped to recent window). */
+  recentTurns?: { user: string; coach: string; kind?: "clarify" | "starter" }[] | undefined;
+  /** Optional post-rep settled grade & post-turns when mode === "POST_REP". */
+  settledGrade?: string | null | undefined;
+  jevSignals?: { demonstrated: number; cotGap: number } | null | undefined;
+}): CanonicalTurnPacket {
+  const prefixParts: string[] = [];
+
+  const pref = compactNotationPreferences(args.learnerMemory);
+  const habits = (args.activeHabits ?? []).slice(0, 5);
+  if (pref || habits.length > 0) {
+    const lines: string[] = [];
+    if (pref) lines.push(pref);
+    if (habits.length > 0) {
+      lines.push(`Active habits: ${habits.map((h) => `[habit:${h.id}] ${h.text}`).join("; ")}`);
+    }
+    prefixParts.push(`<learner_preferences>\n${lines.join("\n")}\n</learner_preferences>`);
+  }
+
+  const reqLines = args.exercise.public.requests.map(
+    (r) => `  <request id="${r.id}" deliverable="${r.deliverable}">${r.text}</request>`,
+  );
+  const critLines = args.exercise.required.map(
+    (c) => `  <criterion id="${c.id}" request="${c.requestId}" unit="${c.unitId}">${c.accepts}</criterion>`,
+  );
+  const contractLines = [
+    `<exercise_contract id="${args.exercise.id}" depth="${args.exercise.depth}" modality="${args.exercise.modality}" first_contact="${args.firstContact ? "yes" : "no"}">`,
+    args.exercise.public.setup ? `  <setup>${args.exercise.public.setup}</setup>` : "",
+    ...reqLines,
+    args.exercise.public.starter
+      ? `  <starter>\n\`\`\`\n${args.exercise.public.starter.slice(0, 800)}\n\`\`\`\n  </starter>`
+      : "",
+    `  <private_criteria hidden_from_learner="true">`,
+    `    <target_unit id="${args.unitId}" kind="${args.unitKind}">${args.unitText}</target_unit>`,
+    ...critLines,
+    `  </private_criteria>`,
+    `</exercise_contract>`,
+  ].filter(Boolean);
+  prefixParts.push(contractLines.join("\n"));
+
+  const stablePrefix = prefixParts.join("\n\n");
+
+  const critStateLines = args.attemptState.criteria.map((c) => {
+    const lastEv = c.evidence.at(-1);
+    const evStr = lastEv
+      ? "quote" in lastEv
+        ? ` evidence="${lastEv.quote.replace(/"/g, "'").slice(0, 140)}"`
+        : ` observation="${lastEv.observation.replace(/"/g, "'").slice(0, 140)}"`
+      : "";
+    return `  <criterion_state id="${c.id}" status="${c.status}" support="${c.support}" probes="${c.probesWithoutProgress}"${evStr} />`;
+  });
+
+  const attrs = [
+    `revision="${args.attemptState.revision}"`,
+    `mode="${args.mode}"`,
+    `phase="${args.attemptState.phase}"`,
+    args.revisedAttempt ? `revised="true"` : "",
+    args.settledGrade ? `settled_grade="${args.settledGrade}"` : "",
+    args.jevSignals
+      ? `jev_p_dem="${args.jevSignals.demonstrated.toFixed(2)}" jev_p_gap="${args.jevSignals.cotGap.toFixed(2)}"`
+      : "",
+  ]
+    .filter(Boolean)
+    .join(" ");
+
+  const deltaLines = [
+    `<attempt_state ${attrs}>`,
+    ...critStateLines,
+    args.attemptState.lastQuestion?.text
+      ? `  <last_question criterion="${args.attemptState.lastQuestion.criterionId}">${args.attemptState.lastQuestion.text}</last_question>`
+      : "",
+    `  <learner_input>${args.learnerInput}</learner_input>`,
+    `</attempt_state>`,
+  ].filter(Boolean);
+  const turnDelta = deltaLines.join("\n");
+
+  // On cold start, include recent committed exchanges (up to 6) so pronouns ("they", "it")
+  // and multi-turn context never drop even if the ACP session was evicted.
+  const turns = (args.recentTurns ?? []).slice(-6);
+  const recentBlock =
+    turns.length > 0
+      ? `<recent_exchange>\n${turns
+          .map((t) => {
+            const tag = t.kind === "clarify" ? " (clarify)" : "";
+            const parts: string[] = [];
+            if (t.user.trim()) parts.push(`Learner${tag}: ${t.user.trim()}`);
+            if (t.coach.trim()) parts.push(`Coach: ${t.coach.trim()}`);
+            return parts.join("\n");
+          })
+          .filter(Boolean)
+          .join("\n")}\n</recent_exchange>`
+      : "";
+
+  const fullPrompt = [stablePrefix, recentBlock, turnDelta].filter(Boolean).join("\n\n");
+  return { stablePrefix, turnDelta, fullPrompt };
+}

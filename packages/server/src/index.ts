@@ -15,6 +15,7 @@ export * from "./perf.js";
 export * from "./agy-acp.js";
 export * from "./judge.js";
 export * from "./learning/memory-index.js";
+export * from "./learning/exercise-contract.js";
 export * from "./agent/contracts.js";
 export * from "./agent/context.js";
 export * from "./agent/reads.js";

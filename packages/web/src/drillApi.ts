@@ -165,6 +165,8 @@ export type RepModality = "direct" | "fix_bug" | "faded_skeleton" | "contrast" |
 
 export interface DrillRep {
   unit_id: string;
+  /** Immutable ExerciseV2 contract ID bound at `/api/drill/next`. */
+  exercise_id?: string;
   text: string;
   kind: string;
   topic: string | null;
@@ -694,6 +696,7 @@ export function submitMcqChoice(
 export function checkDrill(
   payload: {
     attempt_id?: string;
+    exercise_id?: string;
     unit_id: string;
     depth: Depth;
     prompt: string;
@@ -742,6 +745,7 @@ export function requestDrillHint(payload: {
 export function askDrillFollowUp(
   payload: {
     attempt_id?: string;
+    exercise_id?: string;
     unit_id: string;
     depth: Depth;
     prompt: string;

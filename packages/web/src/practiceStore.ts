@@ -1638,16 +1638,24 @@ export function createPracticeStore(userId: string, opts: { autoLoad?: boolean }
           if (u.prompt && !s.promptMap[u.unit_id]) {
             s.promptMap[u.unit_id] = u.prompt;
           }
-          // When RWKV says a unit is due again, clear a stale passedVerdict from an earlier sitting
-          // ONLY if the learner is not currently viewing it and has no active follow-up conversation on it.
+          // When RWKV says a unit is due again (and not completed in the current sitting),
+          // clear any stale passedVerdict from an earlier sitting — even if it had post-rep
+          // chat (which is safely persisted server-side) — unless the learner has a pending
+          // post-rep request or unsent draft right now.
           const isViewingUnit = s.stage.kind === "unit" && s.stage.unitId === u.unit_id;
           const existingSess = s.sessions[u.unit_id];
+          const hasActivePostWork = Boolean(
+            existingSess &&
+              (existingSess.postBeats.some((b) => b.pending) || existingSess.postInput.trim().length > 0),
+          );
+          const inCurrentSittingUnfinished =
+            s.sittingIds.includes(u.unit_id) && !s.sittingCompletedIds[u.unit_id];
           if (
             u.due &&
             u.unit_id !== s.justCompletedId &&
-            !isViewingUnit &&
             existingSess?.passedVerdict?.ok &&
-            existingSess.postBeats.length === 0
+            !hasActivePostWork &&
+            (!isViewingUnit || inCurrentSittingUnfinished)
           ) {
             delete s.sessions[u.unit_id];
             clearedStale = true;
@@ -1734,7 +1742,14 @@ export function createPracticeStore(userId: string, opts: { autoLoad?: boolean }
               if (!localSess.passedVerdict && ra.result) localSess.passedVerdict = ra.result;
               clearedStale = true;
             }
-          } else if (!sessionHasWork(localSess) && ra.post_turns.length > 0 && !q?.due) {
+          } else if (
+            !sessionHasWork(localSess) &&
+            ra.post_turns.length > 0 &&
+            q &&
+            !q.due &&
+            !(s.sittingIds.includes(ra.unit_id) && !s.sittingCompletedIds[ra.unit_id]) &&
+            Date.now() - ra.updated_at < 2 * 3_600_000
+          ) {
             const restored = emptyUnitSession(
               {
                 unit_id: ra.unit_id,

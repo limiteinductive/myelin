@@ -1347,7 +1347,8 @@ describe("v2 drill and map API", () => {
       }),
     });
     expect(clRes.status).toBe(200);
-    expect(capturedClarifyPrompt).toContain("RMSNorm backward pass");
+    expect(capturedClarifyPrompt).toContain("<exercise_contract");
+    expect(capturedClarifyPrompt).toContain('mode=\\"CLARIFY\\"');
     const midAttempt = store.getAttempt(attemptId)!;
     expect(midAttempt.assistance_count).toBe(2);
     expect(midAttempt.exercise?.prompt).toBe("Why does LayerNorm projection divide by D?");
@@ -1420,7 +1421,7 @@ describe("v2 drill and map API", () => {
           { status: 200, headers: { "content-type": "application/json" } },
         );
       }
-      if (bodyStr.includes("expected_crux") && !bodyStr.includes("<turn ")) {
+      if ((bodyStr.includes("ExerciseV2") || bodyStr.includes("expected_crux")) && !bodyStr.includes("<turn ")) {
         return new Response(
           JSON.stringify({
             choices: [
@@ -1623,7 +1624,8 @@ describe("v2 drill and map API", () => {
     expect(postRes.status).toBe(200);
     const postData = (await postRes.json()) as { rep_fix_applied?: { grade?: string; reworded_unit?: string } };
     expect(capturedPostRepBody).toContain('mode=\\"POST_REP\\"');
-    expect(capturedPostRepBody).toContain("RMSNorm backward pass");
+    expect(capturedPostRepBody).toContain("<exercise_contract");
+    expect(capturedPostRepBody).toContain('status=\\"met\\"');
     expect(postData.rep_fix_applied?.grade).toBe("good");
     expect(postData.rep_fix_applied?.reworded_unit).toContain("projects grad_x_hat");
   });

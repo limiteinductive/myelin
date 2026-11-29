@@ -1,6 +1,7 @@
 // Canonical schemas, DTOs, capability profiles, and errors shared across
 // Myelin's internal ACP coach, OpenRouter tool loop, and external MCP clients.
 import { z } from "zod";
+import type { AttemptState, ExerciseV2, ServerTurnDecision } from "../learning/exercise-contract.js";
 import { ALL_MEMORY_DOC_KINDS, type MemoryDocKind } from "../learning/memory-index.js";
 
 export type AgentProfile = "read" | "drill_coach" | "explore_coach" | "external_agent";
@@ -92,6 +93,8 @@ export interface StagedHabitNote {
 
 export interface StagedTurnPlan {
   assessment?: StagedTurnAssessment | undefined;
+  /** Server-owned criterion-level turn decision computed inside `record_turn_assessment`. */
+  decision?: ServerTurnDecision | undefined;
   repAdjustment?: StagedRepAdjustment | undefined;
   candidateUnits: StagedUnitCandidate[];
   prereqLinks: StagedPrereqLink[];
@@ -117,6 +120,12 @@ export interface TurnLease {
   remainingOutputBytes: number;
   /** Exact text of the learner's latest turn for verbatim quote/annotation verification. */
   learnerText?: string | undefined;
+  /** Immutable ExerciseV2 contract for the active attempt (when present). */
+  exercise?: ExerciseV2 | undefined;
+  /** Current durable per-criterion AttemptState prior to this turn (when present). */
+  attemptState?: AttemptState | undefined;
+  latencyMs?: number | null | undefined;
+  clientHints?: number | undefined;
   /** Turn-local staged action plan committed atomically only after turn completion & validation. */
   stagedPlan: StagedTurnPlan;
   signal?: AbortSignal | undefined;
@@ -182,11 +191,26 @@ export type GetLearningSnapshotInput = z.infer<typeof GetLearningSnapshotInputSc
 
 // --- Canonical 5 Staged Typed Action Tool Zod Schemas (Phase 3, strict) ---
 
+export const CriterionObservationSchema = z
+  .object({
+    criterion_id: z.string().trim().min(1).max(64),
+    judgment: z.enum(["met", "contradicted", "open"]),
+    quote: z.string().trim().min(1).max(240).optional(),
+    observation: z.string().trim().min(1).max(240).optional(),
+    equivalent_proof: z.boolean().optional(),
+  })
+  .strict();
+
 export const RecordTurnAssessmentInputSchema = z
   .object({
-    closed: z.boolean(),
-    demonstrated: z.boolean(),
-    help_given: z.enum(["none", "nudge", "step", "solution"]),
+    /** Criterion-level observations from the learner's latest input (preferred primary format). */
+    observations: z.array(CriterionObservationSchema).max(6).optional(),
+    /** Set only if the served exercise prompt itself is ambiguous/defective and prevents fair grading. */
+    ambiguous_request: z.string().trim().min(4).max(240).optional(),
+    /** Optional legacy compatibility fields (used when no ExerciseV2 contract is attached or in CLARIFY/HINT). */
+    closed: z.boolean().optional(),
+    demonstrated: z.boolean().optional(),
+    help_given: z.enum(["none", "nudge", "step", "solution"]).optional(),
     quality: z.enum(["fluent", "solid", "hesitant"]).nullable().optional(),
     annotations: z
       .array(
@@ -249,19 +273,58 @@ export const ACTION_TOOL_JSON_SCHEMAS = {
   record_turn_assessment: {
     type: "object",
     additionalProperties: false,
-    required: ["closed", "demonstrated", "help_given"],
     properties: {
-      closed: { type: "boolean", description: "True if this turn closes the practice rep (passed or revealed)." },
-      demonstrated: { type: "boolean", description: "True ONLY if the learner genuinely demonstrated the expected crux." },
+      observations: {
+        type: "array",
+        maxItems: 6,
+        description:
+          "Per-criterion observations from the learner's latest turn (CHECK mode). The server updates durable criterion state and returns the exact next directive (confirm, ask_one, teach_then_close, or settle_unscored).",
+        items: {
+          type: "object",
+          additionalProperties: false,
+          required: ["criterion_id", "judgment"],
+          properties: {
+            criterion_id: { type: "string", minLength: 1, maxLength: 64, description: "Exact criterion id from <exercise_contract>." },
+            judgment: {
+              type: "string",
+              enum: ["met", "contradicted", "open"],
+              description: "Whether the learner's latest turn satisfies, contradicts, or leaves this criterion open.",
+            },
+            quote: {
+              type: "string",
+              minLength: 1,
+              maxLength: 240,
+              description: "Short verbatim quote from the learner's latest message supporting this judgment.",
+            },
+            observation: {
+              type: "string",
+              minLength: 1,
+              maxLength: 240,
+              description: "Short observation from an attached sketch when evidence is visual.",
+            },
+            equivalent_proof: {
+              type: "boolean",
+              description:
+                "Set true ONLY if the learner gave a mathematically valid alternative proof or counterexample that legitimately settles the public request without using the planned phrasing.",
+            },
+          },
+        },
+      },
+      ambiguous_request: {
+        type: "string",
+        minLength: 4,
+        maxLength: 240,
+        description: "Set ONLY when the served prompt itself is ambiguous/defective so the server can settle unscored without penalizing the learner.",
+      },
       help_given: {
         type: "string",
         enum: ["none", "nudge", "step", "solution"],
-        description: "Amount of substantive assistance given in your reply.",
+        description: "Required for CLARIFY/HINT modes to classify how much help your reply gives; server-derived in CHECK mode.",
       },
       quality: {
         type: ["string", "null"],
         enum: ["fluent", "solid", "hesitant", null],
-        description: "Fluency of the learner's unaided production when demonstrated=true; null otherwise.",
+        description: "Fluency of the learner's production when all criteria are met; null otherwise.",
       },
       annotations: {
         type: "array",

@@ -613,7 +613,7 @@ for await (const line of rl) {
           { status: 200, headers: { "content-type": "application/json" } },
         );
       }
-      if (b.includes("expected_crux") && b.includes("Return ONLY valid JSON") && !b.includes("<turn ")) {
+      if ((b.includes("ExerciseV2") || b.includes("expected_crux")) && b.includes("Return ONLY valid JSON") && !b.includes("<turn ")) {
         return new Response(
           JSON.stringify({
             choices: [
@@ -906,7 +906,7 @@ for await (const line of rl) {
     for (let v = 0; v < 4; v++) {
       await judge.promptEntryFor(unit, [], "use", { variant: v, modality: "direct" });
     }
-    expect(promptBodies[0]).toContain("Symbolic/Mechanistic");
+    expect(promptBodies[0]).toContain("v0 —");
     expect(promptBodies[1]).toContain("Code/Tensor Translation");
     expect(promptBodies[2]).toContain("Limiting-Case");
     expect(promptBodies[3]).toContain("Concrete Tiny Sanity Trace");

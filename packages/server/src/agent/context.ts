@@ -2,6 +2,7 @@
 // Guarantees strict tenant isolation: tool callers never supply userId.
 import { randomBytes } from "node:crypto";
 import { uuidv7 } from "@myelin/core";
+import type { AttemptState, ExerciseV2 } from "../learning/exercise-contract.js";
 import {
   emptyStagedTurnPlan,
   type AgentPrincipal,
@@ -27,6 +28,10 @@ export interface LeaseBudgetOptions {
   maxWriteCalls?: number | undefined;
   maxOutputBytes?: number | undefined;
   learnerText?: string | undefined;
+  exercise?: ExerciseV2 | undefined;
+  attemptState?: AttemptState | undefined;
+  latencyMs?: number | null | undefined;
+  clientHints?: number | undefined;
   signal?: AbortSignal | undefined;
 }
 
@@ -100,6 +105,10 @@ export class AgentSessionManager {
       remainingWriteCalls: opts.maxWriteCalls ?? DEFAULT_MAX_WRITE_CALLS,
       remainingOutputBytes: opts.maxOutputBytes ?? DEFAULT_MAX_OUTPUT_BYTES,
       learnerText: opts.learnerText,
+      exercise: opts.exercise,
+      attemptState: opts.attemptState,
+      latencyMs: opts.latencyMs,
+      clientHints: opts.clientHints,
       stagedPlan: emptyStagedTurnPlan(),
       signal: opts.signal,
     };

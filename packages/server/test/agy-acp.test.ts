@@ -249,7 +249,7 @@ describe("AgyAcpClient persistent daemon, stateful KV sessions, concurrency & ca
       expect(fu.message).toContain("model=gemini-4-neon-low");
       expect(fu.message).toContain("turn=2");
       const charsMatch = /chars=(\d+)/.exec(fu.message);
-      expect(Number(charsMatch?.[1] ?? 9999)).toBeLessThan(100);
+      expect(Number(charsMatch?.[1] ?? 9999)).toBeLessThan(350);
 
       // Clarify -> stays on gemini-4-neon-low AND reuses warm clarify session across turns!
       const cl1 = await judge.clarifyDrill({
@@ -274,7 +274,7 @@ describe("AgyAcpClient persistent daemon, stateful KV sessions, concurrency & ca
       expect(cl2.message).toContain("model=gemini-4-neon-low");
       expect(cl2.message).toContain("turn=2");
       const cl2Chars = /chars=(\d+)/.exec(cl2.message);
-      expect(Number(cl2Chars?.[1] ?? 9999)).toBeLessThan(80);
+      expect(Number(cl2Chars?.[1] ?? 9999)).toBeLessThan(350);
 
       // Exploration -> stays on gemini-4-neon-low, Turn 2 reuses KV delta!
       const exp1 = await judge.explore({
@@ -364,7 +364,7 @@ describe("AgyAcpClient persistent daemon, stateful KV sessions, concurrency & ca
       expect(u2.ok).toBe(false);
       expect(u2.message).toContain(`sid=${sidMatch![1]}`);
       expect(u2.message).toContain("turn=2");
-      expect(Number(/chars=(\d+)/.exec(u2.message)?.[1] ?? 9999)).toBeLessThan(120);
+      expect(Number(/chars=(\d+)/.exec(u2.message)?.[1] ?? 9999)).toBeLessThan(350);
 
       const u3 = await judge.clarifyDrill({
         sessionKey: unifiedKey,
@@ -378,7 +378,7 @@ describe("AgyAcpClient persistent daemon, stateful KV sessions, concurrency & ca
       });
       expect(u3.message).toContain(`sid=${sidMatch![1]}`);
       expect(u3.message).toContain("turn=3");
-      expect(Number(/chars=(\d+)/.exec(u3.message)?.[1] ?? 9999)).toBeLessThan(120);
+      expect(Number(/chars=(\d+)/.exec(u3.message)?.[1] ?? 9999)).toBeLessThan(350);
 
       const u4 = await judge.continueRep({
         sessionKey: unifiedKey,
@@ -399,7 +399,7 @@ describe("AgyAcpClient persistent daemon, stateful KV sessions, concurrency & ca
       expect(u4.ok).toBe(true);
       expect(u4.message).toContain(`sid=${sidMatch![1]}`);
       expect(u4.message).toContain("turn=4");
-      expect(Number(/chars=(\d+)/.exec(u4.message)?.[1] ?? 9999)).toBeLessThan(120);
+      expect(Number(/chars=(\d+)/.exec(u4.message)?.[1] ?? 9999)).toBeLessThan(350);
 
       // Post-rep follow-up reuses the EXACT SAME warm session after pass (not closed on pass!)
       const u5 = await judge.postRepFollowUp({

@@ -771,4 +771,101 @@ describe("PracticeStore (Solid 2.0)", () => {
       dispose();
     }
   });
+
+  it("clears a stale passed session with post-rep beats when a unit becomes due again in a fresh sitting", async () => {
+    const items = [
+      {
+        unit_id: "u_poisson",
+        text: "Poisson limit of Binomial",
+        prompt: "Derive Poisson from Binomial",
+        kind: "move",
+        topic: "Probability",
+        depth: "rebuild" as const,
+        p_imm: 0.4,
+        reviews: 1,
+        next_in_ms: 0,
+        due: true,
+      },
+    ];
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.startsWith("/api/frontiers") || url.startsWith("/api/explorations")) {
+        return new Response(JSON.stringify({ frontiers: [], explorations: [] }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return new Response(
+        JSON.stringify({
+          scheduler: "rwkv+fsrs85",
+          total_units: 1,
+          total_due: 1,
+          items,
+          recent_attempts: [
+            {
+              attempt_id: "att_old_poisson",
+              unit_id: "u_poisson",
+              depth: "rebuild",
+              prompt: "Derive Poisson from Binomial",
+              status: "passed",
+              grade: "again",
+              revision: 4,
+              turns: [{ user: "i dont know", coach: "You got it." }],
+              post_turns: [{ user: "oh wow ok", coach: "Snaps together cleanly." }],
+              result: {
+                ok: true,
+                grade: "again",
+                message: "You got it.",
+                tier: "system2",
+                probe_id: "p_old",
+                latency_ms: 10000,
+                prev_latency_ms: null,
+                next_in_ms: 600_000,
+                scheduler: "rwkv+fsrs85",
+              },
+              promoted_exploration_id: null,
+              updated_at: Date.now() - 15 * 60_000,
+            },
+          ],
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }) as typeof fetch;
+
+    let store!: PracticeStore;
+    const dispose = createRoot((d) => {
+      store = createPracticeStore("user_poisson_stale", { autoLoad: false });
+      return d;
+    });
+
+    try {
+      // Seed a stale local session from an earlier sitting (passed + postBeats) before arriving into a new sitting
+      store.updateUnitSession("u_poisson", (s) => {
+        s.attemptId = "att_old_poisson";
+        s.passedVerdict = {
+          ok: true,
+          grade: "again",
+          message: "You got it.",
+          tier: "system2",
+          probe_id: "p_old",
+          latency_ms: 10000,
+          prev_latency_ms: null,
+          next_in_ms: 600_000,
+          scheduler: "rwkv+fsrs85",
+        };
+        s.beats.push({ user: "i dont know", coach: "You got it." });
+        s.postBeats.push({ user: "oh wow ok", coach: "Snaps together cleanly." });
+      });
+      flush();
+
+      await store.refreshQueue({ selectInitial: true });
+      flush();
+
+      // Must open fresh (no stale passedVerdict or old postBeats filled in!)
+      expect(store.state.stage).toEqual({ kind: "unit", unitId: "u_poisson" });
+      expect(store.state.sessions["u_poisson"]).toBeUndefined();
+    } finally {
+      dispose();
+    }
+  });
 });

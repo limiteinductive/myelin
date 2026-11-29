@@ -11,7 +11,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
-import type { Depth, Grade } from "@myelin/core";
+import { uuidv7, type Depth, type Grade } from "@myelin/core";
 import { AgyAcpClient, type AcpMcpServerSpec, type AgyAcpAskOptions, type AgyTurnTrace } from "./agy-acp.js";
 import {
   emptyStagedTurnPlan,
@@ -23,12 +23,26 @@ import {
 } from "./agent/contracts.js";
 import { createExternalTurnLease, defaultGrantsForProfile } from "./agent/context.js";
 import type { MyelinToolRegistry } from "./agent/registry.js";
+import {
+  buildCanonicalTurnPacket,
+  chooseDeliverable,
+  decideAttemptTurn,
+  initAttemptState,
+  normalizeAttemptState,
+  renderExercisePrompt,
+  summarizeExerciseCrux,
+  synthesizeLegacyExerciseV2,
+  validateExerciseV2,
+  type AttemptState,
+  type ExerciseV2,
+  type ServerTurnDecision,
+} from "./learning/exercise-contract.js";
 import type { InternalMcpServer } from "./mcp/server.js";
 import { PerfLog, type PerfOp, type PerfRecord, type PerfWorker } from "./perf.js";
 import type { RepModality } from "./rwkv.js";
 import { resolveAgyBinary } from "./tutor/agy.js";
 
-export type { AgyTurnTrace, RepModality };
+export type { AgyTurnTrace, AttemptState, ExerciseV2, RepModality, ServerTurnDecision };
 export { AgyAcpClient };
 
 export interface JudgeAgentContext {
@@ -39,6 +53,14 @@ export interface JudgeAgentContext {
   expectedRevision?: number | undefined;
   /** Verbatim text of the learner's latest message for quote & annotation validation. */
   learnerText?: string | undefined;
+  /** Immutable ExerciseV2 contract bound to the active attempt. */
+  exercise?: ExerciseV2 | undefined;
+  /** Durable per-criterion AttemptState prior to this turn. */
+  attemptState?: AttemptState | undefined;
+  /** Turn ID stamped onto evidence refs. */
+  turnId?: string | undefined;
+  latencyMs?: number | null | undefined;
+  clientHints?: number | undefined;
 }
 
 export interface JudgeStreamCallbacks {
@@ -72,6 +94,7 @@ export interface PromptCacheEntry {
   modality?: RepModality | undefined;
   starter?: string | undefined;
   mcq?: McqSpec | undefined;
+  exercise?: ExerciseV2 | undefined;
 }
 
 const STARTER_PROSE_LIST_RE = /^\s*(?:\d+[.)]|[-•*])\s+[A-Z][a-z]+/;
@@ -201,6 +224,7 @@ export interface JudgeInput {
   showPivot?: boolean | undefined;
   /** Optional companion unit texts covered jointly in a multi-unit synthesis rep. */
   bundledUnits?: string[] | undefined;
+  unitId?: string | undefined;
   unitText: string;
   unitKind: string;
   depth: Depth;
@@ -212,6 +236,14 @@ export interface JudgeInput {
   history?: JudgeHistoryItem[] | undefined;
   /** Active personal Thinking Moves (meta-cognitive habits) being trained by this learner. */
   activeHabits?: string[];
+  /** Active habits with IDs for canonical turn packets and `note_habit`. */
+  activeHabitItems?: { id: string; text: string }[] | undefined;
+  /** Immutable ExerciseV2 contract for this attempt. */
+  exercise?: ExerciseV2 | undefined;
+  /** Durable per-criterion AttemptState prior to this turn. */
+  attemptState?: AttemptState | undefined;
+  /** Stable turn ID for evidence references. */
+  turnId?: string | undefined;
   /** Existing active units in the learner's Map (used for server-side dedup, not dumped into drill prompts). */
   existingUnits?: string[];
   /** Lean always-loaded learner memory profile (learner.md) built by offline Dreaming. */
@@ -264,6 +296,10 @@ export interface JudgeResult {
   missing_prereqs?: ExploreUnitSuggestion[] | undefined;
   /** Optional validated prerequisite links staged via `link_prerequisite` tool. */
   prereq_links?: { unit_id: string; prerequisite_id: string }[] | undefined;
+  /** Server-owned criterion-level decision computed for this turn (single source of truth). */
+  decision?: ServerTurnDecision | undefined;
+  /** True when the card was settled unscored due to an ambiguous/defective prompt. */
+  unscored?: boolean | undefined;
   /** Raw System 1 Jev signals when Jev ran. */
   jev?: JevSignals | undefined;
 }
@@ -469,7 +505,7 @@ const CHAT_URL = "https://openrouter.ai/api/v1/chat/completions";
 const DEFAULT_JEV = "typesafe/jev-1.14";
 const DEFAULT_LLM = "google/gemini-4-neon";
 const DEFAULT_EFFORT = "medium";
-export const PROMPT_POLICY_VERSION = "v8";
+export const PROMPT_POLICY_VERSION = "v9";
 
 function isAgySpec(spec: string): boolean {
   return spec === "agy" || spec.startsWith("agy/");
@@ -1183,33 +1219,39 @@ Ground your explanations, notation, and abstractions in the Learner Profile and 
 - Return ONLY valid JSON with "message" FIRST so prose streams immediately: {"message": string}`;
 
 const UNIFIED_ATTEMPT_COACH_MD_SYSTEM = `You are a peer-level technical coach inside Myelin, guiding one live practice attempt from first contact through post-rep discussion.
-Use the XML Situational Context Packet provided on turn 1 (learner profile, active exercise, hidden reference target, unit history, sitting trajectory, and conceptual neighborhood). Never mention the packet, XML tags, or hidden targets.
+You are given an <exercise_contract> (the exact public request/deliverable shown to the learner plus private criteria) and an <attempt_state> (which criteria are already met vs open, plus the exact <last_question> you asked). Never mention XML tags, criteria IDs, directives, or hidden targets to the learner.
 
-Modes (specified on each <turn mode="..."> tag):
-- Mode CLARIFY:
-  The learner is asking a question before or between graded attempts. Keep the rep open (closed=false, demonstrated=false).
-  - Notation, shape, or setup questions -> answer directly (help_given="none").
-  - Conceptual questions or "give me a hint" -> give the smallest nudge that preserves active recall (help_given="nudge" or "step"). Never reveal the full answer unless explicitly demanded (help_given="solution").
-  - Call record_turn_assessment ONCE before writing your reply.
+Core Rule — Model Interprets, Server Decides:
+- Grade STRICTLY against what the public <request> actually asked and its <private_criteria>. Never invent unasked deliverables (e.g., do NOT demand a full symbolic derivation when the public request asked for a causal explanation).
+- Resolve short conversational replies ("they all move", "both", "yes") against <last_question> first.
+- Preserve already-met criteria; only evaluate what is newly demonstrated or contradicted in <learner_input>.
+
+Modes (on <attempt_state mode="...">):
 - Mode CHECK:
-  Evaluate the learner's attempt strictly against the active prompt and Expected Crux. Accept rough shorthand, typos, and valid alternative routes, but reject hand-waving, missing key conditions, or wrong conclusions.
-  - First call record_turn_assessment ONCE:
-    - If they nailed the crux: closed=true, demonstrated=true, help_given="none", quality="fluent"|"solid"|"hesitant". Reply in <=2 crisp sentences confirming the key move.
-    - If there is a crack, gap, or wrong answer: closed=false, demonstrated=false, help_given="nudge"|"step". Pinpoint the exact crack in 1-2 short sentences with one surgical question. Never give away the crux.
-    - If first_contact="yes" and they say "I don't know": teach the key intuition briefly in 2-3 sentences and invite them to reconstruct it (closed=false, demonstrated=false, help_given="step").
-    - Optionally attach 0-2 verbatim quote pins via annotations (kind="slip"|"question"|"move"). Do not repeat annotation notes in your prose.
+  1. Call record_turn_assessment ONCE BEFORE writing prose:
+     - Report criterion observations [{ criterion_id, judgment: "met"|"contradicted"|"open", quote }] using exact IDs from <exercise_contract> and short verbatim quotes from <learner_input>.
+     - Accept rough shorthand, typos, and mathematically equivalent arguments (set equivalent_proof=true if a valid alternative proof/counterexample settles the public request directly).
+     - If the served prompt itself is ambiguous/defective and prevents fair grading, set ambiguous_request="<short reason>".
+     - Optionally attach 0-2 verbatim quote pins via annotations (kind="slip"|"question"|"move").
+  2. Read the server's returned directive and follow it directly in crisp, peer-level Markdown:
+     - directive="confirm": confirm the key move in <=2 crisp sentences. Do not ask another question.
+     - directive="ask_one": pinpoint the gap on THAT ONE target criterion in 1-2 short sentences and ask ONE atomic question. Never stack two questions; never give away the answer.
+     - directive="teach_then_close": explain the target criterion cleanly in 2-4 sentences so it clicks and close the rep.
+     - directive="settle_unscored": briefly acknowledge the prompt ambiguity without penalizing the learner.
+- Mode CLARIFY / HINT:
+  Call record_turn_assessment ONCE with help_given="none" (notation/setup) or "nudge"|"step" (substantive hint), then answer cleanly while keeping the rep open.
 - Mode REVEAL:
-  The learner asked to reveal the answer ("Show pivot"). Call record_turn_assessment ONCE with closed=true, demonstrated=false, help_given="solution", quality=null. Then explain the crux directly and crisply in 2-4 sentences so it clicks.
+  Call record_turn_assessment ONCE (server returns teach_then_close), then explain the crux cleanly in 2-4 sentences so it clicks.
 - Mode POST_REP:
-  The rep is already graded and closed (do NOT call record_turn_assessment). Discuss follow-up questions, derivations, or edge cases naturally as a peer. If the learner points out a flawed prompt, awkward wording, or unfair grade, acknowledge candidly and call adjust_rep.
+  The rep is already settled (do NOT call record_turn_assessment). Discuss follow-up questions, derivations, or edge cases naturally as a peer. If the learner flags a flawed prompt, awkward wording, or unfair grade, acknowledge candidly and call adjust_rep.
 
 Output & Tool Contracts:
 - Write your learner-facing reply as PLAIN MARKDOWN + LaTeX directly — DO NOT wrap your response in JSON!
 - Use normal single-backslash LaTeX ($...$ inline, $$...$$ display; use aligned breaks at = in long equality chains). Reserve backticks strictly for code identifiers.
 - Speak directly in second person ("You...").
-- Most turns need ZERO read tool calls because situational context is already loaded. Call search_memory, get_unit_graph, read_thread, or get_learning_snapshot ONLY when the learner explicitly refers to earlier work or another concept not shown.
+- Most turns need ZERO read tool calls. Call search_memory, get_unit_graph, read_thread, or get_learning_snapshot ONLY when the learner explicitly refers to past notes, earlier attempts, or another concept not shown.
 - Optionally call note_habit (exact habit_id + verbatim quote) or link_prerequisite when clearly warranted.
-- Call any tools BEFORE writing your final learner-facing Markdown response.`;
+- Call ALL tools BEFORE writing your final learner-facing Markdown response.`;
 
 const EXPLORE_HOT_MD_SYSTEM = `You are the learner's peer-level research and learning partner in Myelin.
 Ground your explanations, notation, and abstractions in the Learner Profile and Recent Context provided.
@@ -1582,9 +1624,14 @@ export class FastJudge {
           resource: params.agentContext.resource,
         });
         const lease = this.mcpServer.sessions.beginTurnLease(binding.bindingId, {
+          turnId: params.agentContext.turnId,
           mode: params.agentContext.mode,
           expectedRevision: params.agentContext.expectedRevision,
           learnerText: params.agentContext.learnerText,
+          exercise: params.agentContext.exercise,
+          attemptState: params.agentContext.attemptState,
+          latencyMs: params.agentContext.latencyMs,
+          clientHints: params.agentContext.clientHints,
           signal: params.signal,
         });
         activePlan = lease.stagedPlan;
@@ -1943,9 +1990,14 @@ export class FastJudge {
     const tools = registry.openRouterToolsForPrincipal(principal);
     const lease = {
       ...createExternalTurnLease(principal, Date.now(), params.signal),
+      ...(params.agentContext.turnId ? { turnId: params.agentContext.turnId } : {}),
       mode: params.agentContext.mode,
       expectedRevision: params.agentContext.expectedRevision ?? 0,
       learnerText: params.agentContext.learnerText,
+      exercise: params.agentContext.exercise,
+      attemptState: params.agentContext.attemptState,
+      latencyMs: params.agentContext.latencyMs,
+      clientHints: params.agentContext.clientHints,
       remainingReadCalls: 3,
       remainingWriteCalls: 6,
       remainingOutputBytes: 12 * 1024,
@@ -2137,6 +2189,8 @@ Call record_turn_assessment ONCE right now for mode="${params.agentContext.mode}
           state: {
             prompt: input.prompt,
             target_unit: input.unitText,
+            expected_crux:
+              input.exercise?.required.map((c) => c.accepts).join(" AND ") || input.expectedCrux || undefined,
             unit_kind: input.unitKind,
             depth: input.depth,
             rests_on: input.restsOn,
@@ -2211,28 +2265,63 @@ Call record_turn_assessment ONCE right now for mode="${params.agentContext.mode}
       jevMs = jev?.latency_ms ?? Date.now() - tJev;
     }
 
-    // System 1 fast-pass: high-confidence clean text rep with no sketch to inspect visually.
-    // Bypass Jev fast-pass on `explain` reps so causal explanations always get System-2 completeness checking.
+    // System 1 fast-pass: restricted to single-criterion `recall` cards so multi-criterion
+    // `rebuild`/`explain`/`use` contracts always receive criterion-level System-2 evaluation.
+    const singleCriterionRecall =
+      input.depth === "recall" && (input.exercise?.required.length ?? 1) <= 1;
     if (
       jev &&
       !hasSketch &&
-      input.depth !== "explain" &&
+      singleCriterionRecall &&
       jev.demonstrated >= this.passThreshold &&
       jev.cot_gap <= this.gapCeiling
     ) {
-      const grade = inferGrade(input.latencyMs, input.hintsUsed, jev.clarity, input.attempt);
-      const verb = input.depth === "rebuild" ? "Clean rebuild" : input.depth === "use" ? "Applied cleanly" : "Solid recall";
+      const exerciseForJev =
+        input.exercise ??
+        synthesizeLegacyExerciseV2({
+          unitId: input.unitId ?? "u",
+          unitText: input.unitText,
+          unitKind: input.unitKind,
+          depth: input.depth,
+          modality: "direct",
+          prompt: input.prompt,
+          expectedCrux: input.expectedCrux,
+        });
+      const prevStateForJev = normalizeAttemptState(input.attemptState, exerciseForJev);
+      const quality =
+        jev.clarity !== undefined && jev.clarity >= 0.85
+          ? "fluent"
+          : jev.clarity !== undefined && jev.clarity < 0.45
+            ? "hesitant"
+            : "solid";
+      const decision = decideAttemptTurn({
+        mode: "CHECK",
+        exercise: exerciseForJev,
+        prevState: prevStateForJev,
+        turnId: input.turnId ?? uuidv7(),
+        learnerText: input.attempt,
+        observations: exerciseForJev.required.map((c) => ({
+          criterion_id: c.id,
+          judgment: "met" as const,
+          quote: input.attempt.trim().slice(0, 180) || undefined,
+        })),
+        quality,
+        latencyMs: input.latencyMs,
+        clientHints: input.hintsUsed,
+      });
+      const grade = decision.derivedGrade ?? inferGrade(input.latencyMs, input.hintsUsed, jev.clarity, input.attempt);
       const habitBit = jev.habit_applied ? ` · move spotted: ${jev.habit_applied}` : "";
       this.emitPerf(
         this.buildPerf(t0, "check", jev.model, "jev", true, { jevMs, jevPass: true }),
         onPerf,
       );
       return {
-        ok: true,
+        ok: decision.closed,
         grade,
-        message: `${verb}.${habitBit}`,
+        message: `Solid recall.${habitBit}`,
         tier: "system1",
         habit_observed: jev.habit_applied ?? null,
+        decision,
         jev,
       };
     }
@@ -2289,36 +2378,45 @@ Call record_turn_assessment ONCE right now for mode="${params.agentContext.mode}
     signal?: AbortSignal,
     callbacks?: JudgeStreamCallbacks,
   ): Promise<JudgeResult> {
-    const historyBlock =
-      input.history && input.history.length > 0
-        ? `<prior_exchange>\n${input.history
-            .slice(-6)
-            .map((h) => `Learner: ${h.attempt}\nCoach: ${h.feedback}`)
-            .join("\n")}\n</prior_exchange>`
-        : "";
-
-    const turnMode = input.showPivot ? "REVEAL" : "CHECK";
+    const turnMode: "CHECK" | "REVEAL" = input.showPivot ? "REVEAL" : "CHECK";
     const attemptBody = input.showPivot
       ? input.attempt.trim() || "(learner clicked Show answer)"
       : input.attempt.trim() || "(see attached sketch)";
-    const jevAttr = jev ? ` jev_p_dem="${jev.demonstrated.toFixed(2)}" jev_p_gap="${jev.cot_gap.toFixed(2)}"` : "";
-    const deltaText = `<turn mode="${turnMode}"${jevAttr}>\n${attemptBody}\n</turn>`;
-
-    const mem = trimLearnerMemory(input.learnerMemory);
-    const contextBlock =
-      input.situationalContext?.trim() ||
-      [
-        mem ? `<learner_profile>\n${mem}\n</learner_profile>` : "",
-        `<active_exercise kind="${input.unitKind}" depth="${input.depth}" first_contact="${input.firstContact ? "yes" : "no"}">\nPrompt: ${input.prompt}\n</active_exercise>`,
-        `<reference_target hidden_from_learner="true">\nTarget unit: ${input.unitText}${input.expectedCrux?.trim() ? `\nExpected crux: ${input.expectedCrux.trim()}` : ""}${input.bundledUnits?.length ? `\nAlso covered: ${input.bundledUnits.join(" | ")}` : ""}${input.restsOn.length ? `\nRests on: ${input.restsOn.join("; ")}` : ""}${input.activeHabits?.length ? `\nActive thinking moves: ${input.activeHabits.join("; ")}` : ""}\n</reference_target>`,
-        input.relatedEvidence?.length
-          ? `<conceptual_neighborhood>\n${input.relatedEvidence.map((x) => `- ${x}`).join("\n")}\n</conceptual_neighborhood>`
-          : "",
-      ]
-        .filter(Boolean)
-        .join("\n\n");
-
-    const userText = [contextBlock, historyBlock, deltaText].filter(Boolean).join("\n\n");
+    const exerciseV2 =
+      input.exercise ??
+      input.agentContext?.exercise ??
+      synthesizeLegacyExerciseV2({
+        unitId: input.unitId ?? "u",
+        unitText: input.unitText,
+        unitKind: input.unitKind,
+        depth: input.depth,
+        modality: "direct",
+        prompt: input.prompt,
+        expectedCrux: input.expectedCrux,
+      });
+    const currentAttemptState = normalizeAttemptState(
+      input.attemptState ?? input.agentContext?.attemptState,
+      exerciseV2,
+      input.agentContext?.expectedRevision ?? 0,
+    );
+    const turnId = input.turnId ?? input.agentContext?.turnId ?? uuidv7();
+    const recentTurns = (input.history ?? []).map((h) => ({ user: h.attempt, coach: h.feedback }));
+    const packet = buildCanonicalTurnPacket({
+      exercise: exerciseV2,
+      attemptState: currentAttemptState,
+      mode: turnMode,
+      unitId: input.unitId ?? exerciseV2.unitIds[0] ?? "u",
+      unitText: input.unitText,
+      unitKind: input.unitKind,
+      firstContact: input.firstContact,
+      learnerInput: attemptBody,
+      learnerMemory: input.learnerMemory,
+      activeHabits: input.activeHabitItems,
+      recentTurns,
+      jevSignals: jev ? { demonstrated: jev.demonstrated, cotGap: jev.cot_gap } : null,
+    });
+    const deltaText = packet.turnDelta;
+    const userText = packet.fullPrompt;
     const userContent: unknown = input.sketchDataUrl
       ? [
           { type: "text", text: userText },
@@ -2335,7 +2433,15 @@ Call record_turn_assessment ONCE right now for mode="${params.agentContext.mode}
     this.activeForegroundCalls++;
     try {
       if (this.canUseRawMarkdownMode(input.agentContext, Boolean(this.drillWorker))) {
-        const ctxWithText: JudgeAgentContext = { ...input.agentContext!, learnerText: input.attempt };
+        const ctxWithText: JudgeAgentContext = {
+          ...input.agentContext!,
+          learnerText: input.attempt,
+          exercise: exerciseV2,
+          attemptState: currentAttemptState,
+          turnId,
+          latencyMs: input.latencyMs,
+          clientHints: input.hintsUsed,
+        };
         let mdOut: { message: string; stagedPlan: StagedTurnPlan; trace?: AgyTurnTrace; ttftProseMs?: number; proseMs?: number; worker: PerfWorker };
         if (this.drillWorker) {
           const hasPrior = typeof input.expectedPriorTurns === "number" && input.expectedPriorTurns > 0;
@@ -2392,20 +2498,48 @@ Call record_turn_assessment ONCE right now for mode="${params.agentContext.mode}
             agentContext: ctxWithText,
             signal,
           });
-          if (repaired.assessment) plan = { ...plan, assessment: repaired.assessment };
+          if (repaired.decision) plan = { ...plan, decision: repaired.decision, assessment: repaired.assessment };
+          else if (repaired.assessment) plan = { ...plan, assessment: repaired.assessment };
         }
 
         if (msg) {
-          const assess = plan.assessment;
-          const closed = Boolean(input.showPivot || assess?.closed);
-          const demonstrated = !input.showPivot && Boolean(assess?.demonstrated);
-          const qualityClarity =
-            assess?.quality === "fluent" ? 0.95 : assess?.quality === "solid" ? 0.72 : assess?.quality === "hesitant" ? 0.35 : undefined;
-          const grade: Grade =
-            closed && demonstrated
-              ? inferGrade(input.latencyMs, input.hintsUsed, qualityClarity ?? jev?.clarity, input.attempt)
-              : "again";
-          const annotations = assess?.annotations ?? [];
+          // Missing assessment after silent repair in CHECK mode -> retryable failure with zero learner penalty.
+          if (!input.showPivot && !plan.decision && !plan.assessment) {
+            this.emitPerf(
+              this.buildPerf(t0, "check", this.drillModel, workerKind, false, {
+                jevMs,
+                jevPass: false,
+                trace: agyTrace,
+                error: "missing_assessment",
+              }),
+              onPerf,
+            );
+            return {
+              ok: false,
+              grade: "again",
+              message: "Could not record assessment for that turn—please retry.",
+              tier: "system2",
+              failed: true,
+            };
+          }
+          const decision =
+            plan.decision ??
+            decideAttemptTurn({
+              mode: turnMode,
+              exercise: exerciseV2,
+              prevState: currentAttemptState,
+              turnId,
+              learnerText: input.attempt,
+              helpGiven: plan.assessment?.help_given,
+              legacyClosed: input.showPivot ? true : plan.assessment?.closed,
+              legacyDemonstrated: !input.showPivot && Boolean(plan.assessment?.demonstrated),
+              quality: plan.assessment?.quality ?? null,
+              latencyMs: input.latencyMs,
+              clientHints: input.hintsUsed,
+            });
+          const closed = decision.closed;
+          const grade: Grade = decision.derivedGrade ?? "again";
+          const annotations = plan.assessment?.annotations ?? [];
           const habitObserved = plan.habitsObserved[0]?.habit_text ?? jev?.habit_applied ?? null;
           this.emitPerf(
             this.buildPerf(t0, "check", this.drillModel, workerKind, true, {
@@ -2429,6 +2563,8 @@ Call record_turn_assessment ONCE right now for mode="${params.agentContext.mode}
             ...(annotations.length > 0 ? { annotations } : {}),
             habit_observed: habitObserved,
             ...(plan.prereqLinks.length > 0 ? { prereq_links: plan.prereqLinks } : {}),
+            decision,
+            ...(decision.unscored ? { unscored: true } : {}),
             ...(jev ? { jev } : {}),
           };
         }
@@ -2522,6 +2658,18 @@ Call record_turn_assessment ONCE right now for mode="${params.agentContext.mode}
         : "again";
       const missingPrereqs = this.parsePrereqs(parsed.missing_prereqs);
       const annotations = this.parseAnnotations(parsed.annotations, input.attempt);
+      const jsonDecision = decideAttemptTurn({
+        mode: turnMode,
+        exercise: exerciseV2,
+        prevState: currentAttemptState,
+        turnId,
+        learnerText: input.attempt,
+        legacyClosed: finalOk,
+        legacyDemonstrated: demonstrated,
+        quality: parsed.quality ?? (grade === "easy" ? "fluent" : grade === "hard" ? "hesitant" : "solid"),
+        latencyMs: input.latencyMs,
+        clientHints: input.hintsUsed,
+      });
       // Keep the unified attempt ACP session warm across pass so post-rep follow-ups reuse 100% KV cache.
       this.emitPerf(
         this.buildPerf(t0, "check", this.drillModel, workerKind, true, {
@@ -2538,13 +2686,14 @@ Call record_turn_assessment ONCE right now for mode="${params.agentContext.mode}
         onPerf,
       );
       return {
-        ok: finalOk,
-        grade,
+        ok: jsonDecision.closed,
+        grade: jsonDecision.derivedGrade ?? grade,
         message: combined,
         tier: "system2",
         ...(annotations.length > 0 ? { annotations } : {}),
         habit_observed: parsed.habit_observed ?? jev?.habit_applied ?? null,
         ...(missingPrereqs.length > 0 ? { missing_prereqs: missingPrereqs } : {}),
+        decision: jsonDecision,
         jev: jev ?? undefined,
       };
     } catch (err) {
@@ -2598,12 +2747,17 @@ Call record_turn_assessment ONCE right now for mode="${params.agentContext.mode}
       firstContact?: boolean | undefined;
       showPivot?: boolean | undefined;
       bundledUnits?: string[] | undefined;
+      unitId?: string | undefined;
       unitText: string;
       unitKind: string;
       depth: Depth;
       restsOn: string[];
       existingUnits?: string[];
       activeHabits?: string[];
+      activeHabitItems?: { id: string; text: string }[] | undefined;
+      exercise?: ExerciseV2 | undefined;
+      attemptState?: AttemptState | undefined;
+      turnId?: string | undefined;
       learnerMemory?: string | null | undefined;
       relatedEvidence?: string[] | undefined;
       situationalContext?: string | undefined;
@@ -2634,36 +2788,63 @@ Call record_turn_assessment ONCE right now for mode="${params.agentContext.mode}
       };
     }
 
-    const priorLines: string[] = [];
-    if (input.attempt.trim()) priorLines.push(`Learner: ${input.attempt.trim()}`);
-    if (input.feedback.trim()) priorLines.push(`Coach: ${input.feedback.trim()}`);
-    for (const t of input.turns.slice(-20)) {
-      priorLines.push(`${t.role === "user" ? "Learner" : "Coach"}: ${t.text}`);
+    const recentTurns: { user: string; coach: string }[] = [];
+    if (input.attempt.trim() || input.feedback.trim()) {
+      recentTurns.push({ user: input.attempt.trim(), coach: input.feedback.trim() });
     }
-    const priorBlock = priorLines.length > 0 ? `<prior_exchange>\n${priorLines.join("\n")}\n</prior_exchange>` : "";
+    for (let i = 0; i < input.turns.length; i++) {
+      const t = input.turns[i]!;
+      if (t.role === "user") {
+        const next = input.turns[i + 1];
+        if (next && next.role === "assistant") {
+          recentTurns.push({ user: t.text, coach: next.text });
+          i++;
+        } else {
+          recentTurns.push({ user: t.text, coach: "" });
+        }
+      } else {
+        recentTurns.push({ user: "", coach: t.text });
+      }
+    }
 
-    const mem = trimLearnerMemory(input.learnerMemory);
     const forceDirectPivot = Boolean(input.showPivot);
-    const turnMode = input.showPivot ? "REVEAL" : "CHECK";
-    const revisedAttr = input.revisedAttempt ? ' revised="true"' : "";
+    const turnMode: "CHECK" | "REVEAL" = input.showPivot ? "REVEAL" : "CHECK";
     const replyBody =
       input.reply.trim() || (input.showPivot ? "(learner clicked Show answer)" : "(see attached sketch)");
-    const deltaUser = `<turn mode="${turnMode}"${revisedAttr}>\n${replyBody}\n</turn>`;
-
-    const contextBlock =
-      input.situationalContext?.trim() ||
-      [
-        mem ? `<learner_profile>\n${mem}\n</learner_profile>` : "",
-        `<active_exercise kind="${input.unitKind}" depth="${input.depth}" first_contact="${input.firstContact ? "yes" : "no"}">\nPrompt: ${input.prompt}\n</active_exercise>`,
-        `<reference_target hidden_from_learner="true">\nTarget unit: ${input.unitText}${input.expectedCrux?.trim() ? `\nExpected crux: ${input.expectedCrux.trim()}` : ""}${input.bundledUnits?.length ? `\nAlso covered: ${input.bundledUnits.join(" | ")}` : ""}${input.restsOn.length ? `\nRests on: ${input.restsOn.join("; ")}` : ""}${input.activeHabits?.length ? `\nActive thinking moves: ${input.activeHabits.join("; ")}` : ""}\n</reference_target>`,
-        input.relatedEvidence?.length
-          ? `<conceptual_neighborhood>\n${input.relatedEvidence.map((x) => `- ${x}`).join("\n")}\n</conceptual_neighborhood>`
-          : "",
-      ]
-        .filter(Boolean)
-        .join("\n\n");
-
-    const fullUser = [contextBlock, priorBlock, deltaUser].filter(Boolean).join("\n\n");
+    const exerciseV2 =
+      input.exercise ??
+      input.agentContext?.exercise ??
+      synthesizeLegacyExerciseV2({
+        unitId: input.unitId ?? "u",
+        unitText: input.unitText,
+        unitKind: input.unitKind,
+        depth: input.depth,
+        modality: "direct",
+        prompt: input.prompt,
+        expectedCrux: input.expectedCrux,
+      });
+    const currentAttemptState = normalizeAttemptState(
+      input.attemptState ?? input.agentContext?.attemptState,
+      exerciseV2,
+      input.agentContext?.expectedRevision ?? 0,
+    );
+    const turnId = input.turnId ?? input.agentContext?.turnId ?? uuidv7();
+    const packet = buildCanonicalTurnPacket({
+      exercise: exerciseV2,
+      attemptState: currentAttemptState,
+      mode: turnMode,
+      unitId: input.unitId ?? exerciseV2.unitIds[0] ?? "u",
+      unitText: input.unitText,
+      unitKind: input.unitKind,
+      firstContact: input.firstContact,
+      learnerInput: replyBody,
+      revisedAttempt: Boolean(input.revisedAttempt),
+      learnerMemory: input.learnerMemory,
+      activeHabits: input.activeHabitItems,
+      recentTurns,
+    });
+    const deltaUser = packet.turnDelta;
+    const fullUser = packet.fullPrompt;
     const expectedPriorTurns = input.expectedPriorTurns ?? 1 + Math.floor(input.turns.length / 2);
 
     const userContent: unknown = input.sketchDataUrl
@@ -2681,7 +2862,15 @@ Call record_turn_assessment ONCE right now for mode="${params.agentContext.mode}
     this.activeForegroundCalls++;
     try {
       if (this.canUseRawMarkdownMode(input.agentContext, Boolean(this.drillWorker))) {
-        const ctxWithText: JudgeAgentContext = { ...input.agentContext!, learnerText: input.reply };
+        const ctxWithText: JudgeAgentContext = {
+          ...input.agentContext!,
+          learnerText: input.reply,
+          exercise: exerciseV2,
+          attemptState: currentAttemptState,
+          turnId,
+          latencyMs: input.latencyMs,
+          clientHints: input.hintsUsed,
+        };
         let mdOut: { message: string; stagedPlan: StagedTurnPlan; trace?: AgyTurnTrace; ttftProseMs?: number; proseMs?: number; worker: PerfWorker };
         if (this.drillWorker) {
           mdOut = await this.askMarkdownWithTrace({
@@ -2737,20 +2926,45 @@ Call record_turn_assessment ONCE right now for mode="${params.agentContext.mode}
             agentContext: ctxWithText,
             signal,
           });
-          if (repaired.assessment) plan = { ...plan, assessment: repaired.assessment };
+          if (repaired.decision) plan = { ...plan, decision: repaired.decision, assessment: repaired.assessment };
+          else if (repaired.assessment) plan = { ...plan, assessment: repaired.assessment };
         }
 
         if (msg) {
-          const assess = plan.assessment;
-          const closed = Boolean(forceDirectPivot || assess?.closed);
-          const demonstrated = !forceDirectPivot && Boolean(assess?.demonstrated);
-          const qualityClarity =
-            assess?.quality === "fluent" ? 0.95 : assess?.quality === "solid" ? 0.72 : assess?.quality === "hesitant" ? 0.35 : undefined;
-          const grade: Grade =
-            closed && demonstrated
-              ? inferGrade(input.latencyMs, Math.max(1, input.hintsUsed), qualityClarity, input.reply)
-              : "again";
-          const annotations = assess?.annotations ?? [];
+          if (!forceDirectPivot && !plan.decision && !plan.assessment) {
+            this.emitPerf(
+              this.buildPerf(t0, "follow-up", this.drillModel, workerKind, false, {
+                trace: agyTrace,
+                error: "missing_assessment",
+              }),
+              onPerf,
+            );
+            return {
+              ok: false,
+              grade: "again",
+              message: "Could not record assessment for that reply—please retry.",
+              tier: "system2",
+              failed: true,
+            };
+          }
+          const decision =
+            plan.decision ??
+            decideAttemptTurn({
+              mode: turnMode,
+              exercise: exerciseV2,
+              prevState: currentAttemptState,
+              turnId,
+              learnerText: input.reply,
+              helpGiven: plan.assessment?.help_given,
+              legacyClosed: forceDirectPivot ? true : plan.assessment?.closed,
+              legacyDemonstrated: !forceDirectPivot && Boolean(plan.assessment?.demonstrated),
+              quality: plan.assessment?.quality ?? null,
+              latencyMs: input.latencyMs,
+              clientHints: input.hintsUsed,
+            });
+          const closed = decision.closed;
+          const grade: Grade = decision.derivedGrade ?? "again";
+          const annotations = plan.assessment?.annotations ?? [];
           const habitObserved = plan.habitsObserved[0]?.habit_text ?? null;
           this.emitPerf(
             this.buildPerf(t0, "follow-up", this.drillModel, workerKind, true, {
@@ -2771,6 +2985,8 @@ Call record_turn_assessment ONCE right now for mode="${params.agentContext.mode}
             ...(annotations.length > 0 ? { annotations } : {}),
             habit_observed: habitObserved,
             ...(plan.prereqLinks.length > 0 ? { prereq_links: plan.prereqLinks } : {}),
+            decision,
+            ...(decision.unscored ? { unscored: true } : {}),
           };
         }
       }
@@ -2853,6 +3069,18 @@ Call record_turn_assessment ONCE right now for mode="${params.agentContext.mode}
                 : "hard")
           : "again";
         const annotations = this.parseAnnotations(parsed.annotations, input.reply);
+        const jsonDecision = decideAttemptTurn({
+          mode: turnMode,
+          exercise: exerciseV2,
+          prevState: currentAttemptState,
+          turnId,
+          learnerText: input.reply,
+          legacyClosed: finalOk,
+          legacyDemonstrated: demonstrated,
+          quality: parsed.quality ?? (grade === "easy" ? "fluent" : grade === "hard" ? "hesitant" : "solid"),
+          latencyMs: input.latencyMs,
+          clientHints: input.hintsUsed,
+        });
         // Keep the unified attempt ACP session warm across pass so post-rep follow-ups reuse 100% KV cache.
         this.emitPerf(
           this.buildPerf(t0, "follow-up", this.drillModel, workerKind, true, {
@@ -2866,12 +3094,13 @@ Call record_turn_assessment ONCE right now for mode="${params.agentContext.mode}
           onPerf,
         );
         return {
-          ok: finalOk,
-          grade,
+          ok: jsonDecision.closed,
+          grade: jsonDecision.derivedGrade ?? grade,
           message: parsed.message.trim(),
           tier: "system2",
           ...(annotations.length > 0 ? { annotations } : {}),
           ...(parsed.habit_observed ? { habit_observed: parsed.habit_observed } : {}),
+          decision: jsonDecision,
         };
       }
       console.error("[judge] continueRep invalid JSON:", raw.slice(0, 180));
@@ -2909,7 +3138,14 @@ Call record_turn_assessment ONCE right now for mode="${params.agentContext.mode}
       agentContext?: JudgeAgentContext | undefined;
       prompt: string;
       starter?: string | null | undefined;
+      unitId?: string | undefined;
       unitText: string;
+      unitKind?: string | undefined;
+      depth?: Depth | undefined;
+      exercise?: ExerciseV2 | undefined;
+      attemptState?: AttemptState | undefined;
+      activeHabitItems?: { id: string; text: string }[] | undefined;
+      turnId?: string | undefined;
       question: string;
       turns: { role: "user" | "assistant"; text: string }[];
       priorClarifyCount?: number | undefined;
@@ -2921,7 +3157,7 @@ Call record_turn_assessment ONCE right now for mode="${params.agentContext.mode}
     onPerf?: (rec: PerfRecord) => void,
     signal?: AbortSignal,
     callbacks?: JudgeStreamCallbacks,
-  ): Promise<{ message: string; substantive_help: boolean; help_level: ClarifyHelpLevel; failed?: boolean }> {
+  ): Promise<{ message: string; substantive_help: boolean; help_level: ClarifyHelpLevel; decision?: ServerTurnDecision; failed?: boolean }> {
     const t0 = Date.now();
     if (!this.apiKey && !this.clarifyWorker) {
       return {
@@ -2932,35 +3168,53 @@ Call record_turn_assessment ONCE right now for mode="${params.agentContext.mode}
       };
     }
 
-    const mem = trimLearnerMemory(input.learnerMemory);
-    const thread = input.turns
-      .slice(-16)
-      .map((t) => `${t.role === "user" ? "Learner" : "Coach"}: ${t.text}`)
-      .join("\n");
-    const relatedBlock = input.relatedEvidence?.length
-      ? `Recently worked related concepts:\n${input.relatedEvidence.map((x) => `- ${x}`).join("\n")}`
-      : "";
-    const priorAttr = (input.priorClarifyCount ?? 0) > 0 ? ` prior_clarifications="${input.priorClarifyCount}"` : "";
-    const deltaMsg = `<turn mode="CLARIFY"${priorAttr}>\n${input.question.trim()}\n</turn>`;
-    const userMsg = input.situationalContext
-      ? [
-          input.situationalContext,
-          thread ? `<prior_exchange>\n${thread}\n</prior_exchange>` : "",
-          deltaMsg,
-        ]
-          .filter(Boolean)
-          .join("\n\n")
-      : [
-          mem ? `Learner profile:\n${mem}` : "",
-          `Active practice prompt: ${input.prompt}`,
-          input.starter?.trim() ? `Starter scaffold:\n${input.starter.trim()}` : "",
-          `Target concept (for grounding): ${input.unitText}`,
-          relatedBlock,
-          thread ? `Prior exchange on this prompt:\n${thread}` : "",
-          deltaMsg,
-        ]
-          .filter(Boolean)
-          .join("\n\n");
+    const recentTurns: { user: string; coach: string }[] = [];
+    for (let i = 0; i < input.turns.length; i++) {
+      const t = input.turns[i]!;
+      if (t.role === "user") {
+        const next = input.turns[i + 1];
+        if (next && next.role === "assistant") {
+          recentTurns.push({ user: t.text, coach: next.text });
+          i++;
+        } else {
+          recentTurns.push({ user: t.text, coach: "" });
+        }
+      } else {
+        recentTurns.push({ user: "", coach: t.text });
+      }
+    }
+    const exerciseV2 =
+      input.exercise ??
+      input.agentContext?.exercise ??
+      synthesizeLegacyExerciseV2({
+        unitId: input.unitId ?? "u",
+        unitText: input.unitText,
+        unitKind: input.unitKind ?? "concept",
+        depth: input.depth ?? "recall",
+        modality: "direct",
+        prompt: input.prompt,
+        starter: input.starter ?? null,
+      });
+    const currentAttemptState = normalizeAttemptState(
+      input.attemptState ?? input.agentContext?.attemptState,
+      exerciseV2,
+      input.agentContext?.expectedRevision ?? 0,
+    );
+    const turnId = input.turnId ?? input.agentContext?.turnId ?? uuidv7();
+    const packet = buildCanonicalTurnPacket({
+      exercise: exerciseV2,
+      attemptState: currentAttemptState,
+      mode: "CLARIFY",
+      unitId: input.unitId ?? exerciseV2.unitIds[0] ?? "u",
+      unitText: input.unitText,
+      unitKind: input.unitKind ?? "concept",
+      learnerInput: input.question.trim(),
+      learnerMemory: input.learnerMemory,
+      activeHabits: input.activeHabitItems,
+      recentTurns,
+    });
+    const deltaMsg = packet.turnDelta;
+    const userMsg = packet.fullPrompt;
 
     let agyTrace: AgyTurnTrace | undefined;
     let ttftProseMs: number | undefined;
@@ -2974,7 +3228,13 @@ Call record_turn_assessment ONCE right now for mode="${params.agentContext.mode}
     this.activeForegroundCalls++;
     try {
       if (this.canUseRawMarkdownMode(input.agentContext, Boolean(this.clarifyWorker))) {
-        const ctxWithText: JudgeAgentContext = { ...input.agentContext!, learnerText: input.question };
+        const ctxWithText: JudgeAgentContext = {
+          ...input.agentContext!,
+          learnerText: input.question,
+          exercise: exerciseV2,
+          attemptState: currentAttemptState,
+          turnId,
+        };
         let mdOut: { message: string; stagedPlan: StagedTurnPlan; trace?: AgyTurnTrace; ttftProseMs?: number; proseMs?: number; worker: PerfWorker };
         if (this.clarifyWorker) {
           mdOut = await this.askMarkdownWithTrace({
@@ -3029,12 +3289,23 @@ Call record_turn_assessment ONCE right now for mode="${params.agentContext.mode}
             agentContext: ctxWithText,
             signal,
           });
-          if (repaired.assessment) plan = { ...plan, assessment: repaired.assessment };
+          if (repaired.decision) plan = { ...plan, decision: repaired.decision, assessment: repaired.assessment };
+          else if (repaired.assessment) plan = { ...plan, assessment: repaired.assessment };
         }
         if (msg) {
-          const hg = plan.assessment?.help_given;
+          const hg = plan.decision?.supportLevel ?? plan.assessment?.help_given;
           const helpLevel: ClarifyHelpLevel =
             hg === "none" ? "none" : hg === "nudge" ? "hint" : hg === "step" ? "step" : hg === "solution" ? "solution" : "unknown";
+          const decision =
+            plan.decision ??
+            decideAttemptTurn({
+              mode: "CLARIFY",
+              exercise: exerciseV2,
+              prevState: currentAttemptState,
+              turnId,
+              learnerText: input.question,
+              helpGiven: hg ?? "none",
+            });
           this.emitPerf(
             this.buildPerf(t0, "follow-up", this.clarifyModel, workerKind, true, {
               trace: agyTrace,
@@ -3050,6 +3321,7 @@ Call record_turn_assessment ONCE right now for mode="${params.agentContext.mode}
             message: msg,
             substantive_help: helpLevel !== "none",
             help_level: helpLevel,
+            decision,
           };
         }
       }
@@ -3112,6 +3384,24 @@ Call record_turn_assessment ONCE right now for mode="${params.agentContext.mode}
                     ? "step"
                     : "none";
         const substantive = helpLevel !== "none" || Boolean(parsed.substantive_help);
+        const mappedSupport =
+          helpLevel === "solution"
+            ? "solution"
+            : helpLevel === "step"
+              ? "step"
+              : helpLevel === "hint"
+                ? "nudge"
+                : substantive
+                  ? "step"
+                  : "none";
+        const decision = decideAttemptTurn({
+          mode: "CLARIFY",
+          exercise: exerciseV2,
+          prevState: currentAttemptState,
+          turnId,
+          learnerText: input.question,
+          helpGiven: mappedSupport,
+        });
         this.emitPerf(
           this.buildPerf(t0, "follow-up", this.clarifyModel, workerKind, true, {
             trace: agyTrace,
@@ -3127,6 +3417,7 @@ Call record_turn_assessment ONCE right now for mode="${params.agentContext.mode}
           message: parsed.message.trim(),
           substantive_help: substantive,
           help_level: helpLevel,
+          decision,
         };
       }
       if (raw.trim()) {
@@ -3184,6 +3475,14 @@ Call record_turn_assessment ONCE right now for mode="${params.agentContext.mode}
       reply: string;
       grade: Grade;
       sketchDataUrl?: string | null | undefined;
+      exercise?: ExerciseV2 | undefined;
+      attemptState?: AttemptState | undefined;
+      unitId?: string | undefined;
+      unitText?: string | undefined;
+      unitKind?: string | undefined;
+      learnerMemory?: string | null | undefined;
+      activeHabitItems?: { id: string; text: string }[] | undefined;
+      recentTurns?: { user: string; coach: string; kind?: "clarify" | "starter" }[] | undefined;
     },
     onText?: (partialMessage: string) => void,
     onPerf?: (rec: PerfRecord) => void,
@@ -3199,14 +3498,39 @@ Call record_turn_assessment ONCE right now for mode="${params.agentContext.mode}
       };
     }
 
-    const deltaMsg = `<turn mode="POST_REP" closed_grade="${input.grade}">\n${input.reply.trim() || "(see attached sketch)"}\n</turn>`;
-    const fullMsg = [
-      input.situationalContext,
-      input.priorExchange ? `<prior_exchange>\n${input.priorExchange}\n</prior_exchange>` : "",
-      deltaMsg,
-    ]
-      .filter(Boolean)
-      .join("\n\n");
+    let deltaMsg: string;
+    let fullMsg: string;
+    if (input.exercise) {
+      const stateForPost = normalizeAttemptState(
+        input.attemptState,
+        input.exercise,
+        input.agentContext?.expectedRevision ?? 0,
+      );
+      const packet = buildCanonicalTurnPacket({
+        exercise: input.exercise,
+        attemptState: stateForPost,
+        mode: "POST_REP",
+        unitId: input.unitId ?? input.exercise.unitIds[0] ?? "u",
+        unitText: input.unitText ?? "",
+        unitKind: input.unitKind ?? "concept",
+        learnerInput: input.reply.trim() || "(see attached sketch)",
+        learnerMemory: input.learnerMemory,
+        activeHabits: input.activeHabitItems,
+        recentTurns: input.recentTurns,
+        settledGrade: input.grade,
+      });
+      deltaMsg = packet.turnDelta;
+      fullMsg = packet.fullPrompt;
+    } else {
+      deltaMsg = `<turn mode="POST_REP" closed_grade="${input.grade}">\n${input.reply.trim() || "(see attached sketch)"}\n</turn>`;
+      fullMsg = [
+        input.situationalContext,
+        input.priorExchange ? `<prior_exchange>\n${input.priorExchange}\n</prior_exchange>` : "",
+        deltaMsg,
+      ]
+        .filter(Boolean)
+        .join("\n\n");
+    }
 
     let agyTrace: AgyTurnTrace | undefined;
     let ttftProseMs: number | undefined;
@@ -4232,9 +4556,9 @@ Return ONLY valid JSON:
     }
   }
 
-  /** Overrides a cached prompt for a specific unit/depth/variant and persists the cache. */
+  /** Overrides a cached prompt for a specific unit/depth/variant and persists a complete ExerciseV2 version. */
   overrideCachedPrompt(
-    unit: { id: string; text: string },
+    unit: { id: string; text: string; kind?: string },
     depth: Depth,
     restsOn: string[],
     variant: number,
@@ -4243,9 +4567,27 @@ Return ONLY valid JSON:
   ): void {
     const clean = prompt.trim();
     if (!clean) return;
-    this.promptCache.set(this.promptKey(unit, depth, restsOn, variant), {
+    const key = this.promptKey(unit, depth, restsOn, variant);
+    const prev = this.promptCache.get(key);
+    const resolvedCrux = crux?.trim() || prev?.crux;
+    const resolvedModality = prev?.modality ?? "direct";
+    const v2 = synthesizeLegacyExerciseV2({
+      id: uuidv7(),
+      unitId: unit.id,
+      unitText: unit.text,
+      unitKind: unit.kind ?? "concept",
+      depth,
+      modality: resolvedModality,
       prompt: clean,
-      ...(crux?.trim() ? { crux: crux.trim() } : {}),
+      expectedCrux: resolvedCrux ?? null,
+      starter: prev?.starter ?? null,
+    });
+    this.promptCache.set(key, {
+      prompt: clean,
+      crux: summarizeExerciseCrux(v2),
+      modality: resolvedModality,
+      ...(prev?.starter ? { starter: prev.starter } : {}),
+      exercise: v2,
     });
     this.savePromptCache();
   }
@@ -4614,19 +4956,45 @@ Return ONLY valid JSON:
       mcq: `Modality: SHARP CONTRAST. Set "starter" to null.`,
     };
 
-    const promptSys = `Design ONE crisp, self-contained active-retrieval exercise (1-2 clear sentences, max 44 words), its exact minimal grading rubric ("expected_crux", max 40 words), and an optional code "starter" matching the requested Modality.
+    const targetDeliverable = chooseDeliverable({
+      unitText: unit.text,
+      unitKind: unit.kind,
+      depth,
+      modality,
+    });
+    const isSynthesis = modality === "synthesis" || bundled.length > 0;
+
+    const deliverableGuide: Record<typeof targetDeliverable, string> = {
+      causal_explanation:
+        "Target deliverable: causal_explanation. Ask the learner to explain WHY/HOW in crisp words (1-2 sentences). Do NOT secretly require a full symbolic derivation or closed-form formula.",
+      derivation:
+        "Target deliverable: derivation. Ask explicitly in the public request for the derivation/symbolic expression so the learner knows they owe the algebra.",
+      application:
+        "Target deliverable: application. Give a tiny concrete scenario or boundary case and ask what happens / what choice follows.",
+      short_answer:
+        "Target deliverable: short_answer. Ask for one direct, self-contained recall or boundary answer in 1 sentence.",
+      code:
+        "Target deliverable: code. Ask for a compact 1-5 line code/tensor implementation or bug fix.",
+    };
+
+    const promptSys = `Design ONE crisp, self-contained active-retrieval exercise contract (ExerciseV2) and optional code "starter" matching the requested Modality and Deliverable.
 Rules:
-- Direct problem framing: state the mathematical, systems, or code setup plainly—no disembodied textbook commands ("State formula Y") and no forced roleplay ("A teammate argues..."). Follow notation preferences in Learner Profile.
+- Direct problem framing: state the mathematical, systems, or code setup plainly in "setup" (max 30 words)—no disembodied textbook commands and no forced roleplay. Follow notation preferences in Learner Profile.
+- Public-private alignment (CRITICAL): every private criterion in "required" MUST be explicitly asked for by its linked public request in "requests". Never hide an unasked symbolic derivation behind a qualitative "why" question!
+- Keep it punchy and minimal:
+  - "requests": ${isSynthesis ? "1-2" : "EXACTLY 1"} concise question(s) (max 22 words each) with id (e.g. "main"), text, and deliverable="${targetDeliverable}".
+  - "required": ${isSynthesis ? "2-3" : "1-2"} atomic checkable criteria, each with short snake_case id (e.g. "dependency", "scope"), requestId matching a request id, unitId ("${unit.id}"${bundledIds.length ? ` or one of ${bundledIds.map((id) => `"${id}"`).join(", ")}` : ""}), and "accepts" stating the exact semantic claim/behavior required (accepting valid mathematical equivalents; use structural "can" when particular terms may vanish).
 - Self-contained & unambiguous: define every variable, shape, and assumption cold. Hide ONLY the target crux; never turn the setup into a guessing game.
-- Respect unit history & source provenance: if the learner is at first contact, recently lapsed, or left the source exploration confused, test the core mechanism directly rather than wrapping it in an indirect trick or opaque helper variable name. Do not repeat scenarios in Previously asked.
 - Format math/shapes in KaTeX ($...$) and reserve backticks strictly for literal code identifiers.
-- "expected_crux": state the exact minimal claim/fix/expression required to pass THIS prompt cleanly (accepting valid equivalents).
+- ${deliverableGuide[targetDeliverable]}
 - ${modalityGuide[modality]}
-- Return ONLY valid JSON: {"prompt": string, "expected_crux": string, "starter": string|null}`;
+- Return ONLY valid JSON: {"setup": string, "requests": [{"id": string, "text": string, "deliverable": "${targetDeliverable}"}], "required": [{"id": string, "requestId": string, "unitId": string, "accepts": string}], "starter": string|null}`;
     const prior = (opts.priorPrompts ?? []).filter(Boolean).slice(-3);
     const mem = trimLearnerMemory(opts.learnerMemory);
     const REGISTER_ROTATION = [
-      "Representational register (v0 — Symbolic/Mechanistic): Ask for the exact mathematical/structural invariant or derivation step.",
+      targetDeliverable === "derivation"
+        ? "Representational register (v0 — Symbolic/Mechanistic): Ask explicitly for the mathematical/structural invariant or derivation step."
+        : "Representational register (v0 — Mechanistic): Ask directly for the core causal mechanism or invariant.",
       "Representational register (v1 — Code/Tensor Translation): If this unit has a natural computational or tensor/code form, ask the learner to express or apply it in 1-2 lines of code/index operations; otherwise test an algorithmic or operational step.",
       "Representational register (v2 — Limiting-Case / Boundary Behavior): Probe a sharp limit or boundary case (e.g. parameter -> 0 or infinity, rank-1, unit variance, degenerate input) where the mechanism simplifies or breaks.",
       "Representational register (v3 — Concrete Tiny Sanity Trace): Give tiny concrete numbers or a 2x2 / N=2 input and ask for the exact sign, scaling, or resulting value cold.",
@@ -4716,14 +5084,13 @@ Rules:
           }
         }
         if (raw) {
-          const parsed = parseJudgeJson<{ prompt?: string; expected_crux?: string; starter?: string | null }>(raw);
-          const promptText =
-            typeof parsed?.prompt === "string" && parsed.prompt.trim().length > 6 ? parsed.prompt.trim() : "";
-          const cruxText =
-            typeof parsed?.expected_crux === "string" && parsed.expected_crux.trim().length > 4
-              ? parsed.expected_crux.trim()
-              : undefined;
-          const rawStarter = typeof parsed?.starter === "string" ? parsed.starter.trim() : "";
+          const parsed = parseJudgeJson<Record<string, unknown>>(raw);
+          const rawStarter =
+            typeof parsed?.starter === "string"
+              ? parsed.starter.trim()
+              : typeof (parsed?.public as Record<string, unknown> | undefined)?.starter === "string"
+                ? String((parsed?.public as Record<string, unknown>).starter).trim()
+                : "";
           const cleanedStarter = rawStarter
             ? rawStarter.replace(/^```[a-zA-Z0-9_-]*\r?\n([\s\S]*?)\r?\n```$/, "$1").trim()
             : "";
@@ -4733,18 +5100,61 @@ Rules:
               ((modality === "faded_skeleton" || modality === "synthesis") && isCodeSkeletonStarter(cleanedStarter)))
               ? cleanedStarter
               : undefined;
-          // Require valid structured output with a non-empty prompt and rubric before caching.
-          if (promptText && cruxText) {
-            // Prevent a slower background prefetch from overwriting an already-served foreground exercise.
+
+          // Primary path: validate structured ExerciseV2 contract directly.
+          let v2 = validateExerciseV2(parsed, {
+            depth,
+            modality,
+            primaryUnitId: unit.id,
+            bundledUnitIds: bundledIds,
+            defaultDeliverable: targetDeliverable,
+            starterOverride: starterText ?? null,
+          });
+
+          // Legacy fallback: wrap `{ prompt, expected_crux }` into ExerciseV2 if model emitted legacy shape.
+          if (!v2 && parsed) {
+            const legacyPrompt =
+              typeof parsed.prompt === "string" && parsed.prompt.trim().length > 6 ? parsed.prompt.trim() : "";
+            const legacyCrux =
+              typeof parsed.expected_crux === "string" && parsed.expected_crux.trim().length > 4
+                ? parsed.expected_crux.trim()
+                : undefined;
+            if (legacyPrompt && legacyCrux) {
+              v2 = synthesizeLegacyExerciseV2({
+                id: uuidv7(),
+                unitId: unit.id,
+                unitText: unit.text,
+                unitKind: unit.kind,
+                depth,
+                modality,
+                prompt: legacyPrompt,
+                expectedCrux: legacyCrux,
+                starter: starterText ?? null,
+                bundledUnitIds: bundledIds,
+              });
+            } else if (legacyPrompt) {
+              // Uncached prompt-only fallback (never cache an incomplete contract).
+              return {
+                prompt: legacyPrompt,
+                modality,
+                ...(starterText ? { starter: starterText } : {}),
+              };
+            }
+          }
+
+          if (v2) {
             if (background) {
               const existing = this.promptCache.get(key);
               if (existing) return existing;
             }
+            const promptText = renderExercisePrompt(v2);
+            const cruxText = summarizeExerciseCrux(v2);
             const entry: PromptCacheEntry = {
               prompt: promptText,
               crux: cruxText,
               modality,
-              ...(starterText ? { starter: starterText } : {}),
+              ...(v2.public.starter ? { starter: v2.public.starter } : {}),
+              exercise: v2,
             };
             this.promptCache.set(key, entry);
             this.savePromptCache();
@@ -4758,14 +5168,6 @@ Rules:
               }),
             );
             return entry;
-          }
-          // If prompt prose parsed cleanly without a rubric, return it uncached rather than caching a broken rubric.
-          if (promptText) {
-            return {
-              prompt: promptText,
-              modality,
-              ...(starterText ? { starter: starterText } : {}),
-            };
           }
         }
       } catch (err) {

@@ -32,6 +32,15 @@ import { streamSSE } from "hono/streaming";
 import { FileError, type Files } from "./files.js";
 import { FrontierStore, type Frontier } from "./frontiers.js";
 import { FastJudge, PROMPT_POLICY_VERSION, type ClarifyHelpLevel, type JudgeStreamCallbacks } from "./judge.js";
+import {
+  normalizeAttemptState,
+  renderExercisePrompt,
+  summarizeExerciseCrux,
+  synthesizeLegacyExerciseV2,
+  type AttemptState,
+  type ExerciseV2,
+  type ServerTurnDecision,
+} from "./learning/exercise-contract.js";
 import { MyelinToolRegistry } from "./agent/registry.js";
 import { createExternalMcpAuthenticator } from "./mcp/auth.js";
 import { handleMcpWebRequest } from "./mcp/server.js";
@@ -393,6 +402,29 @@ export function resolveEffectiveGrade(args: {
     return { finalGrade: "hard", effectiveHints };
   }
   return { finalGrade: args.rawGrade, effectiveHints };
+}
+
+/** Stamps the actual committed coach question onto `decision.nextState.lastQuestion` atomically at turn commit. */
+function finalizeCommittedAttemptState(
+  decision: ServerTurnDecision | undefined,
+  coachMessage: string,
+  turnId: string,
+): AttemptState | undefined {
+  if (!decision) return undefined;
+  if (decision.directive.kind === "ask_one") {
+    return {
+      ...decision.nextState,
+      lastQuestion: {
+        turnId,
+        criterionId: decision.directive.criterionId,
+        text: coachMessage.trim(),
+      },
+    };
+  }
+  return {
+    ...decision.nextState,
+    lastQuestion: decision.closed ? null : decision.nextState.lastQuestion,
+  };
 }
 const HEARTBEAT_MS = 20_000;
 const PAGE = 2_000;
@@ -2640,6 +2672,25 @@ export function createApp({ registry, stores, webRoot, tutors, sandbox, keys, fi
         if (priorLines.length === 0 && turns.length > 0) {
           for (const t of turns) priorLines.push(`${t.role === "user" ? "Learner" : "Coach"}: ${t.text}`);
         }
+        const postExerciseV2 =
+          postAttempt?.exercise?.v2 ??
+          synthesizeLegacyExerciseV2({
+            id: postAttempt?.exercise?.id ?? undefined,
+            unitId: repUnit.id,
+            unitText: repUnit.text,
+            unitKind: repUnit.kind,
+            depth: repDepth,
+            modality: (postAttempt?.exercise?.modality as RepModality | undefined) ?? "direct",
+            prompt: repPrompt,
+            expectedCrux: postAttempt?.exercise?.expected_crux ?? null,
+            starter: postAttempt?.exercise?.starter ?? null,
+          });
+        const postRecentTurns: { user: string; coach: string; kind?: "clarify" | "starter" }[] = [
+          ...storedAttemptTurns.map((t) => ({ user: t.user, coach: t.coach, ...(t.kind ? { kind: t.kind } : {}) })),
+          ...priorPostSource
+            .filter((pt) => typeof pt?.user === "string" || typeof pt?.coach === "string")
+            .map((pt) => ({ user: String(pt.user ?? ""), coach: String(pt.coach ?? "") })),
+        ];
         res = await judge.postRepFollowUp(
           {
             sessionKey: `attempt:${user.id}:${postAttemptId}`,
@@ -2650,12 +2701,22 @@ export function createApp({ registry, stores, webRoot, tutors, sandbox, keys, fi
               mode: "POST_REP",
               resource: { kind: "attempt", id: postAttemptId },
               expectedRevision: postAttempt?.revision ?? 0,
+              exercise: postExerciseV2,
+              attemptState: postAttempt?.attempt_state ?? undefined,
             },
             situationalContext: postSituational,
             priorExchange: priorLines.join("\n"),
             reply: body?.reply?.trim() || initial,
             grade: repGrade,
             sketchDataUrl: sketch,
+            exercise: postExerciseV2,
+            attemptState: postAttempt?.attempt_state ?? undefined,
+            unitId: repUnit.id,
+            unitText: repUnit.text,
+            unitKind: repUnit.kind,
+            learnerMemory: learnerMemoryOf(store),
+            activeHabitItems: activeHabits(state).map((h) => ({ id: h.id, text: h.text })),
+            recentTurns: postRecentTurns,
           },
           onText,
           onPerf,
@@ -3419,6 +3480,22 @@ export function createApp({ registry, stores, webRoot, tutors, sandbox, keys, fi
       }
     }
 
+    const servedExercise: ExerciseV2 =
+      promptEntry.exercise ??
+      synthesizeLegacyExerciseV2({
+        id: uuidv7(now),
+        unitId: picked.id,
+        unitText: picked.text,
+        unitKind: picked.kind,
+        depth,
+        modality: promptEntry.modality ?? modality,
+        prompt,
+        expectedCrux: promptEntry.crux ?? null,
+        starter: promptEntry.starter ?? null,
+        bundledUnitIds: bundledIds,
+      });
+    store.saveExercise(servedExercise, now);
+
     return c.json({
       scheduler,
       total_units: candidates.length,
@@ -3426,6 +3503,7 @@ export function createApp({ registry, stores, webRoot, tutors, sandbox, keys, fi
       judge_enabled: judge.enabled,
       rep: {
         unit_id: picked.id,
+        exercise_id: servedExercise.id,
         text: picked.text,
         kind: picked.kind,
         topic: picked.topic,
@@ -3449,6 +3527,8 @@ export function createApp({ registry, stores, webRoot, tutors, sandbox, keys, fi
     store.catchUp();
     const body = (await c.req.json().catch(() => null)) as {
       attempt_id?: string;
+      exercise_id?: string;
+      expected_revision?: number;
       unit_id?: string;
       depth?: Depth;
       prompt?: string;
@@ -3773,24 +3853,52 @@ export function createApp({ registry, stores, webRoot, tutors, sandbox, keys, fi
         : pickRepModality(u, state, depth, bundledUnits);
     const stage2Prod = preAttempt?.mcq?.phase === "production" ? preAttempt.mcq.production : null;
     const savedExercise = preAttempt?.exercise ?? null;
+    const boundExercise =
+      savedExercise?.v2 ??
+      (typeof body.exercise_id === "string" && body.exercise_id.trim()
+        ? store.getExercise(body.exercise_id.trim())
+        : null);
     const cachedPromptEntry =
       judge.peekPromptEntry(u, depth, restsOn, preStats.depthExposures, reqModality, bundledIds) ??
       judge.peekPromptEntry(u, depth, restsOn, preStats.depthExposures);
     const prompt =
       savedExercise?.prompt ||
+      (boundExercise ? renderExercisePrompt(boundExercise) : "") ||
       body.prompt?.trim() ||
       stage2Prod?.prompt ||
       cachedPromptEntry?.prompt ||
       (await judge.promptFor(u, restsOn, depth));
-    const expectedCrux = savedExercise?.expected_crux || stage2Prod?.expected_crux || cachedPromptEntry?.crux;
-    const activeStarter = savedExercise?.starter ?? cachedPromptEntry?.starter ?? null;
+    const checkExerciseV2: ExerciseV2 =
+      boundExercise ??
+      cachedPromptEntry?.exercise ??
+      synthesizeLegacyExerciseV2({
+        id: savedExercise?.id ?? (typeof body.exercise_id === "string" && body.exercise_id.trim() ? body.exercise_id.trim() : uuidv7()),
+        unitId: u.id,
+        unitText: u.text,
+        unitKind: u.kind,
+        depth,
+        modality: reqModality,
+        prompt,
+        expectedCrux: savedExercise?.expected_crux || stage2Prod?.expected_crux || cachedPromptEntry?.crux || null,
+        starter: savedExercise?.starter ?? cachedPromptEntry?.starter ?? null,
+        bundledUnitIds: bundledIds,
+      });
+    const expectedCrux =
+      savedExercise?.expected_crux ||
+      (boundExercise ? summarizeExerciseCrux(boundExercise) : "") ||
+      stage2Prod?.expected_crux ||
+      cachedPromptEntry?.crux ||
+      summarizeExerciseCrux(checkExerciseV2);
+    const activeStarter = savedExercise?.starter ?? boundExercise?.public.starter ?? cachedPromptEntry?.starter ?? null;
     const exerciseSnapshot: StoredDrillExercise = savedExercise ?? {
+      id: checkExerciseV2.id,
       prompt,
       expected_crux: expectedCrux ?? null,
       starter: activeStarter,
       modality: reqModality,
       model: judge.routing.prompt.model,
       policy_version: PROMPT_POLICY_VERSION,
+      v2: checkExerciseV2,
     };
     const firstContact = u.told && preStats.passes === 0;
     const showPivot = Boolean(body.show_pivot);
@@ -3859,6 +3967,12 @@ export function createApp({ registry, stores, webRoot, tutors, sandbox, keys, fi
         excludeAttemptId: attemptId,
       });
       return respondMaybeStream(c, async (onText, onPerf, signal, streamEvents) => {
+        const clarifyTurnId = uuidv7(nowClarify + 1);
+        const clarifyAttemptState = normalizeAttemptState(
+          existingAttempt?.attempt_state,
+          checkExerciseV2,
+          existingAttempt?.revision ?? 0,
+        );
         const clarified = await judge.clarifyDrill(
           {
             sessionKey: `attempt:${user.id}:${attemptId}`,
@@ -3869,11 +3983,21 @@ export function createApp({ registry, stores, webRoot, tutors, sandbox, keys, fi
               mode: "CLARIFY",
               resource: { kind: "attempt", id: attemptId },
               expectedRevision: existingAttempt?.revision ?? 0,
+              exercise: checkExerciseV2,
+              attemptState: clarifyAttemptState,
+              turnId: clarifyTurnId,
             },
             priorClarifyCount,
             prompt,
             starter: activeStarter,
+            unitId: u.id,
             unitText: u.text,
+            unitKind: u.kind,
+            depth,
+            exercise: checkExerciseV2,
+            attemptState: clarifyAttemptState,
+            activeHabitItems: activeHabits(state).map((h) => ({ id: h.id, text: h.text })),
+            turnId: clarifyTurnId,
             question: attempt,
             turns: priorClarifyTurns,
             learnerMemory: learnerMemoryOf(store),
@@ -3918,6 +4042,7 @@ export function createApp({ registry, stores, webRoot, tutors, sandbox, keys, fi
             turns: [
               ...prevTurns,
               {
+                id: clarifyTurnId,
                 user: attempt,
                 coach: clarified.message,
                 kind: "clarify",
@@ -3931,6 +4056,7 @@ export function createApp({ registry, stores, webRoot, tutors, sandbox, keys, fi
             grade: null,
             result: null,
             exercise: latestAttempt?.exercise ?? exerciseSnapshot,
+            attempt_state: clarified.decision?.nextState ?? latestAttempt?.attempt_state ?? clarifyAttemptState,
             created_at: latestAttempt?.created_at ?? nowClarify,
             updated_at: nowClarify,
           });
@@ -3999,6 +4125,14 @@ export function createApp({ registry, stores, webRoot, tutors, sandbox, keys, fi
       excludeAttemptId: attemptId,
     });
 
+    const checkTurnId = uuidv7(now + 1);
+    const checkAttemptState = normalizeAttemptState(
+      existingAttempt?.attempt_state,
+      checkExerciseV2,
+      existingAttempt?.revision ?? 0,
+    );
+    const activeHabitItems = habits.map((h) => ({ id: h.id, text: h.text }));
+
     return respondMaybeStream(c, async (onText, onPerf, signal, streamEvents) => {
       const verdict = await judge.check(
         {
@@ -4010,12 +4144,18 @@ export function createApp({ registry, stores, webRoot, tutors, sandbox, keys, fi
             mode: showPivot ? "REVEAL" : "CHECK",
             resource: { kind: "attempt", id: attemptId },
             expectedRevision: existingAttempt?.revision ?? 0,
+            exercise: checkExerciseV2,
+            attemptState: checkAttemptState,
+            turnId: checkTurnId,
+            latencyMs,
+            clientHints: showPivot ? Math.max(1, hintsUsed) : hintsUsed,
           },
           prompt,
           expectedCrux,
           firstContact,
           showPivot,
           ...(bundledUnits.length > 0 ? { bundledUnits: bundledUnits.map((b) => b.text) } : {}),
+          unitId: u.id,
           unitText: u.text,
           unitKind: u.kind,
           depth,
@@ -4025,6 +4165,10 @@ export function createApp({ registry, stores, webRoot, tutors, sandbox, keys, fi
           sketchDataUrl: sketch,
           history,
           activeHabits: habits.map((h) => h.text),
+          activeHabitItems,
+          exercise: checkExerciseV2,
+          attemptState: checkAttemptState,
+          turnId: checkTurnId,
           learnerMemory: learnerMemoryOf(store),
           relatedEvidence,
           situationalContext: checkSituational,
@@ -4061,19 +4205,24 @@ export function createApp({ registry, stores, webRoot, tutors, sandbox, keys, fi
           return { alreadyPassed: latestAtCheck.result };
         }
         const eventsToAppend: unknown[] = [];
-        if (verdict.ok && !verdict.failed) {
-          const priorGradedMissesCheck = latestAtCheck?.turns
-            ? latestAtCheck.turns.filter((t) => !t.failed && t.kind !== "clarify").length
-            : 0;
-          const resolved = resolveEffectiveGrade({
-            rawGrade: verdict.grade,
-            showPivot,
-            storedAssistance: Math.max(latestAtCheck?.assistance_count ?? 0, storedCheckAssistance),
-            clientHints: Math.max(0, Math.round(body.hints_used ?? 0)),
-            priorGradedMisses: priorGradedMissesCheck,
-          });
-          finalGradeCheck = resolved.finalGrade;
-          storedAssistanceCheck = resolved.effectiveHints;
+        if (verdict.ok && !verdict.failed && !verdict.unscored) {
+          if (verdict.decision?.derivedGrade) {
+            finalGradeCheck = verdict.decision.derivedGrade;
+            storedAssistanceCheck = verdict.decision.effectiveHints;
+          } else {
+            const priorGradedMissesCheck = latestAtCheck?.turns
+              ? latestAtCheck.turns.filter((t) => !t.failed && t.kind !== "clarify").length
+              : 0;
+            const resolved = resolveEffectiveGrade({
+              rawGrade: verdict.grade,
+              showPivot,
+              storedAssistance: Math.max(latestAtCheck?.assistance_count ?? 0, storedCheckAssistance),
+              clientHints: Math.max(0, Math.round(body.hints_used ?? 0)),
+              priorGradedMisses: priorGradedMissesCheck,
+            });
+            finalGradeCheck = resolved.finalGrade;
+            storedAssistanceCheck = resolved.effectiveHints;
+          }
 
           const ev = makeEvent(
             "unit.probed",
@@ -4143,40 +4292,53 @@ export function createApp({ registry, stores, webRoot, tutors, sandbox, keys, fi
         const prevCheckTurns = latestAtCheck?.turns?.filter((t) => !t.failed) ?? [];
         const nextAssistanceCheck =
           verdict.ok && !verdict.failed
-            ? storedAssistanceCheck
+            ? verdict.unscored
+              ? latestAtCheck?.assistance_count ?? 0
+              : storedAssistanceCheck
             : !verdict.failed
-              ? Math.max(latestAtCheck?.assistance_count ?? 0, hintsUsed) + 1
+              ? verdict.decision
+                ? Math.max(latestAtCheck?.assistance_count ?? 0, verdict.decision.effectiveHints)
+                : Math.max(latestAtCheck?.assistance_count ?? 0, hintsUsed) + 1
               : Math.max(latestAtCheck?.assistance_count ?? 0, hintsUsed);
         store.abandonActiveAttempts(u.id, attemptId, now);
-        const turnId = uuidv7(now + 1);
-        committedRevision = store.upsertAttempt({
-          attempt_id: attemptId,
-          unit_id: u.id,
-          depth,
-          prompt,
-          first_attempt: latestAtCheck?.first_attempt || attempt || "(sketch)",
-          turns: [
-            ...prevCheckTurns,
-            {
-              id: turnId,
-              user: attempt,
-              coach: verdict.message,
-              ...(body.submitted_starter ? { kind: "starter" as const } : {}),
-              ...(verdict.failed ? { failed: true } : {}),
-              ...(verdict.annotations && verdict.annotations.length > 0 ? { annotations: verdict.annotations } : {}),
-              ...(addedUnits.length > 0 ? { added: addedUnits } : {}),
-            },
-          ],
-          status: verdict.ok && !verdict.failed ? "passed" : "active",
-          assistance_count: nextAssistanceCheck,
-          active_ms: latencyMs,
-          probe_id: probeId,
-          grade: verdict.ok && !verdict.failed ? finalGradeCheck : null,
-          result: null,
-          exercise: latestAtCheck?.exercise ?? exerciseSnapshot,
-          created_at: latestAtCheck?.created_at ?? now,
-          updated_at: now,
-        });
+        const turnId = checkTurnId;
+        const committedState = !verdict.failed
+          ? finalizeCommittedAttemptState(verdict.decision, verdict.message, turnId)
+          : latestAtCheck?.attempt_state ?? checkAttemptState;
+        committedRevision = store.upsertAttempt(
+          {
+            attempt_id: attemptId,
+            unit_id: u.id,
+            depth,
+            prompt,
+            first_attempt: latestAtCheck?.first_attempt || attempt || "(sketch)",
+            turns: [
+              ...prevCheckTurns,
+              {
+                id: turnId,
+                user: attempt,
+                coach: verdict.message,
+                ...(body.submitted_starter ? { kind: "starter" as const } : {}),
+                ...(verdict.failed ? { failed: true } : {}),
+                ...(verdict.annotations && verdict.annotations.length > 0 ? { annotations: verdict.annotations } : {}),
+                ...(addedUnits.length > 0 ? { added: addedUnits } : {}),
+              },
+            ],
+            status: verdict.ok && !verdict.failed ? "passed" : "active",
+            assistance_count: nextAssistanceCheck,
+            active_ms: latencyMs,
+            probe_id: probeId,
+            grade: verdict.ok && !verdict.failed && !verdict.unscored ? finalGradeCheck : null,
+            result: null,
+            exercise: latestAtCheck?.exercise ?? exerciseSnapshot,
+            attempt_state: committedState ?? latestAtCheck?.attempt_state ?? checkAttemptState,
+            created_at: latestAtCheck?.created_at ?? now,
+            updated_at: now,
+          },
+          typeof body.expected_revision === "number" && Number.isFinite(body.expected_revision)
+            ? { expectedRevision: body.expected_revision }
+            : undefined,
+        );
         return { alreadyPassed: null };
       });
 
@@ -4275,6 +4437,8 @@ export function createApp({ registry, stores, webRoot, tutors, sandbox, keys, fi
     store.catchUp();
     const body = (await c.req.json().catch(() => null)) as {
       attempt_id?: string;
+      exercise_id?: string;
+      expected_revision?: number;
       unit_id?: string;
       depth?: Depth;
       prompt?: string;
@@ -4317,24 +4481,69 @@ export function createApp({ registry, stores, webRoot, tutors, sandbox, keys, fi
       return c.json(existingAttempt.result);
     }
     const savedFollowupExercise = existingAttempt?.exercise ?? null;
+    const boundFollowupExercise =
+      savedFollowupExercise?.v2 ??
+      (typeof body.exercise_id === "string" && body.exercise_id.trim()
+        ? store.getExercise(body.exercise_id.trim())
+        : null);
     const peekedFollowupEntry =
       judge.peekPromptEntry(u, depth, restsOn, preStats.depthExposures, reqModality, bundledIds) ??
       judge.peekPromptEntry(u, depth, restsOn, preStats.depthExposures);
-    const followupPrompt = savedFollowupExercise?.prompt || body.prompt || existingAttempt?.prompt || "";
-    const expectedCrux = savedFollowupExercise?.expected_crux || peekedFollowupEntry?.crux;
-    const followupStarter = savedFollowupExercise?.starter ?? peekedFollowupEntry?.starter ?? null;
+    const followupPrompt =
+      savedFollowupExercise?.prompt ||
+      (boundFollowupExercise ? renderExercisePrompt(boundFollowupExercise) : "") ||
+      body.prompt ||
+      existingAttempt?.prompt ||
+      "";
+    const followupExerciseV2: ExerciseV2 =
+      boundFollowupExercise ??
+      peekedFollowupEntry?.exercise ??
+      synthesizeLegacyExerciseV2({
+        id: savedFollowupExercise?.id ?? (typeof body.exercise_id === "string" && body.exercise_id.trim() ? body.exercise_id.trim() : uuidv7()),
+        unitId: u.id,
+        unitText: u.text,
+        unitKind: u.kind,
+        depth,
+        modality: reqModality,
+        prompt: followupPrompt,
+        expectedCrux: savedFollowupExercise?.expected_crux || peekedFollowupEntry?.crux || null,
+        starter: savedFollowupExercise?.starter ?? peekedFollowupEntry?.starter ?? null,
+        bundledUnitIds: bundledIds,
+      });
+    const expectedCrux =
+      savedFollowupExercise?.expected_crux ||
+      (boundFollowupExercise ? summarizeExerciseCrux(boundFollowupExercise) : "") ||
+      peekedFollowupEntry?.crux ||
+      summarizeExerciseCrux(followupExerciseV2);
+    const followupStarter =
+      savedFollowupExercise?.starter ?? boundFollowupExercise?.public.starter ?? peekedFollowupEntry?.starter ?? null;
     const followupExerciseSnapshot: StoredDrillExercise = savedFollowupExercise ?? {
+      id: followupExerciseV2.id,
       prompt: followupPrompt,
       expected_crux: expectedCrux ?? null,
       starter: followupStarter,
       modality: reqModality,
       model: judge.routing.prompt.model,
       policy_version: PROMPT_POLICY_VERSION,
+      v2: followupExerciseV2,
     };
     const firstContact = u.told && preStats.passes === 0;
-    const turns = Array.isArray(body.turns)
+    const clientTurns = Array.isArray(body.turns)
       ? body.turns.filter((t): t is { role: "user" | "assistant"; text: string } => (t?.role === "user" || t?.role === "assistant") && typeof t?.text === "string").slice(-20)
       : [];
+    // Prefer durable server-committed turns so cold continuations and `/turn` never drop middle exchanges.
+    const durableTurns = (existingAttempt?.turns ?? []).filter((t) => !t.failed);
+    const turns: { role: "user" | "assistant"; text: string }[] =
+      durableTurns.length > 0
+        ? durableTurns.slice(1).flatMap((t) => {
+            const arr: { role: "user" | "assistant"; text: string }[] = [];
+            if (t.user.trim()) arr.push({ role: "user", text: t.user });
+            if (t.coach.trim()) arr.push({ role: "assistant", text: t.coach });
+            return arr;
+          })
+        : clientTurns;
+    const effectiveFirstAttempt = durableTurns[0]?.user ?? existingAttempt?.first_attempt ?? (body.attempt ?? "");
+    const effectiveFirstFeedback = durableTurns[0]?.coach ?? (body.feedback ?? "");
 
     // Active MCQ clarification (Stage 1 gate or standalone only; Stage 2 production uses normal drill clarification).
     if (existingAttempt?.mcq && existingAttempt.mcq.phase !== "production") {
@@ -4474,8 +4683,8 @@ export function createApp({ registry, stores, webRoot, tutors, sandbox, keys, fi
     // Explicit clarifying question on an open drill: answer directly without invoking the grader or closing the rep.
     if (Boolean(body.clarify) && !showPivot) {
       const priorClarifyTurns: { role: "user" | "assistant"; text: string }[] = [];
-      if (body.attempt?.trim()) priorClarifyTurns.push({ role: "user", text: body.attempt.trim() });
-      if (body.feedback?.trim()) priorClarifyTurns.push({ role: "assistant", text: body.feedback.trim() });
+      if (effectiveFirstAttempt.trim()) priorClarifyTurns.push({ role: "user", text: effectiveFirstAttempt.trim() });
+      if (effectiveFirstFeedback.trim()) priorClarifyTurns.push({ role: "assistant", text: effectiveFirstFeedback.trim() });
       priorClarifyTurns.push(...turns);
       const priorClarifyCount = (existingAttempt?.turns ?? []).filter((t) => !t.failed && t.kind === "clarify").length;
       const totalCommittedTurns = (existingAttempt?.turns ?? []).filter((t) => !t.failed).length;
@@ -4498,6 +4707,12 @@ export function createApp({ registry, stores, webRoot, tutors, sandbox, keys, fi
         excludeAttemptId: attemptId,
       });
       return respondMaybeStream(c, async (onText, onPerf, signal, streamEvents) => {
+        const clarifyTurnId = uuidv7(now + 1);
+        const clarifyAttemptState = normalizeAttemptState(
+          existingAttempt?.attempt_state,
+          followupExerciseV2,
+          existingAttempt?.revision ?? 0,
+        );
         const clarified = await judge.clarifyDrill(
           {
             sessionKey: `attempt:${user.id}:${attemptId}`,
@@ -4508,11 +4723,21 @@ export function createApp({ registry, stores, webRoot, tutors, sandbox, keys, fi
               mode: "CLARIFY",
               resource: { kind: "attempt", id: attemptId },
               expectedRevision: existingAttempt?.revision ?? 0,
+              exercise: followupExerciseV2,
+              attemptState: clarifyAttemptState,
+              turnId: clarifyTurnId,
             },
             priorClarifyCount,
             prompt: followupPrompt,
             starter: followupStarter,
+            unitId: u.id,
             unitText: u.text,
+            unitKind: u.kind,
+            depth,
+            exercise: followupExerciseV2,
+            attemptState: clarifyAttemptState,
+            activeHabitItems: habits.map((h) => ({ id: h.id, text: h.text })),
+            turnId: clarifyTurnId,
             question: questionText,
             turns: priorClarifyTurns,
             learnerMemory: learnerMemoryOf(store),
@@ -4553,32 +4778,38 @@ export function createApp({ registry, stores, webRoot, tutors, sandbox, keys, fi
               : body.attempt || body.feedback
                 ? [{ user: body.attempt ?? "", coach: body.feedback ?? "" }]
                 : [];
-          clarifyRevision = store.upsertAttempt({
-            attempt_id: attemptId,
-            unit_id: u.id,
-            depth,
-            prompt: followupPrompt,
-            first_attempt: latestAttempt?.first_attempt || (body.attempt ?? ""),
-            turns: [
-              ...prevStoredTurns,
-              {
-                id: uuidv7(now + 1),
-                user: questionText,
-                coach: clarified.message,
-                kind: "clarify",
-                ...(clarified.failed ? { failed: true } : {}),
-              },
-            ],
-            status: "active",
-            assistance_count: nextAssistance,
-            active_ms: latestAttempt?.active_ms ?? latencyMs,
-            probe_id: null,
-            grade: null,
-            result: null,
-            exercise: latestAttempt?.exercise ?? followupExerciseSnapshot,
-            created_at: latestAttempt?.created_at ?? now,
-            updated_at: now,
-          });
+          clarifyRevision = store.upsertAttempt(
+            {
+              attempt_id: attemptId,
+              unit_id: u.id,
+              depth,
+              prompt: followupPrompt,
+              first_attempt: latestAttempt?.first_attempt || (body.attempt ?? ""),
+              turns: [
+                ...prevStoredTurns,
+                {
+                  id: clarifyTurnId,
+                  user: questionText,
+                  coach: clarified.message,
+                  kind: "clarify",
+                  ...(clarified.failed ? { failed: true } : {}),
+                },
+              ],
+              status: "active",
+              assistance_count: nextAssistance,
+              active_ms: latestAttempt?.active_ms ?? latencyMs,
+              probe_id: null,
+              grade: null,
+              result: null,
+              exercise: latestAttempt?.exercise ?? followupExerciseSnapshot,
+              attempt_state: clarified.decision?.nextState ?? latestAttempt?.attempt_state ?? clarifyAttemptState,
+              created_at: latestAttempt?.created_at ?? now,
+              updated_at: now,
+            },
+            typeof body.expected_revision === "number" && Number.isFinite(body.expected_revision)
+              ? { expectedRevision: body.expected_revision }
+              : undefined,
+          );
         }
         return {
           ok: false,
@@ -4628,6 +4859,14 @@ export function createApp({ registry, stores, webRoot, tutors, sandbox, keys, fi
       excludeAttemptId: attemptId,
     });
 
+    const followupTurnId = uuidv7(now + 1);
+    const followupAttemptState = normalizeAttemptState(
+      existingAttempt?.attempt_state,
+      followupExerciseV2,
+      existingAttempt?.revision ?? 0,
+    );
+    const followupHabitItems = habits.map((h) => ({ id: h.id, text: h.text }));
+
     return respondMaybeStream(c, async (onText, onPerf, signal, streamEvents) => {
       const verdict = await judge.continueRep(
         {
@@ -4639,23 +4878,33 @@ export function createApp({ registry, stores, webRoot, tutors, sandbox, keys, fi
             mode: showPivot ? "REVEAL" : "CHECK",
             resource: { kind: "attempt", id: attemptId },
             expectedRevision: existingAttempt?.revision ?? 0,
+            exercise: followupExerciseV2,
+            attemptState: followupAttemptState,
+            turnId: followupTurnId,
+            latencyMs,
+            clientHints: assistanceCount,
           },
           prompt: followupPrompt,
           expectedCrux,
           firstContact,
           showPivot,
           ...(bundledUnits.length > 0 ? { bundledUnits: bundledUnits.map((b) => b.text) } : {}),
+          unitId: u.id,
           unitText: u.text,
           unitKind: u.kind,
           depth,
           restsOn,
           existingUnits,
           activeHabits: habits.map((h) => h.text),
+          activeHabitItems: followupHabitItems,
+          exercise: followupExerciseV2,
+          attemptState: followupAttemptState,
+          turnId: followupTurnId,
           learnerMemory: learnerMemoryOf(store),
           relatedEvidence,
           situationalContext: followupSituational,
-          attempt: body.attempt ?? "",
-          feedback: body.feedback ?? "",
+          attempt: effectiveFirstAttempt,
+          feedback: effectiveFirstFeedback,
           turns,
           reply: questionText,
           revisedAttempt: Boolean(body.revised_attempt),
@@ -4693,22 +4942,29 @@ export function createApp({ registry, stores, webRoot, tutors, sandbox, keys, fi
           return { alreadyPassed: latestAtPass.result };
         }
         const eventsToAppend: unknown[] = [];
-        if (verdict.ok && !verdict.failed) {
-          const priorGradedMisses = latestAtPass?.turns
-            ? latestAtPass.turns.filter((t) => !t.failed && t.kind !== "clarify").length
-            : body.attempt?.trim() && body.feedback?.trim()
-              ? 1 + Math.floor(turns.length / 2)
-              : 0;
-          const resolved = resolveEffectiveGrade({
-            rawGrade: verdict.grade,
-            showPivot,
-            storedAssistance: Math.max(latestAtPass?.assistance_count ?? 0, assistanceCount),
-            clientHints: Math.max(0, Math.round(body.hints_used ?? 0)),
-            priorGradedMisses,
-          });
-          finalGrade = resolved.finalGrade;
-          storedAssistanceForUpsert = resolved.effectiveHints;
-          const storedHints = resolved.effectiveHints;
+        if (verdict.ok && !verdict.failed && !verdict.unscored) {
+          let storedHints: number;
+          if (verdict.decision?.derivedGrade) {
+            finalGrade = verdict.decision.derivedGrade;
+            storedAssistanceForUpsert = verdict.decision.effectiveHints;
+            storedHints = verdict.decision.effectiveHints;
+          } else {
+            const priorGradedMisses = latestAtPass?.turns
+              ? latestAtPass.turns.filter((t) => !t.failed && t.kind !== "clarify").length
+              : body.attempt?.trim() && body.feedback?.trim()
+                ? 1 + Math.floor(turns.length / 2)
+                : 0;
+            const resolved = resolveEffectiveGrade({
+              rawGrade: verdict.grade,
+              showPivot,
+              storedAssistance: Math.max(latestAtPass?.assistance_count ?? 0, assistanceCount),
+              clientHints: Math.max(0, Math.round(body.hints_used ?? 0)),
+              priorGradedMisses,
+            });
+            finalGrade = resolved.finalGrade;
+            storedAssistanceForUpsert = resolved.effectiveHints;
+            storedHints = resolved.effectiveHints;
+          }
           const ev = makeEvent(
             "unit.probed",
             {
@@ -4780,39 +5036,52 @@ export function createApp({ registry, stores, webRoot, tutors, sandbox, keys, fi
             : [{ user: body.attempt ?? "", coach: body.feedback ?? "" }];
         const nextAssistanceFollowup =
           verdict.ok && !verdict.failed
-            ? storedAssistanceForUpsert
+            ? verdict.unscored
+              ? latestAtPass?.assistance_count ?? 0
+              : storedAssistanceForUpsert
             : !verdict.failed
-              ? Math.max(latestAtPass?.assistance_count ?? 0, assistanceCount) + 1
+              ? verdict.decision
+                ? Math.max(latestAtPass?.assistance_count ?? 0, verdict.decision.effectiveHints)
+                : Math.max(latestAtPass?.assistance_count ?? 0, assistanceCount) + 1
               : Math.max(latestAtPass?.assistance_count ?? 0, assistanceCount);
+        const committedFollowupState = !verdict.failed
+          ? finalizeCommittedAttemptState(verdict.decision, verdict.message, followupTurnId)
+          : latestAtPass?.attempt_state ?? followupAttemptState;
 
-        committedFollowupRevision = store.upsertAttempt({
-          attempt_id: attemptId,
-          unit_id: u.id,
-          depth,
-          prompt: followupPrompt,
-          first_attempt: latestAtPass?.first_attempt || (body.attempt ?? ""),
-          turns: [
-            ...prevStoredTurns,
-            {
-              id: uuidv7(now + 1),
-              user: questionText,
-              coach: verdict.message,
-              ...(body.submitted_starter ? { kind: "starter" as const } : {}),
-              ...(verdict.failed ? { failed: true } : {}),
-              ...(verdict.annotations && verdict.annotations.length > 0 ? { annotations: verdict.annotations } : {}),
-              ...(addedUnits.length > 0 ? { added: addedUnits } : {}),
-            },
-          ],
-          status: verdict.ok && !verdict.failed ? "passed" : "active",
-          assistance_count: nextAssistanceFollowup,
-          active_ms: latencyMs,
-          probe_id: probeId,
-          grade: verdict.ok && !verdict.failed ? finalGrade : null,
-          result: null,
-          exercise: latestAtPass?.exercise ?? followupExerciseSnapshot,
-          created_at: latestAtPass?.created_at ?? now,
-          updated_at: now,
-        });
+        committedFollowupRevision = store.upsertAttempt(
+          {
+            attempt_id: attemptId,
+            unit_id: u.id,
+            depth,
+            prompt: followupPrompt,
+            first_attempt: latestAtPass?.first_attempt || (body.attempt ?? ""),
+            turns: [
+              ...prevStoredTurns,
+              {
+                id: followupTurnId,
+                user: questionText,
+                coach: verdict.message,
+                ...(body.submitted_starter ? { kind: "starter" as const } : {}),
+                ...(verdict.failed ? { failed: true } : {}),
+                ...(verdict.annotations && verdict.annotations.length > 0 ? { annotations: verdict.annotations } : {}),
+                ...(addedUnits.length > 0 ? { added: addedUnits } : {}),
+              },
+            ],
+            status: verdict.ok && !verdict.failed ? "passed" : "active",
+            assistance_count: nextAssistanceFollowup,
+            active_ms: latencyMs,
+            probe_id: probeId,
+            grade: verdict.ok && !verdict.failed && !verdict.unscored ? finalGrade : null,
+            result: null,
+            exercise: latestAtPass?.exercise ?? followupExerciseSnapshot,
+            attempt_state: committedFollowupState ?? latestAtPass?.attempt_state ?? followupAttemptState,
+            created_at: latestAtPass?.created_at ?? now,
+            updated_at: now,
+          },
+          typeof body.expected_revision === "number" && Number.isFinite(body.expected_revision)
+            ? { expectedRevision: body.expected_revision }
+            : undefined,
+        );
         return { alreadyPassed: null };
       });
 
@@ -5073,6 +5342,7 @@ export function createApp({ registry, stores, webRoot, tutors, sandbox, keys, fi
     store.catchUp();
     const body = (await c.req.json().catch(() => null)) as {
       attempt_id?: string;
+      exercise_id?: string;
       turn_id?: string;
       expected_revision?: number;
       intent?: "clarify" | "check" | "hint" | "reveal" | "post_rep";
@@ -5145,6 +5415,20 @@ export function createApp({ registry, stores, webRoot, tutors, sandbox, keys, fi
     let targetPath: string;
     let targetBody: Record<string, unknown>;
 
+    const committedExistingTurns = (existing?.turns ?? []).filter((t) => !t.failed);
+    const durableMiddleTurns: { role: "user" | "assistant"; text: string }[] = committedExistingTurns
+      .slice(1)
+      .flatMap((t) => {
+        const pair: { role: "user" | "assistant"; text: string }[] = [];
+        if (t.user.trim()) pair.push({ role: "user", text: t.user });
+        if (t.coach.trim()) pair.push({ role: "assistant", text: t.coach });
+        return pair;
+      });
+    const expectedRevisionForward =
+      typeof body.expected_revision === "number" && Number.isFinite(body.expected_revision)
+        ? body.expected_revision
+        : undefined;
+
     if (body.choice_id || body.idk || body.continue_to_production) {
       targetPath = "/api/drill/mcq/submit";
       targetBody = {
@@ -5179,11 +5463,14 @@ export function createApp({ registry, stores, webRoot, tutors, sandbox, keys, fi
       targetPath = `/api/drill/followup${streamQuery}`;
       targetBody = {
         attempt_id: attemptId,
+        ...(existing?.exercise?.id ? { exercise_id: existing.exercise.id } : {}),
+        ...(expectedRevisionForward !== undefined ? { expected_revision: expectedRevisionForward } : {}),
         unit_id: unitId,
         depth: (existing?.depth as Depth | undefined) ?? body.depth,
         prompt: existing?.prompt ?? body.prompt ?? "",
-        attempt: existing?.first_attempt ?? "",
-        feedback: existing?.turns[0]?.coach ?? "",
+        attempt: committedExistingTurns[0]?.user ?? existing?.first_attempt ?? "",
+        feedback: committedExistingTurns[0]?.coach ?? "",
+        turns: durableMiddleTurns,
         question: body.text ?? (body.intent === "hint" ? "Can I get a hint?" : ""),
         clarify: true,
         sketch_data_url: body.sketch_data_url ?? null,
@@ -5194,17 +5481,20 @@ export function createApp({ registry, stores, webRoot, tutors, sandbox, keys, fi
       };
     } else {
       // intent === "check" | "reveal"
-      const hasPriorGradedTurns = Boolean(existing && existing.turns.some((t) => !t.failed && t.kind !== "clarify"));
+      const hasPriorGradedTurns = committedExistingTurns.some((t) => t.kind !== "clarify");
       const isReveal = body.intent === "reveal";
       if (hasPriorGradedTurns) {
         targetPath = `/api/drill/followup${streamQuery}`;
         targetBody = {
           attempt_id: attemptId,
+          ...(existing?.exercise?.id ? { exercise_id: existing.exercise.id } : {}),
+          ...(expectedRevisionForward !== undefined ? { expected_revision: expectedRevisionForward } : {}),
           unit_id: unitId,
           depth: (existing?.depth as Depth | undefined) ?? body.depth,
           prompt: existing?.prompt ?? body.prompt ?? "",
-          attempt: existing?.first_attempt ?? "",
-          feedback: existing?.turns[0]?.coach ?? "",
+          attempt: committedExistingTurns[0]?.user ?? existing?.first_attempt ?? "",
+          feedback: committedExistingTurns[0]?.coach ?? "",
+          turns: durableMiddleTurns,
           question: body.text ?? "",
           show_pivot: isReveal,
           revised_attempt: Boolean(body.revised_attempt),
@@ -5219,6 +5509,12 @@ export function createApp({ registry, stores, webRoot, tutors, sandbox, keys, fi
         targetPath = `/api/drill/check${streamQuery}`;
         targetBody = {
           attempt_id: attemptId,
+          ...(existing?.exercise?.id
+            ? { exercise_id: existing.exercise.id }
+            : typeof body.exercise_id === "string" && body.exercise_id.trim()
+              ? { exercise_id: body.exercise_id.trim() }
+              : {}),
+          ...(expectedRevisionForward !== undefined ? { expected_revision: expectedRevisionForward } : {}),
           unit_id: unitId,
           depth: (existing?.depth as Depth | undefined) ?? body.depth,
           prompt: existing?.prompt ?? body.prompt ?? "",
@@ -5256,9 +5552,68 @@ export function createApp({ registry, stores, webRoot, tutors, sandbox, keys, fi
         if (cloned) store.completeTurnRequest(attemptId, turnId, cloned);
       } else if (turnId && !res.ok) {
         store.failTurnRequest(attemptId, turnId);
-      } else if (turnId && ct.includes("text/event-stream")) {
-        // Streaming responses complete asynchronously; release in-progress lease so client retries aren't blocked.
-        store.failTurnRequest(attemptId, turnId);
+      } else if (turnId && ct.includes("text/event-stream") && res.body) {
+        // Tap the SSE stream to capture the final `event: done` payload for durable idempotency
+        // without delaying any chunk to the client.
+        const decoder = new TextDecoder();
+        let sseBuf = "";
+        let capturedDone: unknown = undefined;
+        const parseFrames = (chunkText: string, flush = false) => {
+          sseBuf += chunkText;
+          let idx = sseBuf.search(/\r?\n\r?\n/);
+          while (idx !== -1) {
+            const frame = sseBuf.slice(0, idx);
+            const delim = sseBuf.slice(idx).match(/^\r?\n\r?\n/)?.[0].length ?? 2;
+            sseBuf = sseBuf.slice(idx + delim);
+            let evName = "message";
+            const dataLines: string[] = [];
+            for (const line of frame.split(/\r?\n/)) {
+              if (line.startsWith("event:")) evName = line.slice(6).trim();
+              else if (line.startsWith("data:")) dataLines.push(line.slice(5).trimStart());
+            }
+            if (evName === "done" && dataLines.length > 0) {
+              try {
+                capturedDone = JSON.parse(dataLines.join("\n"));
+              } catch {
+                /* ignore malformed frame */
+              }
+            }
+            idx = sseBuf.search(/\r?\n\r?\n/);
+          }
+          if (flush && sseBuf.trim()) {
+            const frame = sseBuf;
+            sseBuf = "";
+            let evName = "message";
+            const dataLines: string[] = [];
+            for (const line of frame.split(/\r?\n/)) {
+              if (line.startsWith("event:")) evName = line.slice(6).trim();
+              else if (line.startsWith("data:")) dataLines.push(line.slice(5).trimStart());
+            }
+            if (evName === "done" && dataLines.length > 0) {
+              try {
+                capturedDone = JSON.parse(dataLines.join("\n"));
+              } catch {
+                /* ignore */
+              }
+            }
+          }
+        };
+        const tap = new TransformStream<Uint8Array, Uint8Array>({
+          transform(chunk, controller) {
+            parseFrames(decoder.decode(chunk, { stream: true }));
+            controller.enqueue(chunk);
+          },
+          flush() {
+            parseFrames(decoder.decode(), true);
+            if (capturedDone !== undefined) {
+              store.completeTurnRequest(attemptId, turnId, capturedDone);
+            } else {
+              store.failTurnRequest(attemptId, turnId);
+            }
+          },
+        });
+        const outHeaders = new Headers(res.headers);
+        return new Response(res.body.pipeThrough(tap), { status: res.status, headers: outHeaders });
       }
       return res;
     } catch (err) {

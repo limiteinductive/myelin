@@ -1697,6 +1697,7 @@ export function DrillView() {
       const res = await checkDrill(
         {
           ...(opts.attemptId ? { attempt_id: opts.attemptId } : {}),
+          ...(r.exercise_id ? { exercise_id: r.exercise_id } : {}),
           unit_id: r.unit_id,
           depth: r.depth,
           prompt: r.prompt,
@@ -1727,6 +1728,7 @@ export function DrillView() {
     const res = await askDrillFollowUp(
       {
         ...(opts.attemptId ? { attempt_id: opts.attemptId } : {}),
+        ...(r.exercise_id ? { exercise_id: r.exercise_id } : {}),
         unit_id: r.unit_id,
         depth: r.depth,
         prompt: r.prompt,

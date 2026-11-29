@@ -8,6 +8,11 @@
 // Internal calls return `{ state: "staged", ... }` and record into `lease.stagedPlan`,
 // committing atomically ONLY after the model turn completes and passes server validation.
 import { reachesPrerequisite, resolveUnit } from "@myelin/core";
+import {
+  decideAttemptTurn,
+  initAttemptState,
+  type TurnCriterionObservation,
+} from "../learning/exercise-contract.js";
 import type { EventStore } from "../store.js";
 import type {
   AdjustRepInput,
@@ -37,7 +42,7 @@ export function isVerbatimQuote(quote: string, sourceText: string): boolean {
   return normSrc.includes(normQ);
 }
 
-/** 1. `record_turn_assessment` — stages structured grading/assistance assessment for the current practice turn. */
+/** 1. `record_turn_assessment` — stages criterion observations, computes the server-owned turn directive, and returns it to the coach. */
 export function handleRecordTurnAssessment(
   ctx: ToolDispatchContext,
   input: RecordTurnAssessmentInput,
@@ -54,39 +59,6 @@ export function handleRecordTurnAssessment(
     };
   }
 
-  // Reject impossible combinations so the model can never corrupt grading semantics.
-  if (input.demonstrated && !input.closed) {
-    return {
-      ok: false,
-      as_of: asOf(ctx.store),
-      error: { code: "BAD_INPUT", message: "Invalid assessment: demonstrated=true requires closed=true." },
-    };
-  }
-  if (input.demonstrated && input.help_given === "solution") {
-    return {
-      ok: false,
-      as_of: asOf(ctx.store),
-      error: {
-        code: "BAD_INPUT",
-        message: "Invalid assessment: demonstrated=true is incompatible with help_given='solution'.",
-      },
-    };
-  }
-  if (mode === "REVEAL" && input.demonstrated) {
-    return {
-      ok: false,
-      as_of: asOf(ctx.store),
-      error: { code: "BAD_INPUT", message: "Invalid assessment: REVEAL mode cannot set demonstrated=true." },
-    };
-  }
-  if ((mode === "CLARIFY" || mode === "HINT") && (input.closed || input.demonstrated)) {
-    return {
-      ok: false,
-      as_of: asOf(ctx.store),
-      error: { code: "BAD_INPUT", message: `Invalid assessment: ${mode} mode must keep closed=false and demonstrated=false.` },
-    };
-  }
-
   const rawAnnotations = input.annotations ?? [];
   const learnerText = ctx.lease.learnerText ?? "";
   const validAnnotations: StagedAnnotation[] = [];
@@ -99,11 +71,166 @@ export function handleRecordTurnAssessment(
     validAnnotations.push({ quote: a.quote.trim(), note: a.note.trim(), kind: a.kind });
   }
 
+  const exercise = ctx.lease.exercise;
+  if (exercise) {
+    const validCritIds = new Set(exercise.required.map((c) => c.id));
+    const observations: TurnCriterionObservation[] = [];
+    let droppedQuotes = 0;
+    for (const obs of input.observations ?? []) {
+      if (!validCritIds.has(obs.criterion_id)) {
+        return {
+          ok: false,
+          as_of: asOf(ctx.store),
+          error: {
+            code: "BAD_INPUT",
+            message: `Unknown criterion_id "${obs.criterion_id}". Valid criterion IDs for this exercise: ${[...validCritIds].join(", ")}.`,
+          },
+        };
+      }
+      let verifiedQuote: string | undefined;
+      if (obs.quote) {
+        if (!learnerText || isVerbatimQuote(obs.quote, learnerText)) {
+          verifiedQuote = obs.quote.trim();
+        } else {
+          droppedQuotes++;
+        }
+      }
+      observations.push({
+        criterion_id: obs.criterion_id,
+        judgment: obs.judgment,
+        ...(verifiedQuote ? { quote: verifiedQuote } : {}),
+        ...(obs.observation ? { observation: obs.observation.trim() } : {}),
+        ...(obs.equivalent_proof ? { equivalent_proof: true } : {}),
+      });
+    }
+
+    if (
+      mode === "CHECK" &&
+      observations.length === 0 &&
+      !input.ambiguous_request &&
+      input.closed === undefined &&
+      input.demonstrated === undefined
+    ) {
+      return {
+        ok: false,
+        as_of: asOf(ctx.store),
+        error: {
+          code: "BAD_INPUT",
+          message: `CHECK mode requires criterion observations (valid IDs: ${[...validCritIds].join(", ")}) or ambiguous_request.`,
+        },
+      };
+    }
+
+    // Reject explicit impossible legacy combinations even when an exercise is bound.
+    if (input.demonstrated && input.closed === false) {
+      return {
+        ok: false,
+        as_of: asOf(ctx.store),
+        error: { code: "BAD_INPUT", message: "Invalid assessment: demonstrated=true requires closed=true." },
+      };
+    }
+    if (input.demonstrated && input.help_given === "solution") {
+      return {
+        ok: false,
+        as_of: asOf(ctx.store),
+        error: {
+          code: "BAD_INPUT",
+          message: "Invalid assessment: demonstrated=true is incompatible with help_given='solution'.",
+        },
+      };
+    }
+
+    const prevState = ctx.lease.attemptState ?? initAttemptState(exercise, ctx.lease.expectedRevision);
+    const decision = decideAttemptTurn({
+      mode,
+      exercise,
+      prevState,
+      turnId: ctx.lease.turnId,
+      learnerText,
+      observations,
+      ambiguousRequest: input.ambiguous_request,
+      helpGiven: input.help_given,
+      legacyClosed: input.closed,
+      legacyDemonstrated: input.demonstrated,
+      quality: input.quality ?? null,
+      latencyMs: ctx.lease.latencyMs,
+      clientHints: ctx.lease.clientHints,
+    });
+
+    ctx.lease.stagedPlan.decision = decision;
+    ctx.lease.stagedPlan.assessment = {
+      closed: decision.closed,
+      demonstrated: decision.demonstrated,
+      help_given: decision.supportLevel,
+      quality: decision.demonstrated ? (decision.quality ?? "solid") : null,
+      annotations: validAnnotations.slice(0, 2),
+    };
+
+    return {
+      ok: true,
+      as_of: asOf(ctx.store),
+      data: {
+        state: "staged",
+        directive: decision.directive,
+        next_phase: decision.nextState.phase,
+        closed: decision.closed,
+        demonstrated: decision.demonstrated,
+        unscored: decision.unscored,
+        criteria: decision.nextState.criteria.map((c) => ({
+          id: c.id,
+          status: c.status,
+          support: c.support,
+          probes_without_progress: c.probesWithoutProgress,
+        })),
+        ...(droppedQuotes > 0 ? { dropped_nonverbatim_quotes: droppedQuotes } : {}),
+        ...(droppedAnnotations > 0 ? { dropped_nonverbatim_annotations: droppedAnnotations } : {}),
+      },
+    };
+  }
+
+  // Legacy path (no ExerciseV2 contract bound on lease, e.g. standalone unit tests).
+  const closed = Boolean(input.closed);
+  const demonstrated = Boolean(input.demonstrated);
+  const helpGiven = input.help_given ?? "none";
+
+  // Reject impossible combinations so the model can never corrupt grading semantics.
+  if (demonstrated && !closed) {
+    return {
+      ok: false,
+      as_of: asOf(ctx.store),
+      error: { code: "BAD_INPUT", message: "Invalid assessment: demonstrated=true requires closed=true." },
+    };
+  }
+  if (demonstrated && helpGiven === "solution") {
+    return {
+      ok: false,
+      as_of: asOf(ctx.store),
+      error: {
+        code: "BAD_INPUT",
+        message: "Invalid assessment: demonstrated=true is incompatible with help_given='solution'.",
+      },
+    };
+  }
+  if (mode === "REVEAL" && demonstrated) {
+    return {
+      ok: false,
+      as_of: asOf(ctx.store),
+      error: { code: "BAD_INPUT", message: "Invalid assessment: REVEAL mode cannot set demonstrated=true." },
+    };
+  }
+  if ((mode === "CLARIFY" || mode === "HINT") && (closed || demonstrated)) {
+    return {
+      ok: false,
+      as_of: asOf(ctx.store),
+      error: { code: "BAD_INPUT", message: `Invalid assessment: ${mode} mode must keep closed=false and demonstrated=false.` },
+    };
+  }
+
   ctx.lease.stagedPlan.assessment = {
-    closed: input.closed,
-    demonstrated: input.demonstrated,
-    help_given: input.help_given,
-    quality: input.demonstrated ? (input.quality ?? "solid") : null,
+    closed,
+    demonstrated,
+    help_given: helpGiven,
+    quality: demonstrated ? (input.quality ?? "solid") : null,
     annotations: validAnnotations.slice(0, 2),
   };
 
