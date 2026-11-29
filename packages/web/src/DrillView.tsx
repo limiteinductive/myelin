@@ -1605,6 +1605,7 @@ export function DrillView() {
     submittedStarter?: boolean;
     signal: AbortSignal;
     onDelta?: (partialText: string) => void;
+    onStatus?: (label: string | null) => void;
   }): Promise<
     | {
         kind: "explore";
@@ -1647,6 +1648,7 @@ export function DrillView() {
         },
         opts.signal,
         opts.onDelta,
+        opts.onStatus,
       );
       return {
         kind: "explore",
@@ -1677,6 +1679,7 @@ export function DrillView() {
         },
         opts.signal,
         opts.onDelta,
+        opts.onStatus,
       );
       return {
         kind: "explore",
@@ -1709,6 +1712,7 @@ export function DrillView() {
         },
         opts.signal,
         opts.onDelta,
+        opts.onStatus,
       );
       return { kind: "drill", res };
     }
@@ -1741,6 +1745,7 @@ export function DrillView() {
       },
       opts.signal,
       opts.onDelta,
+      opts.onStatus,
     );
     return { kind: "drill", res };
   };
@@ -1815,7 +1820,17 @@ export function DrillView() {
       if (disposed || ctrl.signal.aborted) return;
       updateBeatsFor(ownerKey, (list) => {
         const target = list.find((b) => b.pending && b.pendingId === pendingId);
-        if (target) target.coach = partial;
+        if (target) {
+          target.coach = partial;
+          if (partial.trim().length > 0) target.statusLabel = undefined;
+        }
+      });
+    };
+    const onStatus = (label: string | null) => {
+      if (disposed || ctrl.signal.aborted) return;
+      updateBeatsFor(ownerKey, (list) => {
+        const target = list.find((b) => b.pending && b.pendingId === pendingId);
+        if (target) target.statusLabel = label ?? undefined;
       });
     };
 
@@ -1835,6 +1850,7 @@ export function DrillView() {
         submittedStarter,
         signal: ctrl.signal,
         onDelta,
+        onStatus,
       });
       if (!out || disposed || ctrl.signal.aborted) {
         updateBeatsFor(ownerKey, (list) => {
@@ -2532,7 +2548,17 @@ export function DrillView() {
           if (disposed || ctrl.signal.aborted) return;
           practice.updateUnitSession(ownerKey, (d) => {
             const b = d.postBeats.find((x) => x.pending && x.pendingId === pendingId);
-            if (b) b.coach = partial;
+            if (b) {
+              b.coach = partial;
+              if (partial.trim().length > 0) b.statusLabel = undefined;
+            }
+          });
+        },
+        (label) => {
+          if (disposed || ctrl.signal.aborted) return;
+          practice.updateUnitSession(ownerKey, (d) => {
+            const b = d.postBeats.find((x) => x.pending && x.pendingId === pendingId);
+            if (b) b.statusLabel = label ?? undefined;
           });
         },
       );
@@ -3777,11 +3803,13 @@ export function DrillView() {
                             <div class={{ "v2-beat-pending": true, "v2-beat-streaming": beat.coach.trim().length > 0 }}>
                               <span class="v2-spinner" aria-hidden="true" />
                               <span>
-                                {beat.coach.trim().length > 0
-                                  ? "Writing"
-                                  : isNonUnit() || isMcq()
-                                    ? "Thinking"
-                                    : "Checking"}
+                                {beat.statusLabel
+                                  ? beat.statusLabel
+                                  : beat.coach.trim().length > 0
+                                    ? "Writing"
+                                    : isNonUnit() || isMcq()
+                                      ? "Thinking"
+                                      : "Checking"}
                               </span>
                               <button type="button" class="v2-pending-cancel" onClick={cancelPending}>
                                 Cancel
@@ -3902,7 +3930,7 @@ export function DrillView() {
                             </Show>
                             <div class={{ "v2-beat-pending": true, "v2-beat-streaming": beat.coach.trim().length > 0 }}>
                               <span class="v2-spinner" aria-hidden="true" />
-                              <span>{beat.coach.trim().length > 0 ? "Writing" : "Thinking"}</span>
+                              <span>{beat.statusLabel ? beat.statusLabel : beat.coach.trim().length > 0 ? "Writing" : "Thinking"}</span>
                               <button type="button" class="v2-pending-cancel" onClick={cancelPostPending}>
                                 Cancel
                               </button>

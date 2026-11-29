@@ -197,11 +197,24 @@ function anomaly(state: State, e: { seq: number; id: string }, reason: string): 
   state.anomalies.push({ seq: e.seq, event_id: e.id, reason });
 }
 
+/** True if `fromId` transitively reaches `targetId` along `rests_on` edges. */
+export function reachesPrerequisite(state: State, fromId: string, targetId: string, seen = new Set<string>()): boolean {
+  if (fromId === targetId) return true;
+  if (seen.has(fromId)) return false;
+  seen.add(fromId);
+  const u = resolveUnit(state, fromId);
+  if (!u) return false;
+  return u.rests_on.some((pid) => reachesPrerequisite(state, pid, targetId, seen));
+}
+
 function cleanLinks(state: State, unitId: string, ids: string[]): string[] {
   const out: string[] = [];
   for (const id of ids) {
     const r = resolveUnit(state, id)?.id ?? id;
-    if (r !== unitId && !out.includes(r)) out.push(r);
+    if (r === unitId || out.includes(r)) continue;
+    // Prevent transitive DAG cycles: skip any prerequisite that already rests on `unitId`.
+    if (reachesPrerequisite(state, r, unitId)) continue;
+    out.push(r);
   }
   return out;
 }

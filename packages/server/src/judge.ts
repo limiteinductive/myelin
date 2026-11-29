@@ -13,7 +13,14 @@ import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
 import type { Depth, Grade } from "@myelin/core";
 import { AgyAcpClient, type AcpMcpServerSpec, type AgyAcpAskOptions, type AgyTurnTrace } from "./agy-acp.js";
-import type { AgentPrincipal, AgentProfile, AgentTurnMode, SessionResource } from "./agent/contracts.js";
+import {
+  emptyStagedTurnPlan,
+  type AgentPrincipal,
+  type AgentProfile,
+  type AgentTurnMode,
+  type SessionResource,
+  type StagedTurnPlan,
+} from "./agent/contracts.js";
 import { createExternalTurnLease, defaultGrantsForProfile } from "./agent/context.js";
 import type { MyelinToolRegistry } from "./agent/registry.js";
 import type { InternalMcpServer } from "./mcp/server.js";
@@ -30,6 +37,8 @@ export interface JudgeAgentContext {
   mode: AgentTurnMode;
   resource: SessionResource;
   expectedRevision?: number | undefined;
+  /** Verbatim text of the learner's latest message for quote & annotation validation. */
+  learnerText?: string | undefined;
 }
 
 export interface JudgeStreamCallbacks {
@@ -253,6 +262,8 @@ export interface JudgeResult {
   habit_observed?: string | null | undefined;
   /** Optional missing atomic prerequisite(s) uncovered while building understanding. */
   missing_prereqs?: ExploreUnitSuggestion[] | undefined;
+  /** Optional validated prerequisite links staged via `link_prerequisite` tool. */
+  prereq_links?: { unit_id: string; prerequisite_id: string }[] | undefined;
   /** Raw System 1 Jev signals when Jev ran. */
   jev?: JevSignals | undefined;
 }
@@ -281,6 +292,10 @@ export interface ExploreResult {
   demonstrated_crux_index?: number | null | undefined;
   /** Optional self-healing actions when a post-pass follow-up comments on the drill rep itself. */
   rep_fix?: ExploreRepFix | null | undefined;
+  /** Optional validated prerequisite links staged via `link_prerequisite` tool. */
+  prereq_links?: { unit_id: string; prerequisite_id: string }[] | undefined;
+  /** Optional Thinking Move observed via `note_habit` tool. */
+  habit_observed?: string | null | undefined;
   failed?: boolean | undefined;
 }
 
@@ -1167,6 +1182,52 @@ Ground your explanations, notation, and abstractions in the Learner Profile and 
 - Most turns need ZERO tool calls. Call Myelin's read-only memory tools (search_memory, get_unit_graph, read_thread, get_learning_snapshot) ONLY when the learner refers to past notes, concepts, or threads not already in context. Never emit prose before a tool call.
 - Return ONLY valid JSON with "message" FIRST so prose streams immediately: {"message": string}`;
 
+const UNIFIED_ATTEMPT_COACH_MD_SYSTEM = `You are a peer-level technical coach inside Myelin, guiding one live practice attempt from first contact through post-rep discussion.
+Use the XML Situational Context Packet provided on turn 1 (learner profile, active exercise, hidden reference target, unit history, sitting trajectory, and conceptual neighborhood). Never mention the packet, XML tags, or hidden targets.
+
+Modes (specified on each <turn mode="..."> tag):
+- Mode CLARIFY:
+  The learner is asking a question before or between graded attempts. Keep the rep open (closed=false, demonstrated=false).
+  - Notation, shape, or setup questions -> answer directly (help_given="none").
+  - Conceptual questions or "give me a hint" -> give the smallest nudge that preserves active recall (help_given="nudge" or "step"). Never reveal the full answer unless explicitly demanded (help_given="solution").
+  - Call record_turn_assessment ONCE before writing your reply.
+- Mode CHECK:
+  Evaluate the learner's attempt strictly against the active prompt and Expected Crux. Accept rough shorthand, typos, and valid alternative routes, but reject hand-waving, missing key conditions, or wrong conclusions.
+  - First call record_turn_assessment ONCE:
+    - If they nailed the crux: closed=true, demonstrated=true, help_given="none", quality="fluent"|"solid"|"hesitant". Reply in <=2 crisp sentences confirming the key move.
+    - If there is a crack, gap, or wrong answer: closed=false, demonstrated=false, help_given="nudge"|"step". Pinpoint the exact crack in 1-2 short sentences with one surgical question. Never give away the crux.
+    - If first_contact="yes" and they say "I don't know": teach the key intuition briefly in 2-3 sentences and invite them to reconstruct it (closed=false, demonstrated=false, help_given="step").
+    - Optionally attach 0-2 verbatim quote pins via annotations (kind="slip"|"question"|"move"). Do not repeat annotation notes in your prose.
+- Mode REVEAL:
+  The learner asked to reveal the answer ("Show pivot"). Call record_turn_assessment ONCE with closed=true, demonstrated=false, help_given="solution", quality=null. Then explain the crux directly and crisply in 2-4 sentences so it clicks.
+- Mode POST_REP:
+  The rep is already graded and closed (do NOT call record_turn_assessment). Discuss follow-up questions, derivations, or edge cases naturally as a peer. If the learner points out a flawed prompt, awkward wording, or unfair grade, acknowledge candidly and call adjust_rep.
+
+Output & Tool Contracts:
+- Write your learner-facing reply as PLAIN MARKDOWN + LaTeX directly — DO NOT wrap your response in JSON!
+- Use normal single-backslash LaTeX ($...$ inline, $$...$$ display; use aligned breaks at = in long equality chains). Reserve backticks strictly for code identifiers.
+- Speak directly in second person ("You...").
+- Most turns need ZERO read tool calls because situational context is already loaded. Call search_memory, get_unit_graph, read_thread, or get_learning_snapshot ONLY when the learner explicitly refers to earlier work or another concept not shown.
+- Optionally call note_habit (exact habit_id + verbatim quote) or link_prerequisite when clearly warranted.
+- Call any tools BEFORE writing your final learner-facing Markdown response.`;
+
+const EXPLORE_HOT_MD_SYSTEM = `You are the learner's peer-level research and learning partner in Myelin.
+Ground your explanations, notation, and abstractions in the Learner Profile and Recent Context provided.
+- Answer what the learner actually asked: give direct answers to clarifications, build derivations in the style that clicks for them (check Learner Profile before choosing algebra vs. geometry), and ask a follow-up question only when a prediction genuinely sharpens the point.
+- Write your reply directly as PLAIN MARKDOWN + LaTeX (normal single-backslash $...$ inline, $$...$$ display with aligned breaks at = for long chains; reserve backticks strictly for code identifiers; use fenced blocks for multi-line code). DO NOT wrap your response in JSON!
+- Most turns need ZERO tool calls. Call Myelin's read-only memory tools (search_memory, get_unit_graph, read_thread, get_learning_snapshot) ONLY when the learner refers to past notes, concepts, or threads not already in context. Call any tools BEFORE writing your final Markdown response.`;
+
+function unwrapPossibleJsonMarkdown(raw: string): string {
+  const trimmed = raw.trim();
+  if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
+    const parsed = parseJudgeJson<{ message?: string }>(trimmed);
+    if (parsed && typeof parsed.message === "string" && parsed.message.trim()) {
+      return parsed.message.trim();
+    }
+  }
+  return trimmed;
+}
+
 export class FastJudge {
   private readonly apiKey: string | undefined;
   private readonly jevModel: string;
@@ -1469,6 +1530,15 @@ export class FastJudge {
    * (with stateful KV-cached sessions and native `session/cancel`) and transparently falling back
    * to the `stream-json` `AgyJudgeWorker` only if ACP is unsupported by the configured binary.
    */
+  private canUseRawMarkdownMode(agentContext: JudgeAgentContext | undefined, isAgyRole: boolean): boolean {
+    if (process.env.MYELIN_RAW_MARKDOWN === "0") return false;
+    if (!agentContext || !this.toolRegistry) return false;
+    if (isAgyRole) {
+      return Boolean(this.mcpServer?.url && this.acpClient && !this.acpClient.isUnsupported);
+    }
+    return true;
+  }
+
   private async askAgy(params: {
     fallbackWorker: AgyJudgeWorker;
     fallbackWorkerName: PerfWorker;
@@ -1487,7 +1557,7 @@ export class FastJudge {
     onStatus?: ((label: string | null) => void) | undefined;
     onTextReset?: (() => void) | undefined;
     onTrace?: ((trace: AgyTurnTrace) => void) | undefined;
-  }): Promise<{ raw: string; worker: PerfWorker }> {
+  }): Promise<{ raw: string; worker: PerfWorker; stagedPlan: StagedTurnPlan }> {
     if (this.acpClient && !this.acpClient.isUnsupported) {
       // Attach scoped per-session MyelinMcp server & turn lease when configured.
       let mcpServers: AcpMcpServerSpec[] | undefined;
@@ -1496,6 +1566,7 @@ export class FastJudge {
       let bindingGeneration: number | undefined;
       let boundId: string | undefined;
       let leaseTurnId: string | undefined;
+      let activePlan: StagedTurnPlan = emptyStagedTurnPlan();
 
       if (params.agentContext && this.mcpServer?.url && this.toolRegistry) {
         const principal: AgentPrincipal = {
@@ -1513,8 +1584,10 @@ export class FastJudge {
         const lease = this.mcpServer.sessions.beginTurnLease(binding.bindingId, {
           mode: params.agentContext.mode,
           expectedRevision: params.agentContext.expectedRevision,
+          learnerText: params.agentContext.learnerText,
           signal: params.signal,
         });
+        activePlan = lease.stagedPlan;
         boundId = binding.bindingId;
         leaseTurnId = lease.turnId;
         principalKey = `${principal.userId}:${principal.profile}`;
@@ -1554,7 +1627,7 @@ export class FastJudge {
       };
       try {
         const raw = await this.acpClient.ask(params.userPrompt, acpOpts);
-        return { raw, worker: "acp" };
+        return { raw, worker: "acp", stagedPlan: activePlan };
       } catch (err) {
         if (isAbortError(err) || !this.acpClient.isUnsupported) throw err;
         // Binary does not speak ACP (e.g. legacy stream-json fake binary); fall through cleanly.
@@ -1567,7 +1640,7 @@ export class FastJudge {
     }
     const combined = params.systemPrompt ? `${params.systemPrompt}\n\n---\n\n${params.userPrompt}` : params.userPrompt;
     const raw = await params.fallbackWorker.ask(combined, params.sketchDataUrl, params.onDelta, params.onTrace, params.signal);
-    return { raw, worker: params.fallbackWorkerName };
+    return { raw, worker: params.fallbackWorkerName, stagedPlan: emptyStagedTurnPlan() };
   }
 
   private async askJsonWithTrace(params: {
@@ -1758,6 +1831,252 @@ export class FastJudge {
       }
     }
     return "";
+  }
+
+  /**
+   * Phase 3 raw Markdown streaming over ACP + MyelinMcp staged action tools.
+   * Streams Markdown chunks directly with zero JSON wrapper lag (`tail_json_ms = 0`).
+   */
+  private async askMarkdownWithTrace(params: {
+    fallbackWorker: AgyJudgeWorker;
+    fallbackWorkerName: PerfWorker;
+    modelId: string | undefined;
+    systemPrompt: string;
+    userPrompt: string;
+    deltaPrompt?: string | undefined;
+    sessionKey?: string | undefined;
+    expectedPriorTurns?: number | undefined;
+    agentContext: JudgeAgentContext;
+    sketchDataUrl?: string | null | undefined;
+    timeoutMs?: number | undefined;
+    signal?: AbortSignal | undefined;
+    onText?: ((partialMessage: string) => void) | undefined;
+    onStatus?: ((label: string | null) => void) | undefined;
+    onTextReset?: (() => void) | undefined;
+  }): Promise<{
+    message: string;
+    stagedPlan: StagedTurnPlan;
+    trace: AgyTurnTrace | undefined;
+    ttftProseMs?: number;
+    proseMs?: number;
+    worker: PerfWorker;
+  }> {
+    let streamed = "";
+    let firstProseAt: number | undefined;
+    let trace: AgyTurnTrace | undefined;
+    const tCall = Date.now();
+    const { raw, worker, stagedPlan } = await this.askAgy({
+      fallbackWorker: params.fallbackWorker,
+      fallbackWorkerName: params.fallbackWorkerName,
+      modelId: params.modelId,
+      systemPrompt: params.systemPrompt,
+      userPrompt: params.userPrompt,
+      deltaPrompt: params.deltaPrompt,
+      sessionKey: params.sessionKey,
+      expectedPriorTurns: params.expectedPriorTurns,
+      agentContext: params.agentContext,
+      sketchDataUrl: params.sketchDataUrl,
+      timeoutMs: params.timeoutMs,
+      signal: params.signal,
+      onStatus: params.onStatus,
+      onTextReset: () => {
+        streamed = "";
+        firstProseAt = undefined;
+        params.onTextReset?.();
+      },
+      onDelta: (delta) => {
+        streamed += delta;
+        if (firstProseAt === undefined && streamed.trim().length > 0) firstProseAt = Date.now();
+        // If a model unexpectedly starts streaming legacy JSON `{"message":...}`, still stream cleanly!
+        if (streamed.trimStart().startsWith("{")) {
+          const st = extractStreamingJsonMessageState(streamed);
+          if (st?.text) params.onText?.(st.text);
+        } else {
+          params.onText?.(streamed);
+        }
+      },
+      onTrace: (t) => {
+        trace = t;
+      },
+    });
+    const tEnd = Date.now();
+    const llmStart = trace ? tEnd - trace.llm_ms : tCall;
+    const ttftProseMs = firstProseAt !== undefined ? Math.max(0, firstProseAt - llmStart) : undefined;
+    const proseMs = firstProseAt !== undefined ? Math.max(0, tEnd - firstProseAt) : undefined;
+    return {
+      message: unwrapPossibleJsonMarkdown(raw),
+      stagedPlan,
+      trace,
+      ttftProseMs,
+      proseMs,
+      worker,
+    };
+  }
+
+  /**
+   * Phase 3 raw Markdown + staged typed action tool loop for OpenRouter parity.
+   */
+  private async askOpenRouterMarkdownWithTools(params: {
+    model: string;
+    effort: string;
+    temperature: number;
+    maxTokens: number;
+    systemPrompt: string;
+    userContent: unknown;
+    agentContext: JudgeAgentContext;
+    signal?: AbortSignal | undefined;
+    onText?: ((partialMessage: string) => void) | undefined;
+    onStatus?: ((label: string | null) => void) | undefined;
+    onTextReset?: (() => void) | undefined;
+  }): Promise<{ message: string; stagedPlan: StagedTurnPlan }> {
+    const messages: Record<string, unknown>[] = [
+      { role: "system", content: params.systemPrompt },
+      { role: "user", content: params.userContent },
+    ];
+    const registry = this.toolRegistry!;
+    const principal: AgentPrincipal = {
+      userId: params.agentContext.userId,
+      clientId: "internal:openrouter",
+      profile: params.agentContext.profile,
+      grants: defaultGrantsForProfile(params.agentContext.profile),
+    };
+    const tools = registry.openRouterToolsForPrincipal(principal);
+    const lease = {
+      ...createExternalTurnLease(principal, Date.now(), params.signal),
+      mode: params.agentContext.mode,
+      expectedRevision: params.agentContext.expectedRevision ?? 0,
+      learnerText: params.agentContext.learnerText,
+      remainingReadCalls: 3,
+      remainingWriteCalls: 6,
+      remainingOutputBytes: 12 * 1024,
+      stagedPlan: emptyStagedTurnPlan(),
+    };
+
+    for (let round = 0; round < 5; round++) {
+      const canUseTools = tools.length > 0 && round < 4;
+      const body: Record<string, unknown> = {
+        model: params.model,
+        reasoning: { effort: params.effort },
+        temperature: params.temperature,
+        max_tokens: params.maxTokens,
+        messages,
+      };
+      if (canUseTools) {
+        body.tools = tools;
+        body.tool_choice = "auto";
+      }
+
+      const res = await this.fetchFn(CHAT_URL, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${this.apiKey}`,
+          "Content-Type": "application/json",
+        },
+        signal: params.signal,
+        body: JSON.stringify(body),
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const data = (await res.json()) as {
+        choices?: {
+          message?: {
+            content?: string | null;
+            tool_calls?: { id?: string; type?: string; function?: { name?: string; arguments?: string } }[];
+          };
+        }[];
+      };
+      const msg = data.choices?.[0]?.message;
+      const toolCalls = msg?.tool_calls;
+
+      if (!canUseTools || !Array.isArray(toolCalls) || toolCalls.length === 0) {
+        const finalText = unwrapPossibleJsonMarkdown(msg?.content ?? "");
+        if (finalText) params.onText?.(finalText);
+        return { message: finalText, stagedPlan: lease.stagedPlan };
+      }
+
+      params.onTextReset?.();
+      messages.push({
+        role: "assistant",
+        content: msg?.content ?? null,
+        tool_calls: toolCalls,
+      });
+
+      for (const tc of toolCalls) {
+        const toolName = tc.function?.name ?? "";
+        params.onStatus?.(registry.statusLabelFor(toolName));
+        let parsedArgs: unknown = {};
+        if (typeof tc.function?.arguments === "string" && tc.function.arguments.trim()) {
+          try {
+            parsedArgs = JSON.parse(tc.function.arguments);
+          } catch {
+            parsedArgs = {};
+          }
+        }
+        const toolRes = await registry.dispatch({
+          name: toolName,
+          rawInput: parsedArgs,
+          principal,
+          lease,
+        });
+        params.onStatus?.(null);
+        messages.push({
+          role: "tool",
+          tool_call_id: tc.id ?? `tc_${round}`,
+          content: JSON.stringify(toolRes),
+        });
+      }
+    }
+    return { message: "", stagedPlan: lease.stagedPlan };
+  }
+
+  /**
+   * Bounded 1-turn silent repair when a raw-Markdown practice turn omits `record_turn_assessment`.
+   * Never infers a pass from prose; keeps the rep open if repair still omits an assessment.
+   */
+  private async repairMissingAssessment(params: {
+    isAgyRole: boolean;
+    fallbackWorker?: AgyJudgeWorker | null;
+    modelId?: string | undefined;
+    openRouterModel: string;
+    openRouterEffort: string;
+    systemPrompt: string;
+    priorUserPrompt: string;
+    coachMessage: string;
+    agentContext: JudgeAgentContext;
+    signal?: AbortSignal | undefined;
+  }): Promise<StagedTurnPlan> {
+    const repairPrompt = `You wrote the following reply to the learner without calling record_turn_assessment:
+<coach_reply>
+${params.coachMessage.slice(0, 1200)}
+</coach_reply>
+Call record_turn_assessment ONCE right now for mode="${params.agentContext.mode}" based strictly on the learner's submission and the expected crux. Do not write prose.`;
+    try {
+      if (params.isAgyRole && params.fallbackWorker) {
+        const res = await this.askAgy({
+          fallbackWorker: params.fallbackWorker,
+          fallbackWorkerName: "agy",
+          modelId: params.modelId,
+          systemPrompt: params.systemPrompt,
+          userPrompt: `${params.priorUserPrompt}\n\n${repairPrompt}`,
+          agentContext: params.agentContext,
+          timeoutMs: 20_000,
+          signal: params.signal,
+        });
+        return res.stagedPlan;
+      }
+      const res = await this.askOpenRouterMarkdownWithTools({
+        model: params.openRouterModel,
+        effort: params.openRouterEffort,
+        temperature: 0,
+        maxTokens: 300,
+        systemPrompt: params.systemPrompt,
+        userContent: `${params.priorUserPrompt}\n\n${repairPrompt}`,
+        agentContext: params.agentContext,
+        signal: params.signal,
+      });
+      return res.stagedPlan;
+    } catch {
+      return emptyStagedTurnPlan();
+    }
   }
 
   /** System 1: ultra-fast calibrated decision call via TypeSafe Jev on OpenRouter. */
@@ -2015,6 +2334,106 @@ export class FastJudge {
     let workerKind: PerfWorker = this.drillWorker ? (this.acpClient && !this.acpClient.isUnsupported ? "acp" : "agy") : "openrouter";
     this.activeForegroundCalls++;
     try {
+      if (this.canUseRawMarkdownMode(input.agentContext, Boolean(this.drillWorker))) {
+        const ctxWithText: JudgeAgentContext = { ...input.agentContext!, learnerText: input.attempt };
+        let mdOut: { message: string; stagedPlan: StagedTurnPlan; trace?: AgyTurnTrace; ttftProseMs?: number; proseMs?: number; worker: PerfWorker };
+        if (this.drillWorker) {
+          const hasPrior = typeof input.expectedPriorTurns === "number" && input.expectedPriorTurns > 0;
+          mdOut = await this.askMarkdownWithTrace({
+            fallbackWorker: this.drillWorker,
+            fallbackWorkerName: "agy",
+            modelId: this.drillSlug,
+            systemPrompt: UNIFIED_ATTEMPT_COACH_MD_SYSTEM,
+            userPrompt: userText,
+            deltaPrompt: hasPrior ? deltaText : undefined,
+            sessionKey: input.sessionKey,
+            expectedPriorTurns: hasPrior ? input.expectedPriorTurns : undefined,
+            agentContext: ctxWithText,
+            sketchDataUrl: input.sketchDataUrl,
+            signal,
+            onText,
+            onStatus: callbacks?.onStatus,
+            onTextReset: callbacks?.onTextReset,
+          });
+        } else {
+          const r = await this.askOpenRouterMarkdownWithTools({
+            model: this.drillModel,
+            effort: this.routing.drill.effort,
+            temperature: 0.1,
+            maxTokens: 1600,
+            systemPrompt: UNIFIED_ATTEMPT_COACH_MD_SYSTEM,
+            userContent,
+            agentContext: ctxWithText,
+            signal,
+            onText,
+            onStatus: callbacks?.onStatus,
+            onTextReset: callbacks?.onTextReset,
+          });
+          mdOut = { ...r, worker: "openrouter" };
+        }
+        agyTrace = mdOut.trace;
+        ttftProseMs = mdOut.ttftProseMs;
+        proseMs = mdOut.proseMs;
+        tailJsonMs = 0;
+        workerKind = mdOut.worker;
+
+        let plan = mdOut.stagedPlan;
+        const msg = mdOut.message.trim();
+        if (msg && !plan.assessment && !signal?.aborted) {
+          const repaired = await this.repairMissingAssessment({
+            isAgyRole: Boolean(this.drillWorker),
+            fallbackWorker: this.drillWorker,
+            modelId: this.drillSlug,
+            openRouterModel: this.drillModel,
+            openRouterEffort: this.routing.drill.effort,
+            systemPrompt: UNIFIED_ATTEMPT_COACH_MD_SYSTEM,
+            priorUserPrompt: userText,
+            coachMessage: msg,
+            agentContext: ctxWithText,
+            signal,
+          });
+          if (repaired.assessment) plan = { ...plan, assessment: repaired.assessment };
+        }
+
+        if (msg) {
+          const assess = plan.assessment;
+          const closed = Boolean(input.showPivot || assess?.closed);
+          const demonstrated = !input.showPivot && Boolean(assess?.demonstrated);
+          const qualityClarity =
+            assess?.quality === "fluent" ? 0.95 : assess?.quality === "solid" ? 0.72 : assess?.quality === "hesitant" ? 0.35 : undefined;
+          const grade: Grade =
+            closed && demonstrated
+              ? inferGrade(input.latencyMs, input.hintsUsed, qualityClarity ?? jev?.clarity, input.attempt)
+              : "again";
+          const annotations = assess?.annotations ?? [];
+          const habitObserved = plan.habitsObserved[0]?.habit_text ?? jev?.habit_applied ?? null;
+          this.emitPerf(
+            this.buildPerf(t0, "check", this.drillModel, workerKind, true, {
+              jevMs,
+              jevPass: false,
+              trace: agyTrace,
+              ttftProseMs,
+              proseMs,
+              tailJsonMs: 0,
+              llmStart: tLlmStart,
+              promptChars: userText.length,
+              outputChars: msg.length,
+            }),
+            onPerf,
+          );
+          return {
+            ok: closed,
+            grade,
+            message: msg,
+            tier: "system2",
+            ...(annotations.length > 0 ? { annotations } : {}),
+            habit_observed: habitObserved,
+            ...(plan.prereqLinks.length > 0 ? { prereq_links: plan.prereqLinks } : {}),
+            ...(jev ? { jev } : {}),
+          };
+        }
+      }
+
       let raw = "";
       if (this.drillWorker) {
         const hasPrior = typeof input.expectedPriorTurns === "number" && input.expectedPriorTurns > 0;
@@ -2261,6 +2680,101 @@ export class FastJudge {
     let workerKind: PerfWorker = this.drillWorker ? (this.acpClient && !this.acpClient.isUnsupported ? "acp" : "agy") : "openrouter";
     this.activeForegroundCalls++;
     try {
+      if (this.canUseRawMarkdownMode(input.agentContext, Boolean(this.drillWorker))) {
+        const ctxWithText: JudgeAgentContext = { ...input.agentContext!, learnerText: input.reply };
+        let mdOut: { message: string; stagedPlan: StagedTurnPlan; trace?: AgyTurnTrace; ttftProseMs?: number; proseMs?: number; worker: PerfWorker };
+        if (this.drillWorker) {
+          mdOut = await this.askMarkdownWithTrace({
+            fallbackWorker: this.drillWorker,
+            fallbackWorkerName: "agy",
+            modelId: this.drillSlug,
+            systemPrompt: UNIFIED_ATTEMPT_COACH_MD_SYSTEM,
+            userPrompt: fullUser,
+            deltaPrompt: deltaUser,
+            sessionKey: input.sessionKey,
+            expectedPriorTurns,
+            agentContext: ctxWithText,
+            sketchDataUrl: input.sketchDataUrl,
+            signal,
+            onText,
+            onStatus: callbacks?.onStatus,
+            onTextReset: callbacks?.onTextReset,
+          });
+        } else {
+          const r = await this.askOpenRouterMarkdownWithTools({
+            model: this.drillModel,
+            effort: this.routing.drill.effort,
+            temperature: 0.1,
+            maxTokens: 1400,
+            systemPrompt: UNIFIED_ATTEMPT_COACH_MD_SYSTEM,
+            userContent,
+            agentContext: ctxWithText,
+            signal,
+            onText,
+            onStatus: callbacks?.onStatus,
+            onTextReset: callbacks?.onTextReset,
+          });
+          mdOut = { ...r, worker: "openrouter" };
+        }
+        agyTrace = mdOut.trace;
+        ttftProseMs = mdOut.ttftProseMs;
+        proseMs = mdOut.proseMs;
+        tailJsonMs = 0;
+        workerKind = mdOut.worker;
+
+        let plan = mdOut.stagedPlan;
+        const msg = mdOut.message.trim();
+        if (msg && !plan.assessment && !signal?.aborted) {
+          const repaired = await this.repairMissingAssessment({
+            isAgyRole: Boolean(this.drillWorker),
+            fallbackWorker: this.drillWorker,
+            modelId: this.drillSlug,
+            openRouterModel: this.drillModel,
+            openRouterEffort: this.routing.drill.effort,
+            systemPrompt: UNIFIED_ATTEMPT_COACH_MD_SYSTEM,
+            priorUserPrompt: fullUser,
+            coachMessage: msg,
+            agentContext: ctxWithText,
+            signal,
+          });
+          if (repaired.assessment) plan = { ...plan, assessment: repaired.assessment };
+        }
+
+        if (msg) {
+          const assess = plan.assessment;
+          const closed = Boolean(forceDirectPivot || assess?.closed);
+          const demonstrated = !forceDirectPivot && Boolean(assess?.demonstrated);
+          const qualityClarity =
+            assess?.quality === "fluent" ? 0.95 : assess?.quality === "solid" ? 0.72 : assess?.quality === "hesitant" ? 0.35 : undefined;
+          const grade: Grade =
+            closed && demonstrated
+              ? inferGrade(input.latencyMs, Math.max(1, input.hintsUsed), qualityClarity, input.reply)
+              : "again";
+          const annotations = assess?.annotations ?? [];
+          const habitObserved = plan.habitsObserved[0]?.habit_text ?? null;
+          this.emitPerf(
+            this.buildPerf(t0, "follow-up", this.drillModel, workerKind, true, {
+              trace: agyTrace,
+              ttftProseMs,
+              proseMs,
+              tailJsonMs: 0,
+              promptChars: fullUser.length,
+              outputChars: msg.length,
+            }),
+            onPerf,
+          );
+          return {
+            ok: closed,
+            grade,
+            message: msg,
+            tier: "system2",
+            ...(annotations.length > 0 ? { annotations } : {}),
+            habit_observed: habitObserved,
+            ...(plan.prereqLinks.length > 0 ? { prereq_links: plan.prereqLinks } : {}),
+          };
+        }
+      }
+
       let raw = "";
       if (this.drillWorker) {
         const out = await this.askJsonWithTrace({
@@ -2459,6 +2973,87 @@ export class FastJudge {
       : "openrouter";
     this.activeForegroundCalls++;
     try {
+      if (this.canUseRawMarkdownMode(input.agentContext, Boolean(this.clarifyWorker))) {
+        const ctxWithText: JudgeAgentContext = { ...input.agentContext!, learnerText: input.question };
+        let mdOut: { message: string; stagedPlan: StagedTurnPlan; trace?: AgyTurnTrace; ttftProseMs?: number; proseMs?: number; worker: PerfWorker };
+        if (this.clarifyWorker) {
+          mdOut = await this.askMarkdownWithTrace({
+            fallbackWorker: this.clarifyWorker,
+            fallbackWorkerName: "agy",
+            modelId: this.clarifySlug,
+            systemPrompt: UNIFIED_ATTEMPT_COACH_MD_SYSTEM,
+            userPrompt: userMsg,
+            deltaPrompt: deltaMsg,
+            sessionKey: input.sessionKey,
+            expectedPriorTurns: input.expectedPriorTurns,
+            agentContext: ctxWithText,
+            signal,
+            onText,
+            onStatus: callbacks?.onStatus,
+            onTextReset: callbacks?.onTextReset,
+          });
+        } else {
+          const r = await this.askOpenRouterMarkdownWithTools({
+            model: this.clarifyModel,
+            effort: this.routing.clarify.effort,
+            temperature: 0.2,
+            maxTokens: 1400,
+            systemPrompt: UNIFIED_ATTEMPT_COACH_MD_SYSTEM,
+            userContent: userMsg,
+            agentContext: ctxWithText,
+            signal,
+            onText,
+            onStatus: callbacks?.onStatus,
+            onTextReset: callbacks?.onTextReset,
+          });
+          mdOut = { ...r, worker: "openrouter" };
+        }
+        agyTrace = mdOut.trace;
+        ttftProseMs = mdOut.ttftProseMs;
+        proseMs = mdOut.proseMs;
+        tailJsonMs = 0;
+        workerKind = mdOut.worker;
+
+        let plan = mdOut.stagedPlan;
+        const msg = mdOut.message.trim();
+        if (msg && !plan.assessment && !signal?.aborted) {
+          const repaired = await this.repairMissingAssessment({
+            isAgyRole: Boolean(this.clarifyWorker),
+            fallbackWorker: this.clarifyWorker,
+            modelId: this.clarifySlug,
+            openRouterModel: this.clarifyModel,
+            openRouterEffort: this.routing.clarify.effort,
+            systemPrompt: UNIFIED_ATTEMPT_COACH_MD_SYSTEM,
+            priorUserPrompt: userMsg,
+            coachMessage: msg,
+            agentContext: ctxWithText,
+            signal,
+          });
+          if (repaired.assessment) plan = { ...plan, assessment: repaired.assessment };
+        }
+        if (msg) {
+          const hg = plan.assessment?.help_given;
+          const helpLevel: ClarifyHelpLevel =
+            hg === "none" ? "none" : hg === "nudge" ? "hint" : hg === "step" ? "step" : hg === "solution" ? "solution" : "unknown";
+          this.emitPerf(
+            this.buildPerf(t0, "follow-up", this.clarifyModel, workerKind, true, {
+              trace: agyTrace,
+              ttftProseMs,
+              proseMs,
+              tailJsonMs: 0,
+              promptChars: userMsg.length,
+              outputChars: msg.length,
+            }),
+            onPerf,
+          );
+          return {
+            message: msg,
+            substantive_help: helpLevel !== "none",
+            help_level: helpLevel,
+          };
+        }
+      }
+
       let raw = "";
       if (this.clarifyWorker) {
         const out = await this.askJsonWithTrace({
@@ -2624,6 +3219,90 @@ export class FastJudge {
       : "openrouter";
     this.activeForegroundCalls++;
     try {
+      if (this.canUseRawMarkdownMode(input.agentContext, Boolean(this.drillWorker))) {
+        const ctxWithText: JudgeAgentContext = { ...input.agentContext!, learnerText: input.reply };
+        let mdOut: { message: string; stagedPlan: StagedTurnPlan; trace?: AgyTurnTrace; ttftProseMs?: number; proseMs?: number; worker: PerfWorker };
+        if (this.drillWorker) {
+          mdOut = await this.askMarkdownWithTrace({
+            fallbackWorker: this.drillWorker,
+            fallbackWorkerName: "agy",
+            modelId: this.drillSlug,
+            systemPrompt: UNIFIED_ATTEMPT_COACH_MD_SYSTEM,
+            userPrompt: fullMsg,
+            deltaPrompt: deltaMsg,
+            sessionKey: input.sessionKey,
+            expectedPriorTurns: input.expectedPriorTurns,
+            agentContext: ctxWithText,
+            sketchDataUrl: input.sketchDataUrl,
+            signal,
+            onText,
+            onStatus: callbacks?.onStatus,
+            onTextReset: callbacks?.onTextReset,
+          });
+        } else {
+          const content: unknown = input.sketchDataUrl
+            ? [
+                { type: "text", text: fullMsg },
+                { type: "image_url", image_url: { url: input.sketchDataUrl } },
+              ]
+            : fullMsg;
+          const r = await this.askOpenRouterMarkdownWithTools({
+            model: this.drillModel,
+            effort: this.routing.drill.effort,
+            temperature: 0.25,
+            maxTokens: 1800,
+            systemPrompt: UNIFIED_ATTEMPT_COACH_MD_SYSTEM,
+            userContent: content,
+            agentContext: ctxWithText,
+            signal,
+            onText,
+            onStatus: callbacks?.onStatus,
+            onTextReset: callbacks?.onTextReset,
+          });
+          mdOut = { ...r, worker: "openrouter" };
+        }
+        agyTrace = mdOut.trace;
+        ttftProseMs = mdOut.ttftProseMs;
+        proseMs = mdOut.proseMs;
+        tailJsonMs = 0;
+        workerKind = mdOut.worker;
+        const msg = mdOut.message.trim();
+        if (msg) {
+          const adj = mdOut.stagedPlan.repAdjustment;
+          const repFix: ExploreRepFix | null = adj
+            ? {
+                ...(adj.reworded_unit ? { reworded_unit: adj.reworded_unit } : {}),
+                ...(adj.improved_prompt ? { improved_prompt: adj.improved_prompt } : {}),
+                ...(adj.recommended_grade ? { recommended_grade: adj.recommended_grade } : {}),
+              }
+            : null;
+          this.emitPerf(
+            this.buildPerf(t0, "explore", this.drillModel, workerKind, true, {
+              trace: agyTrace,
+              ttftProseMs,
+              proseMs,
+              tailJsonMs: 0,
+              promptChars: fullMsg.length,
+              outputChars: msg.length,
+            }),
+            onPerf,
+          );
+          return {
+            message: msg,
+            suggested_units: mdOut.stagedPlan.candidateUnits.map((u) => ({
+              text: u.text,
+              kind: u.kind,
+              observe_only: u.observe_only,
+              told: u.told,
+              rests_on: u.rests_on,
+            })),
+            rep_fix: repFix,
+            ...(mdOut.stagedPlan.prereqLinks.length > 0 ? { prereq_links: mdOut.stagedPlan.prereqLinks } : {}),
+            ...(mdOut.stagedPlan.habitsObserved[0] ? { habit_observed: mdOut.stagedPlan.habitsObserved[0].habit_text } : {}),
+          };
+        }
+      }
+
       let raw = "";
       if (this.drillWorker) {
         const out = await this.askJsonWithTrace({
@@ -2821,6 +3500,78 @@ export class FastJudge {
     let workerKind: PerfWorker = this.agyWorker ? (this.acpClient && !this.acpClient.isUnsupported ? "acp" : "agy") : "openrouter";
     this.activeForegroundCalls++;
     try {
+      if (!input.repContext && this.canUseRawMarkdownMode(input.agentContext, Boolean(this.agyWorker))) {
+        const ctxWithText: JudgeAgentContext = {
+          ...input.agentContext!,
+          learnerText: input.reply?.trim() || input.initial,
+        };
+        let mdOut: { message: string; stagedPlan: StagedTurnPlan; trace?: AgyTurnTrace; ttftProseMs?: number; proseMs?: number; worker: PerfWorker };
+        if (this.agyWorker) {
+          mdOut = await this.askMarkdownWithTrace({
+            fallbackWorker: this.agyWorker,
+            fallbackWorkerName: "agy",
+            modelId: this.exploreSlug,
+            systemPrompt: EXPLORE_HOT_MD_SYSTEM,
+            userPrompt: fullUser,
+            deltaPrompt: input.turns.length > 0 ? deltaUser : undefined,
+            sessionKey: input.sessionKey,
+            expectedPriorTurns: input.turns.length > 0 ? expectedPriorTurns : undefined,
+            agentContext: ctxWithText,
+            sketchDataUrl: input.sketchDataUrl,
+            signal,
+            onText,
+            onStatus: callbacks?.onStatus,
+            onTextReset: callbacks?.onTextReset,
+          });
+        } else {
+          const r = await this.askOpenRouterMarkdownWithTools({
+            model: this.exploreModel,
+            effort: this.llmEffort,
+            temperature: 0.2,
+            maxTokens: 1800,
+            systemPrompt: EXPLORE_HOT_MD_SYSTEM,
+            userContent,
+            agentContext: ctxWithText,
+            signal,
+            onText,
+            onStatus: callbacks?.onStatus,
+            onTextReset: callbacks?.onTextReset,
+          });
+          mdOut = { ...r, worker: "openrouter" };
+        }
+        agyTrace = mdOut.trace;
+        ttftProseMs = mdOut.ttftProseMs;
+        proseMs = mdOut.proseMs;
+        tailJsonMs = 0;
+        workerKind = mdOut.worker;
+        const msg = mdOut.message.trim();
+        if (msg) {
+          this.emitPerf(
+            this.buildPerf(t0, "explore", this.exploreModel, workerKind, true, {
+              trace: agyTrace,
+              ttftProseMs,
+              proseMs,
+              tailJsonMs: 0,
+              promptChars: fullUser.length,
+              outputChars: msg.length,
+            }),
+            onPerf,
+          );
+          return {
+            message: msg,
+            suggested_units: mdOut.stagedPlan.candidateUnits.map((u) => ({
+              text: u.text,
+              kind: u.kind,
+              observe_only: u.observe_only,
+              told: u.told,
+              rests_on: u.rests_on,
+            })),
+            ...(mdOut.stagedPlan.prereqLinks.length > 0 ? { prereq_links: mdOut.stagedPlan.prereqLinks } : {}),
+            ...(mdOut.stagedPlan.habitsObserved[0] ? { habit_observed: mdOut.stagedPlan.habitsObserved[0].habit_text } : {}),
+          };
+        }
+      }
+
       let raw = "";
       if (this.agyWorker) {
         const out = await this.askJsonWithTrace({

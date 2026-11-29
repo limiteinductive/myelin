@@ -2,13 +2,14 @@
 // Guarantees strict tenant isolation: tool callers never supply userId.
 import { randomBytes } from "node:crypto";
 import { uuidv7 } from "@myelin/core";
-import type {
-  AgentPrincipal,
-  AgentProfile,
-  AgentTurnMode,
-  SessionBinding,
-  SessionResource,
-  TurnLease,
+import {
+  emptyStagedTurnPlan,
+  type AgentPrincipal,
+  type AgentProfile,
+  type AgentTurnMode,
+  type SessionBinding,
+  type SessionResource,
+  type TurnLease,
 } from "./contracts.js";
 
 export const DEFAULT_BINDING_TTL_MS = 30 * 60_000;
@@ -25,6 +26,7 @@ export interface LeaseBudgetOptions {
   maxReadCalls?: number | undefined;
   maxWriteCalls?: number | undefined;
   maxOutputBytes?: number | undefined;
+  learnerText?: string | undefined;
   signal?: AbortSignal | undefined;
 }
 
@@ -97,6 +99,8 @@ export class AgentSessionManager {
       remainingReadCalls: opts.maxReadCalls ?? DEFAULT_MAX_READ_CALLS,
       remainingWriteCalls: opts.maxWriteCalls ?? DEFAULT_MAX_WRITE_CALLS,
       remainingOutputBytes: opts.maxOutputBytes ?? DEFAULT_MAX_OUTPUT_BYTES,
+      learnerText: opts.learnerText,
+      stagedPlan: emptyStagedTurnPlan(),
       signal: opts.signal,
     };
     this.leasesByBindingId.set(bindingId, lease);
@@ -162,6 +166,7 @@ export function createExternalTurnLease(
     remainingReadCalls: 12,
     remainingWriteCalls: 6,
     remainingOutputBytes: 32 * 1024,
+    stagedPlan: emptyStagedTurnPlan(),
     signal,
   };
 }
@@ -171,9 +176,26 @@ export function defaultGrantsForProfile(profile: AgentProfile): string[] {
     case "read":
       return ["read:memory", "read:graph", "read:thread", "read:snapshot"];
     case "drill_coach":
-      return ["read:memory", "read:graph", "read:thread", "read:snapshot", "drill:assess", "drill:adjust", "habit:note"];
+      return [
+        "read:memory",
+        "read:graph",
+        "read:thread",
+        "read:snapshot",
+        "drill:assess",
+        "drill:adjust",
+        "graph:link",
+        "habit:note",
+      ];
     case "explore_coach":
-      return ["read:memory", "read:graph", "read:thread", "read:snapshot", "unit:upsert", "graph:link", "habit:note"];
+      return [
+        "read:memory",
+        "read:graph",
+        "read:thread",
+        "read:snapshot",
+        "unit:upsert",
+        "graph:link",
+        "habit:note",
+      ];
     case "external_agent":
       return ["read:memory", "read:graph", "read:thread", "read:snapshot"];
   }

@@ -7,17 +7,30 @@ import type { RwkvInstantEngine } from "../rwkv.js";
 import type { EventStore } from "../store.js";
 import type { Stores } from "../stores.js";
 import {
+  ACTION_TOOL_JSON_SCHEMAS,
+  AdjustRepInputSchema,
   GetLearningSnapshotInputSchema,
   GetUnitGraphInputSchema,
+  LinkPrerequisiteInputSchema,
+  NoteHabitInputSchema,
   READ_TOOL_JSON_SCHEMAS,
   ReadThreadInputSchema,
+  RecordTurnAssessmentInputSchema,
   SearchMemoryInputSchema,
   TOOL_STATUS_LABELS,
+  UpsertUnitInputSchema,
   type AgentPrincipal,
   type AgentProfile,
   type ToolResult,
   type TurnLease,
 } from "./contracts.js";
+import {
+  handleAdjustRep,
+  handleLinkPrerequisite,
+  handleNoteHabit,
+  handleRecordTurnAssessment,
+  handleUpsertUnit,
+} from "./actions.js";
 import {
   handleGetLearningSnapshot,
   handleGetUnitGraph,
@@ -69,6 +82,74 @@ export class MyelinToolRegistry {
     private readonly rwkv?: RwkvInstantEngine | null,
   ) {
     this.registerReadTools();
+    this.registerActionTools();
+  }
+
+  private registerActionTools(): void {
+    this.register({
+      name: "record_turn_assessment",
+      description:
+        "Stage the structured grading & assistance assessment for this active practice turn (CLARIFY, CHECK, HINT, or REVEAL). Required once per practice turn before or alongside your Markdown response.",
+      profiles: ["drill_coach"],
+      requiredGrant: "drill:assess",
+      isWrite: true,
+      statusLabel: TOOL_STATUS_LABELS.record_turn_assessment!,
+      inputSchema: ACTION_TOOL_JSON_SCHEMAS.record_turn_assessment,
+      schema: RecordTurnAssessmentInputSchema,
+      handler: (ctx, input) => handleRecordTurnAssessment(ctx, input),
+    });
+
+    this.register({
+      name: "adjust_rep",
+      description:
+        "Stage a typed self-healing adjustment when the learner identifies a flawed prompt, awkward unit wording, or unfair post-rep grade.",
+      profiles: ["drill_coach"],
+      requiredGrant: "drill:adjust",
+      isWrite: true,
+      statusLabel: TOOL_STATUS_LABELS.adjust_rep!,
+      inputSchema: ACTION_TOOL_JSON_SCHEMAS.adjust_rep,
+      schema: AdjustRepInputSchema,
+      handler: (ctx, input) => handleAdjustRep(ctx, input),
+    });
+
+    this.register({
+      name: "upsert_unit",
+      description:
+        "Stage a candidate atomic knowledge unit discovered during exploration (defaults to candidate consolidation).",
+      profiles: ["explore_coach", "external_agent"],
+      requiredGrant: "unit:upsert",
+      isWrite: true,
+      statusLabel: TOOL_STATUS_LABELS.upsert_unit!,
+      inputSchema: ACTION_TOOL_JSON_SCHEMAS.upsert_unit,
+      schema: UpsertUnitInputSchema,
+      handler: (ctx, input) => handleUpsertUnit(ctx, input),
+    });
+
+    this.register({
+      name: "link_prerequisite",
+      description:
+        "Stage a validated prerequisite edge (unit_id rests_on prerequisite_id) after verifying both active units and transitive cycle safety.",
+      profiles: ["drill_coach", "explore_coach", "external_agent"],
+      requiredGrant: "graph:link",
+      isWrite: true,
+      statusLabel: TOOL_STATUS_LABELS.link_prerequisite!,
+      inputSchema: ACTION_TOOL_JSON_SCHEMAS.link_prerequisite,
+      schema: LinkPrerequisiteInputSchema,
+      handler: (ctx, input) => handleLinkPrerequisite(ctx, input),
+    });
+
+    this.register({
+      name: "note_habit",
+      description:
+        "Stage an observation of an active observe-only thinking move (habit) proven by a verbatim quote from the learner's latest message.",
+      profiles: ["drill_coach", "explore_coach", "external_agent"],
+      requiredGrant: "habit:note",
+      isWrite: true,
+      statusLabel: TOOL_STATUS_LABELS.note_habit!,
+      inputSchema: ACTION_TOOL_JSON_SCHEMAS.note_habit,
+      schema: NoteHabitInputSchema,
+      handler: (ctx, input) => handleNoteHabit(ctx, input),
+    });
   }
 
   private registerReadTools(): void {

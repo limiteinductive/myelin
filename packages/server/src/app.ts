@@ -13,6 +13,7 @@ import {
   makeEvent,
   marksOf,
   PhotoCard,
+  reachesPrerequisite,
   resolveUnit,
   runLeft,
   uuidv7,
@@ -231,7 +232,14 @@ export function buildSituationalContextPacket(args: {
   const sections: string[] = [];
 
   const mem = (args.learnerMemory ?? "").trim();
-  const habits = (args.activeHabits ?? []).filter(Boolean).slice(0, 5);
+  const stateHabits = Object.values(state.units)
+    .filter((u) => u.status === "active" && u.observe_only)
+    .slice(0, 5)
+    .map((h) => `[habit:${h.id}] ${h.text}`);
+  const habits =
+    stateHabits.length > 0
+      ? stateHabits
+      : (args.activeHabits ?? []).filter(Boolean).slice(0, 5);
   if (mem || habits.length > 0) {
     const profileLines: string[] = [];
     if (mem) profileLines.push(mem.length > 1400 ? `${mem.slice(0, 1400).trimEnd()}…` : mem);
@@ -471,6 +479,33 @@ export function createApp({ registry, stores, webRoot, tutors, sandbox, keys, fi
   const learnerMemoryOf = (store: ReturnType<Stores["get"]>): string | undefined => {
     const content = store.getAgentMemory("learner")?.content.trim();
     return content || undefined;
+  };
+
+  /** Appends cycle-safe `unit.linked` events staged via `link_prerequisite` inside an active transaction. */
+  const appendStagedPrereqLinks = (
+    store: ReturnType<Stores["get"]>,
+    links: { unit_id: string; prerequisite_id: string }[] | undefined,
+    baseNow: number,
+  ): void => {
+    if (!links || links.length === 0) return;
+    let offset = 20;
+    const eventsToAppend: unknown[] = [];
+    for (const l of links) {
+      const target = resolveUnit(store.state, l.unit_id);
+      const prereq = resolveUnit(store.state, l.prerequisite_id);
+      if (!target || target.status !== "active" || target.observe_only) continue;
+      if (!prereq || prereq.status !== "active" || prereq.observe_only || prereq.id === target.id) continue;
+      if (target.rests_on.includes(prereq.id)) continue;
+      if (reachesPrerequisite(store.state, prereq.id, target.id)) continue;
+      eventsToAppend.push(
+        makeEvent(
+          "unit.linked",
+          { unit_id: target.id, rests_on: [...target.rests_on, prereq.id] },
+          { id: uuidv7(baseNow + offset++), device_id: DRILL_DEVICE, ts: baseNow + offset },
+        ),
+      );
+    }
+    if (eventsToAppend.length > 0) store.append(eventsToAppend);
   };
 
   const countMeaningfulEventsSince = (store: ReturnType<Stores["get"]>, afterSeq: number): number => {
@@ -2759,6 +2794,9 @@ export function createApp({ registry, stores, webRoot, tutors, sandbox, keys, fi
             ),
           ]);
         }
+        if (!res.failed && res.prereq_links?.length) {
+          appendStagedPrereqLinks(store, res.prereq_links, fixNow);
+        }
 
         // Persist post-rep follow-up durably onto `drill_attempts.post_turns_json` (never touching practice turns or assistance_count).
         if (!isStandaloneExploration && postAttemptId && !res.failed && store.getAttempt(postAttemptId)) {
@@ -4098,6 +4136,9 @@ export function createApp({ registry, stores, webRoot, tutors, sandbox, keys, fi
           }
           if (eventsToAppend.length > 0) store.append(eventsToAppend);
         }
+        if (!verdict.failed && verdict.prereq_links?.length) {
+          appendStagedPrereqLinks(store, verdict.prereq_links, now);
+        }
 
         const prevCheckTurns = latestAtCheck?.turns?.filter((t) => !t.failed) ?? [];
         const nextAssistanceCheck =
@@ -4728,6 +4769,9 @@ export function createApp({ registry, stores, webRoot, tutors, sandbox, keys, fi
             }
           }
           if (eventsToAppend.length > 0) store.append(eventsToAppend);
+        }
+        if (!verdict.failed && verdict.prereq_links?.length) {
+          appendStagedPrereqLinks(store, verdict.prereq_links, now);
         }
 
         const prevStoredTurns =

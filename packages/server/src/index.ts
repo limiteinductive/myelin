@@ -18,6 +18,7 @@ export * from "./learning/memory-index.js";
 export * from "./agent/contracts.js";
 export * from "./agent/context.js";
 export * from "./agent/reads.js";
+export * from "./agent/actions.js";
 export * from "./agent/registry.js";
 export * from "./mcp/auth.js";
 export * from "./mcp/server.js";

@@ -535,6 +535,7 @@ export function exploreDrill(
   },
   signal?: AbortSignal,
   onDelta?: (text: string) => void,
+  onStatus?: (label: string | null) => void,
 ): Promise<ExploreResponse> {
   return reqStream<ExploreResponse>(
     "/api/drill/explore",
@@ -545,6 +546,7 @@ export function exploreDrill(
       signal,
     },
     onDelta,
+    onStatus,
   );
 }
 
@@ -708,6 +710,7 @@ export function checkDrill(
   },
   signal?: AbortSignal,
   onDelta?: (text: string) => void,
+  onStatus?: (label: string | null) => void,
 ): Promise<CheckDrillResponse> {
   return reqStream<CheckDrillResponse>(
     "/api/drill/check",
@@ -718,6 +721,7 @@ export function checkDrill(
       signal,
     },
     onDelta,
+    onStatus,
   );
 }
 
@@ -757,6 +761,7 @@ export function askDrillFollowUp(
   },
   signal?: AbortSignal,
   onDelta?: (text: string) => void,
+  onStatus?: (label: string | null) => void,
 ): Promise<CheckDrillResponse> {
   return reqStream<CheckDrillResponse>(
     "/api/drill/followup",
@@ -767,6 +772,7 @@ export function askDrillFollowUp(
       signal,
     },
     onDelta,
+    onStatus,
   );
 }
 
@@ -945,6 +951,7 @@ export function respondFrontier(
   },
   signal?: AbortSignal,
   onDelta?: (text: string) => void,
+  onStatus?: (label: string | null) => void,
 ): Promise<ExploreResponse> {
   return reqStream<ExploreResponse>(
     `/api/frontiers/${encodeURIComponent(frontierId)}/respond`,
@@ -955,5 +962,6 @@ export function respondFrontier(
       signal,
     },
     onDelta,
+    onStatus,
   );
 }

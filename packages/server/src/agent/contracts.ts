@@ -47,6 +47,65 @@ export interface SessionBinding {
   expiresAt: number;
 }
 
+export interface StagedAnnotation {
+  quote: string;
+  note: string;
+  kind: "slip" | "question" | "move";
+}
+
+export interface StagedTurnAssessment {
+  closed: boolean;
+  demonstrated: boolean;
+  help_given: "none" | "nudge" | "step" | "solution";
+  quality: "fluent" | "solid" | "hesitant" | null;
+  annotations: StagedAnnotation[];
+}
+
+export interface StagedRepAdjustment {
+  reworded_unit?: string | null;
+  improved_prompt?: string | null;
+  recommended_grade?: "again" | "hard" | "good" | "easy" | null;
+  reasons: string[];
+}
+
+export interface StagedUnitCandidate {
+  text: string;
+  kind: string;
+  topic: string | null;
+  rests_on: string[];
+  observe_only: boolean;
+  told: boolean;
+  commit_mode: "candidate" | "direct";
+}
+
+export interface StagedPrereqLink {
+  unit_id: string;
+  prerequisite_id: string;
+}
+
+export interface StagedHabitNote {
+  habit_id: string;
+  habit_text: string;
+  quote: string;
+  note: string | null;
+}
+
+export interface StagedTurnPlan {
+  assessment?: StagedTurnAssessment | undefined;
+  repAdjustment?: StagedRepAdjustment | undefined;
+  candidateUnits: StagedUnitCandidate[];
+  prereqLinks: StagedPrereqLink[];
+  habitsObserved: StagedHabitNote[];
+}
+
+export function emptyStagedTurnPlan(): StagedTurnPlan {
+  return {
+    candidateUnits: [],
+    prereqLinks: [],
+    habitsObserved: [],
+  };
+}
+
 export interface TurnLease {
   turnId: string;
   bindingId: string;
@@ -56,6 +115,10 @@ export interface TurnLease {
   remainingReadCalls: number;
   remainingWriteCalls: number;
   remainingOutputBytes: number;
+  /** Exact text of the learner's latest turn for verbatim quote/annotation verification. */
+  learnerText?: string | undefined;
+  /** Turn-local staged action plan committed atomically only after turn completion & validation. */
+  stagedPlan: StagedTurnPlan;
   signal?: AbortSignal | undefined;
 }
 
@@ -116,6 +179,165 @@ export const GetLearningSnapshotInputSchema = z
   })
   .strict();
 export type GetLearningSnapshotInput = z.infer<typeof GetLearningSnapshotInputSchema>;
+
+// --- Canonical 5 Staged Typed Action Tool Zod Schemas (Phase 3, strict) ---
+
+export const RecordTurnAssessmentInputSchema = z
+  .object({
+    closed: z.boolean(),
+    demonstrated: z.boolean(),
+    help_given: z.enum(["none", "nudge", "step", "solution"]),
+    quality: z.enum(["fluent", "solid", "hesitant"]).nullable().optional(),
+    annotations: z
+      .array(
+        z
+          .object({
+            quote: z.string().trim().min(1).max(240),
+            note: z.string().trim().min(1).max(220),
+            kind: z.enum(["slip", "question", "move"]),
+          })
+          .strict(),
+      )
+      .max(2)
+      .optional(),
+  })
+  .strict();
+export type RecordTurnAssessmentInput = z.infer<typeof RecordTurnAssessmentInputSchema>;
+
+export const AdjustRepInputSchema = z
+  .object({
+    kind: z.enum(["future_prompt", "unit_wording", "outcome"]),
+    improved_prompt: z.string().trim().min(4).max(600).optional(),
+    reworded_unit: z.string().trim().min(4).max(400).optional(),
+    recommended_grade: z.enum(["again", "hard", "good", "easy"]).optional(),
+    reason: z.string().trim().min(2).max(240),
+  })
+  .strict();
+export type AdjustRepInput = z.infer<typeof AdjustRepInputSchema>;
+
+export const UpsertUnitInputSchema = z
+  .object({
+    text: z.string().trim().min(6).max(400),
+    kind: z.string().trim().min(1).max(40).optional(),
+    topic: z.string().trim().min(1).max(80).nullable().optional(),
+    rests_on: z.array(z.string().trim().min(1).max(128)).max(6).optional(),
+    observe_only: z.boolean().optional(),
+    told: z.boolean().optional(),
+    commit_mode: z.enum(["candidate", "direct"]).optional(),
+  })
+  .strict();
+export type UpsertUnitInput = z.infer<typeof UpsertUnitInputSchema>;
+
+export const LinkPrerequisiteInputSchema = z
+  .object({
+    unit_id: z.string().trim().min(1).max(128),
+    prerequisite_id: z.string().trim().min(1).max(128),
+  })
+  .strict();
+export type LinkPrerequisiteInput = z.infer<typeof LinkPrerequisiteInputSchema>;
+
+export const NoteHabitInputSchema = z
+  .object({
+    habit_id: z.string().trim().min(1).max(128),
+    quote: z.string().trim().min(1).max(240),
+    note: z.string().trim().min(1).max(220).optional(),
+  })
+  .strict();
+export type NoteHabitInput = z.infer<typeof NoteHabitInputSchema>;
+
+export const ACTION_TOOL_JSON_SCHEMAS = {
+  record_turn_assessment: {
+    type: "object",
+    additionalProperties: false,
+    required: ["closed", "demonstrated", "help_given"],
+    properties: {
+      closed: { type: "boolean", description: "True if this turn closes the practice rep (passed or revealed)." },
+      demonstrated: { type: "boolean", description: "True ONLY if the learner genuinely demonstrated the expected crux." },
+      help_given: {
+        type: "string",
+        enum: ["none", "nudge", "step", "solution"],
+        description: "Amount of substantive assistance given in your reply.",
+      },
+      quality: {
+        type: ["string", "null"],
+        enum: ["fluent", "solid", "hesitant", null],
+        description: "Fluency of the learner's unaided production when demonstrated=true; null otherwise.",
+      },
+      annotations: {
+        type: "array",
+        maxItems: 2,
+        description: "0-2 optional inline pins with quote copied verbatim from the learner's latest message.",
+        items: {
+          type: "object",
+          additionalProperties: false,
+          required: ["quote", "note", "kind"],
+          properties: {
+            quote: { type: "string", minLength: 1, maxLength: 240 },
+            note: { type: "string", minLength: 1, maxLength: 220 },
+            kind: { type: "string", enum: ["slip", "question", "move"] },
+          },
+        },
+      },
+    },
+  },
+  adjust_rep: {
+    type: "object",
+    additionalProperties: false,
+    required: ["kind", "reason"],
+    properties: {
+      kind: {
+        type: "string",
+        enum: ["future_prompt", "unit_wording", "outcome"],
+        description: "Which aspect of the rep to adjust based on learner feedback.",
+      },
+      improved_prompt: { type: "string", minLength: 4, maxLength: 600, description: "Replacement prompt for next review (when kind='future_prompt')." },
+      reworded_unit: { type: "string", minLength: 4, maxLength: 400, description: "Cleaner unit wording on the map (when kind='unit_wording')." },
+      recommended_grade: {
+        type: "string",
+        enum: ["again", "hard", "good", "easy"],
+        description: "Corrected grade (when kind='outcome', POST_REP only).",
+      },
+      reason: { type: "string", minLength: 2, maxLength: 240, description: "Short reason for the adjustment." },
+    },
+  },
+  upsert_unit: {
+    type: "object",
+    additionalProperties: false,
+    required: ["text"],
+    properties: {
+      text: { type: "string", minLength: 6, maxLength: 400, description: "Atomic, testable knowledge unit statement." },
+      kind: { type: "string", minLength: 1, maxLength: 40, description: "Unit kind (e.g. 'move', 'fact', 'definition', 'result')." },
+      topic: { type: ["string", "null"], minLength: 1, maxLength: 80 },
+      rests_on: { type: "array", items: { type: "string", minLength: 1, maxLength: 128 }, maxItems: 6 },
+      observe_only: { type: "boolean", description: "True only for a thinking move / habit." },
+      told: { type: "boolean" },
+      commit_mode: {
+        type: "string",
+        enum: ["candidate", "direct"],
+        description: "Defaults to 'candidate' (staged for settle/consolidation).",
+      },
+    },
+  },
+  link_prerequisite: {
+    type: "object",
+    additionalProperties: false,
+    required: ["unit_id", "prerequisite_id"],
+    properties: {
+      unit_id: { type: "string", minLength: 1, maxLength: 128, description: "Dependent unit ID." },
+      prerequisite_id: { type: "string", minLength: 1, maxLength: 128, description: "Prerequisite unit ID it rests on." },
+    },
+  },
+  note_habit: {
+    type: "object",
+    additionalProperties: false,
+    required: ["habit_id", "quote"],
+    properties: {
+      habit_id: { type: "string", minLength: 1, maxLength: 128, description: "Exact ID of an active observe-only thinking move." },
+      quote: { type: "string", minLength: 1, maxLength: 240, description: "Verbatim substring from the learner's latest turn proving the move." },
+      note: { type: "string", minLength: 1, maxLength: 220 },
+    },
+  },
+} as const;
 
 // Strict JSON Schemas (additionalProperties: false) shared verbatim by MCP & OpenRouter.
 export const READ_TOOL_JSON_SCHEMAS = {

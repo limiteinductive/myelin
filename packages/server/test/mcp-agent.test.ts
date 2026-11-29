@@ -194,9 +194,13 @@ describe("PR 1B: Canonical 4-tool MyelinMcp, tenant isolation, ACP tool-boundary
     expect(listRes.status).toBe(200);
     const listBody = (await listRes.json()) as { result: { tools: { name: string }[] } };
     expect(listBody.result.tools.map((t) => t.name).sort()).toEqual([
+      "adjust_rep",
       "get_learning_snapshot",
       "get_unit_graph",
+      "link_prerequisite",
+      "note_habit",
       "read_thread",
+      "record_turn_assessment",
       "search_memory",
     ]);
 

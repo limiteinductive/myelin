@@ -47,6 +47,8 @@ export interface Beat {
   added?: AddedUnit[];
   pending?: boolean;
   pendingId?: string;
+  /** Transient tool-activity status shown while pending (e.g. "Searching past notes…"). */
+  statusLabel?: string;
   failed?: boolean;
 }
 
