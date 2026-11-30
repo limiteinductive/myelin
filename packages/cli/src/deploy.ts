@@ -7,22 +7,30 @@ import { existsSync } from "node:fs";
 import { isIP } from "node:net";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { keyEnvFor } from "@myelin/server";
-import { modelSpec, providerOf } from "./commands.js";
 
 export const CONTAINER = "myelin";
 export const IMAGE = "myelin:latest";
 export const VOLUME = "myelin-data";
 
 /** What goes to the host: the source, never data, keys, dependencies or built files. */
-export const CONTEXT = ["Dockerfile", ".dockerignore", "package.json", "package-lock.json", "tsconfig.base.json", "packages", "design", "prompts", "deploy"];
+export const CONTEXT = ["Dockerfile", ".dockerignore", "package.json", "package-lock.json", "tsconfig.base.json", "packages", "design", "deploy"];
 export const EXCLUDE = ["node_modules", "dist", "*.tsbuildinfo", ".env", ".env.*", "*.sqlite", "*.sqlite-*", ".DS_Store"];
 
 /** Settings that mean the same on the host. Paths such as MYELIN_DATA do not. */
-const FORWARD = ["MYELIN_MODEL", "MYELIN_TRIAGE_MODEL", "MYELIN_OBSERVE_PAUSE_MS", "MYELIN_RUN_TIMEOUT_MS", "MYELIN_RUN_MEMORY_MB"];
+const FORWARD = [
+  "MYELIN_JUDGE_MODEL",
+  "MYELIN_JUDGE_EFFORT",
+  "MYELIN_DRILL_MODEL",
+  "MYELIN_CLARIFY_MODEL",
+  "MYELIN_EXPLORE_MODEL",
+  "MYELIN_PROMPT_MODEL",
+  "MYELIN_SIDECAR_MODEL",
+  "MYELIN_TIDY_MODEL",
+  "MYELIN_RAW_MARKDOWN",
+];
 
-/** The capabilities the container keeps. The entrypoint gives up NET_ADMIN and SETPCAP once the sandbox's firewall rule is in. */
-export const CAPS = ["CHOWN", "DAC_OVERRIDE", "FOWNER", "SETUID", "SETGID", "KILL", "NET_BIND_SERVICE", "NET_ADMIN", "SETPCAP"];
+/** The capabilities the container keeps (ports 80/443 for Caddy and data directory setup). */
+export const CAPS = ["CHOWN", "DAC_OVERRIDE", "FOWNER", "SETUID", "SETGID", "KILL", "NET_BIND_SERVICE"];
 
 export function repoRoot(): string {
   return fileURLToPath(new URL("../../..", import.meta.url));
@@ -55,15 +63,13 @@ export function deployEnv(env: NodeJS.ProcessEnv, opts: { domain: string; name?:
   ];
   if (opts.name) vars.push(["MYELIN_NAME", opts.name]);
   for (const k of FORWARD) if (env[k]) vars.push([k, env[k]!]);
-  const main = keyEnvFor(providerOf(modelSpec(env)));
-  const triage = env.MYELIN_TRIAGE_MODEL ? keyEnvFor(providerOf(env.MYELIN_TRIAGE_MODEL)) : main;
-  const keys = [...new Set([main, triage])].filter((k) => env[k]);
+  const keys = env.OPENROUTER_API_KEY ? ["OPENROUTER_API_KEY"] : [];
   for (const k of keys) vars.push([k, env[k]!]);
   for (const [k, v] of vars) if (/[\r\n]/.test(v)) throw new Error(`${k} holds a line break`);
-  return { text: vars.map(([k, v]) => `${k}=${v}\n`).join(""), keys, missing: env[main] ? null : main };
+  return { text: vars.map(([k, v]) => `${k}=${v}\n`).join(""), keys, missing: keys.length ? null : "OPENROUTER_API_KEY" };
 }
 
-/** `docker run` for the app: the volume, HTTPS ports, and a container the sandbox cannot write to outside /tmp. */
+/** `docker run` for the app: the volume, HTTPS ports, and a read-only container outside /tmp. */
 export function runCommand(): string {
   const args = [
     "docker", "run", "-d", "--name", CONTAINER, "--restart", "unless-stopped", "--init",
@@ -137,7 +143,7 @@ export async function deploy(opts: DeployOptions): Promise<{ url: string; link: 
   const version = await ssh("docker version --format '{{.Server.Version}}'");
   if (version.code !== 0) throw new Error(`Docker is not running on ${opts.host}, or this user cannot use it:\n${version.out.trim()}`);
   log(`Deploying to ${opts.host} (Docker ${version.out.trim()}), to be served at ${url}.`);
-  log(keys.length ? `The tutor runs on ${keys.join(" and ")} from here for you.` : `${missing} is not set here, so every learner, you too, brings their own key.`);
+  log(keys.length ? `Model calls run on ${keys.join(" and ")} from here.` : `${missing} is not set here; set it in .env if not using a local CLI model.`);
 
   await must("Writing the settings", ssh(`umask 077 && mkdir -p "$HOME/.myelin" && cat > "$HOME/.myelin/env"`, { stdin: text }));
 
@@ -173,7 +179,7 @@ export async function deploy(opts: DeployOptions): Promise<{ url: string; link: 
     const lines = r.out.split("\n");
     link = lines.findLast((l) => l.startsWith("Sign in on this device"))?.replace(/^.*?: /, "") ?? null;
     if (link) {
-      for (const l of lines) if (/^(The tutor is|You run on|.* is not set, so|Made the first user)/.test(l)) log(l);
+      for (const l of lines) if (/^(\[myelin\] models:|Made the first user)/.test(l)) log(l);
       break;
     }
     if (!lines[0]?.startsWith("true") || Date.now() > startBy) {

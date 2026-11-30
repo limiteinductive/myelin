@@ -41,11 +41,8 @@ const HELP = `myelin <command>
 
 invite and metrics take --on <ssh-host> to run on a deployed server.
 
-The data directory defaults to $MYELIN_DATA or ~/.myelin/data. The tutor needs a model key:
-GEMINI_API_KEY for the default model, MYELIN_MODEL (provider/model) for another. Both may go in .env.
-MYELIN_TRIAGE_MODEL picks a cheaper model for the page observer, and MYELIN_OBSERVE_PAUSE_MS how long
-a pause in editing (15000 by default) comes before it looks. Code on pages runs with MYELIN_PYTHON
-(python3 by default) for at most MYELIN_RUN_TIMEOUT_MS (30000 by default).`;
+The data directory defaults to $MYELIN_DATA or ~/.myelin/data. Configure either local
+Antigravity CLI (MYELIN_JUDGE_MODEL=agy/...) or OPENROUTER_API_KEY in .env.`;
 
 async function main(argv: string[]): Promise<number> {
   loadEnv();
@@ -100,7 +97,6 @@ async function main(argv: string[]): Promise<number> {
       const r = invite(name, { data: values.data, url: values.url });
       console.log(r.created ? `Made a user, ${r.user.name}.` : `${r.user.name} already exists. This link signs in one more device.`);
       console.log(`One-time sign-in link (valid for 7 days): ${r.link}`);
-      if (r.bringsKey) console.log(`When they sign in, Myelin asks for their own ${r.bringsKey} API key. Their tutor runs on it.`);
       return 0;
     }
     case "import": {

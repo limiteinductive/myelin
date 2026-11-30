@@ -5,10 +5,9 @@ import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { sandboxFromEnv } from "../src/commands.js";
 import { deploy, deployEnv, domainFor, onHost, q, runCommand } from "../src/deploy.js";
 
-const KEY = "AIza-test-only-0123456789";
+const KEY = "sk-or-test-only-0123456789";
 
 describe("deploy settings", () => {
   it("serves at the host's name unless told a domain, and refuses a bare name or address", () => {
@@ -19,38 +18,32 @@ describe("deploy settings", () => {
     expect(() => domainFor("root@203.0.113.7")).toThrow(/--domain/);
   });
 
-  it("sends where it is served, the settings that mean the same there, and the host's keys", () => {
-    const env = { GEMINI_API_KEY: KEY, MYELIN_DATA: "/Users/me/data", MYELIN_OBSERVE_PAUSE_MS: "9000", TZ: "Europe/Berlin", DEEPSEEK_API_KEY: "ds-0123456789" };
+  it("sends where it is served, the settings that mean the same there, and OPENROUTER_API_KEY", () => {
+    const env = { OPENROUTER_API_KEY: KEY, MYELIN_DATA: "/Users/me/data", MYELIN_JUDGE_MODEL: "google/gemini-4-neon", TZ: "Europe/Berlin", DEEPSEEK_API_KEY: "ds-0123456789" };
     const r = deployEnv(env, { domain: "myelin.example.com", name: "ben" });
     expect(r.text).toContain("MYELIN_URL=https://myelin.example.com\n");
     expect(r.text).toContain("MYELIN_DOMAIN=myelin.example.com\n");
     expect(r.text).toContain("MYELIN_NAME=ben\n");
     expect(r.text).toContain("TZ=Europe/Berlin\n");
-    expect(r.text).toContain("MYELIN_OBSERVE_PAUSE_MS=9000\n");
-    expect(r.text).toContain(`GEMINI_API_KEY=${KEY}\n`);
+    expect(r.text).toContain("MYELIN_JUDGE_MODEL=google/gemini-4-neon\n");
+    expect(r.text).toContain(`OPENROUTER_API_KEY=${KEY}\n`);
     expect(r.text).not.toContain("MYELIN_DATA");
-    // A key for a provider no model uses stays here.
+    // Unrelated local keys stay here.
     expect(r.text).not.toContain("DEEPSEEK");
-    expect(r).toMatchObject({ keys: ["GEMINI_API_KEY"], missing: null });
+    expect(r).toMatchObject({ keys: ["OPENROUTER_API_KEY"], missing: null });
 
-    const tri = deployEnv({ ...env, MYELIN_TRIAGE_MODEL: "deepseek/deepseek-flash" }, { domain: "d.example.com" });
-    expect(tri.keys).toEqual(["GEMINI_API_KEY", "DEEPSEEK_API_KEY"]);
-    expect(deployEnv({}, { domain: "d.example.com" }).missing).toBe("GEMINI_API_KEY");
-    expect(() => deployEnv({ GEMINI_API_KEY: "a\nB=c" }, { domain: "d.example.com" })).toThrow(/line break/);
+    expect(deployEnv({}, { domain: "d.example.com" }).missing).toBe("OPENROUTER_API_KEY");
+    expect(() => deployEnv({ OPENROUTER_API_KEY: "a\nB=c" }, { domain: "d.example.com" })).toThrow(/line break/);
   });
 
-  it("starts a container the sandbox cannot write to outside /tmp, with the data on a volume", () => {
+  it("starts a read-only container with the data on a volume", () => {
     const cmd = runCommand();
     for (const part of ["--read-only", "--cap-drop ALL", "--security-opt no-new-privileges", "-v myelin-data:/data", "-p 443:443", "--restart unless-stopped", "noexec"]) {
       expect(cmd).toContain(part);
     }
+    expect(cmd).not.toContain("NET_ADMIN");
     expect(cmd).toContain(`--env-file "$HOME/.myelin/env" myelin:latest`);
     expect(q("it's")).toBe(`'it'\\''s'`);
-  });
-
-  it("runs page code as the container's sandbox user when the environment names one", () => {
-    expect(sandboxFromEnv({}).user).toBeUndefined();
-    expect(sandboxFromEnv({ MYELIN_SANDBOX_UID: "10001", MYELIN_SANDBOX_GID: "10002", MYELIN_RUN_MEMORY_MB: "2048" })).toMatchObject({ user: { uid: 10001, gid: 10002 }, memoryMb: 2048 });
   });
 });
 
@@ -96,8 +89,7 @@ process.stdin.on("end", () => {
 
   const LOGS = [
     "true",
-    "The tutor is google/gemini-4-neon.",
-    "You run on GEMINI_API_KEY. Each friend brings their own Gemini key.",
+    "[myelin] models: drill=google/gemini-4-neon",
     "Made the first user, ben.",
     "Myelin is running at http://127.0.0.1:4317",
     "Sign in on this device (the link works once): https://myelin.example.com/login/tok123",
@@ -111,7 +103,7 @@ process.stdin.on("end", () => {
     const r = await deploy({
       host: "ben@myelin.example.com",
       name: "ben",
-      env: { GEMINI_API_KEY: KEY },
+      env: { OPENROUTER_API_KEY: KEY },
       ssh,
       quiet: true,
       log: (s) => said.push(s),
@@ -131,22 +123,22 @@ process.stdin.on("end", () => {
     for (const c of all) expect(c.argv.slice(0, 3)).toEqual(["-o", "ConnectTimeout=20", "ben@myelin.example.com"]);
 
     // The key goes on stdin, into the settings file, and nowhere else.
-    expect(readFileSync(all[1]!.stdin, "utf8")).toContain(`GEMINI_API_KEY=${KEY}\n`);
+    expect(readFileSync(all[1]!.stdin, "utf8")).toContain(`OPENROUTER_API_KEY=${KEY}\n`);
     expect(JSON.stringify(all.map((c) => c.argv))).not.toContain(KEY);
     expect(said.join("\n")).not.toContain(KEY);
     expect(said).toContain("Made the first user, ben.");
 
     // The source, without dependencies, built files, data or local settings.
     const files = execFileSync("tar", ["-tzf", all[2]!.stdin], { encoding: "utf8" }).split("\n");
-    for (const f of ["Dockerfile", "deploy/entrypoint.sh", "deploy/Caddyfile", "packages/cli/src/deploy.ts", "prompts/tutor.md", "package-lock.json"]) {
+    for (const f of ["Dockerfile", "deploy/entrypoint.sh", "deploy/Caddyfile", "packages/cli/src/deploy.ts", "package-lock.json"]) {
       expect(files).toContain(f);
     }
     expect(files.some((f) => /node_modules|\/dist\/|(^|\/)\.env|\.sqlite|^data\//.test(f))).toBe(false);
   });
 
   it("shows the server's last words when it does not start", async () => {
-    fake("false\nmyelin: could not cut the sandbox off from the network with iptables\n");
-    await expect(deploy({ host: "box", domain: "myelin.example.com", env: {}, ssh, quiet: true, log: () => {}, pollMs: 10 })).rejects.toThrow(/did not start[\s\S]*could not cut the sandbox off/);
+    fake("false\nmyelin: a server stopped; the container stops too\n");
+    await expect(deploy({ host: "box", domain: "myelin.example.com", env: {}, ssh, quiet: true, log: () => {}, pollMs: 10 })).rejects.toThrow(/did not start[\s\S]*a server stopped/);
   });
 
   it("runs invite in the container on the host", async () => {

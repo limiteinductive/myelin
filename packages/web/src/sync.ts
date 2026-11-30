@@ -72,7 +72,7 @@ export class Sync {
     }
     if (this.source) return;
     // EventSource reconnects by itself and sends Last-Event-ID, so the server resumes after the last seq.
-    const es = new EventSource(`/api/stream?after=${this.head}&passive=1`);
+    const es = new EventSource(`/api/stream?after=${this.head}`);
     this.source = es;
     es.addEventListener("event", (m) => {
       const e = JSON.parse((m as MessageEvent<string>).data) as Ev;

@@ -7,12 +7,10 @@ import { serveStatic } from "@hono/node-server/serve-static";
 import {
   activeMs,
   addMark,
-  codeBlocks,
   currentRun,
   EventError,
   makeEvent,
   marksOf,
-  PhotoCard,
   reachesPrerequisite,
   resolveUnit,
   runLeft,
@@ -29,7 +27,6 @@ import { Hono, type Context } from "hono";
 import { bodyLimit } from "hono/body-limit";
 import { deleteCookie, getCookie, setCookie } from "hono/cookie";
 import { streamSSE } from "hono/streaming";
-import { FileError, type Files } from "./files.js";
 import { FrontierStore, type Frontier } from "./frontiers.js";
 import { FastJudge, PROMPT_POLICY_VERSION, type ClarifyHelpLevel, type JudgeStreamCallbacks } from "./judge.js";
 import {
@@ -56,7 +53,6 @@ import {
   type RepModality,
   type RwkvUnitScore,
 } from "./rwkv.js";
-import type { Sandbox } from "./sandbox.js";
 import {
   ConflictError,
   StaleError,
@@ -70,8 +66,6 @@ import {
   type StoredMcqChoice,
 } from "./store.js";
 import type { Stores } from "./stores.js";
-import { KeyRejected, type ModelKeys } from "./tutor/keys.js";
-import type { Draft, Tutors } from "./tutor/tutor.js";
 
 export const COOKIE = "myelin_device";
 const COOKIE_MAX_AGE = 400 * 24 * 3600; // the longest browsers allow
@@ -354,14 +348,6 @@ export interface AppOptions {
   stores: Stores;
   /** The built web app. Without it the server answers the API only. */
   webRoot?: string | undefined;
-  /** The tutor. Without it the thread is the learner's alone. */
-  tutors?: Tutors | undefined;
-  /** Runs the code on pages. Without it Run page is refused. */
-  sandbox?: Sandbox | undefined;
-  /** Whose model key each tutor uses. With it a friend is asked for their own key. */
-  keys?: ModelKeys | undefined;
-  /** Where photos are kept. Without it a photo is refused. */
-  files?: Files | undefined;
   /** Local RWKV-Instant memory engine (sm72e25). Falls back to FSRS when absent. */
   rwkv?: RwkvInstantEngine | null | undefined;
   /** Live LLM judge & coach for micro-production reps, explorations, and Dreaming. */
@@ -374,15 +360,13 @@ export interface AppOptions {
   toolRegistry?: MyelinToolRegistry | undefined;
 }
 
-/** The device recorded on a page.ran event: the server ran the code. */
-export const SANDBOX_DEVICE = "server:sandbox";
 /** The device recorded on fast drill probes and learner-created units. */
 export const DRILL_DEVICE = "server:drill";
 
 type Session = { user: User; device: Device };
 type Env = { Variables: { session: Session } };
 
-/** Event types a device may append. Everything else is written by the server's tutor. */
+/** Event types a device may append. Everything else is written by the server. */
 export function clientMayWrite(e: { type?: unknown; payload?: unknown }): boolean {
   const p = (e.payload ?? {}) as Record<string, unknown>;
   switch (e.type) {
@@ -391,7 +375,6 @@ export function clientMayWrite(e: { type?: unknown; payload?: unknown }): boolea
     case "unit.reworded":
       return p.by === "learner";
     case "page.created":
-      // Only the tutor opens a page for a probe.
       return p.probe === undefined || p.probe === null;
     case "page.edited":
     case "activity.signal":
@@ -401,23 +384,9 @@ export function clientMayWrite(e: { type?: unknown; payload?: unknown }): boolea
   }
 }
 
-/** Why a learner's message names a photo the server cannot show, or null if every photo is kept. */
-export function missingPhoto(e: { type?: unknown; payload?: unknown }, kept: (id: string, mime: PhotoCard["mime"]) => boolean): string | null {
-  if (e.type !== "message.added") return null;
-  const cards = (e.payload as { cards?: unknown } | null)?.cards;
-  if (!Array.isArray(cards)) return null;
-  for (const card of cards) {
-    if ((card as { kind?: unknown } | null)?.kind !== "photo") continue;
-    const p = PhotoCard.safeParse(card);
-    // A malformed card is refused by the event schema with its own reason.
-    if (p.success && !kept(p.data.file, p.data.mime)) return "send the photo before the message that shows it";
-  }
-  return null;
-}
-
 const isHttps = (c: Context) => (c.req.header("x-forwarded-proto") ?? new URL(c.req.url).protocol.replace(":", "")) === "https";
 
-export function createApp({ registry, stores, webRoot, tutors, sandbox, keys, files, rwkv, judge = new FastJudge(), perf, dataDir, toolRegistry }: AppOptions): Hono<Env> {
+export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJudge(), perf, dataDir, toolRegistry }: AppOptions): Hono<Env> {
   const app = new Hono<Env>();
   const mcpRegistry = toolRegistry ?? new MyelinToolRegistry(stores, rwkv);
   const externalMcpAuth = createExternalMcpAuthenticator(registry);
@@ -732,8 +701,6 @@ export function createApp({ registry, stores, webRoot, tutors, sandbox, keys, fi
     t.unref?.();
     idleDreamTimers.set(userId, t);
   }
-  // The provider whose key the learner must paste before the tutor answers, or null.
-  const needsKey = (userId: string) => (tutors && keys ? keys.needed(userId) : null);
 
   app.use("*", async (c, next) => {
     await next();
@@ -769,7 +736,7 @@ export function createApp({ registry, stores, webRoot, tutors, sandbox, keys, fi
     try {
       const { user, device, deviceToken } = registry.redeemLink(token, c.req.header("user-agent") ?? null);
       setCookie(c, COOKIE, deviceToken, { httpOnly: true, sameSite: "Strict", secure: isHttps(c), path: "/", maxAge: COOKIE_MAX_AGE });
-      return c.json({ user: { id: user.id, name: user.name }, device_id: device.id, needs_key: needsKey(user.id) });
+      return c.json({ user: { id: user.id, name: user.name }, device_id: device.id });
     } catch (e) {
       if (e instanceof RegistryError) return c.json({ error: "That link has already been used or is not valid." }, 401);
       throw e;
@@ -792,7 +759,7 @@ export function createApp({ registry, stores, webRoot, tutors, sandbox, keys, fi
     const { user, device } = c.get("session");
     const store = stores.get(user.id);
     store.catchUp();
-    return c.json({ user: { id: user.id, name: user.name }, device_id: device.id, head: store.head, needs_key: needsKey(user.id) });
+    return c.json({ user: { id: user.id, name: user.name }, device_id: device.id, head: store.head });
   });
 
   // External MCP agent credential management (scoped strictly to the signed-in learner).
@@ -820,23 +787,6 @@ export function createApp({ registry, stores, webRoot, tutors, sandbox, keys, fi
     return c.json({ ok: true });
   });
 
-  // A friend's own model key, pasted once. It is checked with the provider, kept on the server and
-  // never sent back.
-  app.post("/api/key", async (c) => {
-    const { user } = c.get("session");
-    if (!tutors || !keys) return c.json({ error: "this server has no tutor" }, 404);
-    const body = (await c.req.json().catch(() => null)) as { key?: unknown } | null;
-    if (typeof body?.key !== "string") return c.json({ error: "send {key: \"...\"}" }, 400);
-    try {
-      await keys.set(user.id, body.key);
-    } catch (e) {
-      if (e instanceof KeyRejected) return c.json({ error: e.message }, 400);
-      throw e;
-    }
-    tutors.get(user.id).opened();
-    return c.json({ needs_key: null });
-  });
-
   app.get("/api/events", (c) => {
     const { user } = c.get("session");
     const after = Math.max(0, Number(c.req.query("after") ?? 0) || 0);
@@ -856,8 +806,6 @@ export function createApp({ registry, stores, webRoot, tutors, sandbox, keys, fi
       const ev = e as { device_id?: unknown; type?: unknown };
       if (ev.device_id !== device.id) return c.json({ error: `event ${i}: device_id must be this device` }, 400);
       if (!clientMayWrite(ev)) return c.json({ error: `event ${i}: a device may not append ${String(ev.type)}` }, 403);
-      const missing = missingPhoto(e as { type?: unknown; payload?: unknown }, (id, mime) => files?.has(user.id, id, mime) ?? false);
-      if (missing) return c.json({ error: `event ${i}: ${missing}` }, 400);
     }
     try {
       return c.json({ results: stores.get(user.id).append(events) });
@@ -869,62 +817,6 @@ export function createApp({ registry, stores, webRoot, tutors, sandbox, keys, fi
     }
   });
 
-  // A photo of the learner's work. It is kept first, then named by hash in the message that sends it.
-  app.post("/api/files", async (c) => {
-    if (!files) return c.json({ error: "Photos are not kept on this server." }, 501);
-    const { user } = c.get("session");
-    const body = (await c.req.json().catch(() => null)) as { mime?: unknown; data?: unknown } | null;
-    if (typeof body?.mime !== "string" || typeof body.data !== "string") return c.json({ error: 'send {mime: "image/jpeg", data: "<base64>"}' }, 400);
-    try {
-      return c.json(files.put(user.id, Buffer.from(body.data, "base64"), body.mime));
-    } catch (e) {
-      if (e instanceof FileError) return c.json({ error: e.message }, 400);
-      throw e;
-    }
-  });
-
-  // Only the learner who sent a file can fetch it. Its bytes never change, so it is cached for good.
-  app.get("/api/files/:id", (c) => {
-    const { user } = c.get("session");
-    const f = files?.get(user.id, c.req.param("id"));
-    if (!f) return c.json({ error: "no such file" }, 404);
-    return c.body(new Uint8Array(f.bytes), 200, {
-      "content-type": f.mime,
-      "cache-control": "private, max-age=31536000, immutable",
-      "content-security-policy": "default-src 'none'",
-      "x-content-type-options": "nosniff",
-    });
-  });
-
-  // Run page: every code block on the page as it is now, top to bottom, in a fresh interpreter. The
-  // result is a page.ran event, so every open device shows the output.
-  const running = new Map<string, Promise<{ seq: number }>>();
-  app.post("/api/pages/:id/run", async (c) => {
-    if (!sandbox) return c.json({ error: "Code does not run on this server." }, 501);
-    const { user } = c.get("session");
-    const store = stores.get(user.id);
-    store.catchUp();
-    const page = store.state.pages[c.req.param("id")];
-    if (!page) return c.json({ error: "no such page" }, 404);
-    const key = `${user.id}:${page.id}`;
-    // Pressing Run page again while a run is in flight waits for that run.
-    let run = running.get(key);
-    if (!run) {
-      const rev = page.rev;
-      const blocks = codeBlocks(page);
-      run = sandbox
-        .run(blocks)
-        .then((r) => {
-          const ts = Date.now();
-          const e = makeEvent("page.ran", { page_id: page.id, rev, blocks: r.blocks, timed_out: r.timed_out, duration_ms: r.duration_ms }, { id: uuidv7(ts), device_id: SANDBOX_DEVICE, ts });
-          return { seq: store.append([e])[0]!.seq };
-        })
-        .finally(() => running.delete(key));
-      running.set(key, run);
-    }
-    return c.json(await run);
-  });
-
   // Every event after `after` (or Last-Event-ID), then each new one as it is appended.
   // The SSE id is the event's seq, so a reconnecting EventSource resumes where it stopped.
   app.get("/api/stream", (c) => {
@@ -933,12 +825,8 @@ export function createApp({ registry, stores, webRoot, tutors, sandbox, keys, fi
     const after = Math.max(0, Number(c.req.header("last-event-id") ?? c.req.query("after") ?? 0) || 0);
     c.header("Cache-Control", "no-cache, no-transform");
     c.header("X-Accel-Buffering", "no");
-    const tutor = tutors?.get(user.id);
     return streamSSE(c, async (stream) => {
-      // Stored events, and the tutor's reply while it is being written. A draft is never stored;
-      // the finished reply arrives as an ordinary message.added with the draft's id.
-      type Item = { kind: "event"; e: Appended } | { kind: "draft"; d: Draft };
-      const queue: Item[] = [];
+      const queue: Appended[] = [];
       let wake: (() => void) | null = null;
       const nudge = () => {
         wake?.();
@@ -947,13 +835,11 @@ export function createApp({ registry, stores, webRoot, tutors, sandbox, keys, fi
       // Subscribe and read the backlog in the same tick, so nothing appended in between is missed.
       store.catchUp();
       const unsubscribe = store.subscribe((fresh) => {
-        for (const e of fresh) queue.push({ kind: "event", e });
+        for (const e of fresh) queue.push(e);
         nudge();
       });
-      let undraft = () => {};
       stream.onAbort(() => {
         unsubscribe();
-        undraft();
         nudge();
       });
       let last = after;
@@ -966,28 +852,10 @@ export function createApp({ registry, stores, webRoot, tutors, sandbox, keys, fi
         backlog = backlog.length === PAGE ? store.read(last, PAGE) : [];
       }
       await stream.writeSSE({ event: "ready", data: JSON.stringify({ head: last }) });
-      if (tutor && !stream.aborted) {
-        const pushDraft = (d: Draft) => {
-          // A slow reader gets the latest text, not every delta.
-          const prev = queue.at(-1);
-          if (prev?.kind === "draft" && prev.d.id === d.id && !prev.d.done) queue[queue.length - 1] = { kind: "draft", d };
-          else queue.push({ kind: "draft", d });
-          nudge();
-        };
-        undraft = tutor.onDraft(pushDraft);
-        if (tutor.draft) pushDraft({ ...tutor.draft });
-        // The tutor's first words wait for the learner's key; passive v2 clock connections never auto-greet.
-        if (!needsKey(user.id) && c.req.query("passive") !== "1") tutor.opened();
-      }
       try {
         while (!stream.aborted) {
           while (queue.length > 0 && !stream.aborted) {
-            const item = queue.shift()!;
-            if (item.kind === "draft") {
-              await stream.writeSSE({ event: "tutor", data: JSON.stringify(item.d) });
-              continue;
-            }
-            const e = item.e;
+            const e = queue.shift()!;
             if (e.seq <= last) continue;
             await stream.writeSSE({ id: String(e.seq), event: "event", data: JSON.stringify(e) });
             last = e.seq;
@@ -1004,12 +872,11 @@ export function createApp({ registry, stores, webRoot, tutors, sandbox, keys, fi
         }
       } finally {
         unsubscribe();
-        undraft();
       }
     });
   });
 
-  // --- Fast Micro-Production Drill (RWKV-Instant + ExerciseV2 Coach) & Map ---
+  // --- Fast Micro-Production Drill (RWKV-Instant + ExerciseV2 Coach) ---
 
   const schedulerName = (fallback: string) => rwkv ? `${rwkv.name}+fsrs85` : fallback;
 
@@ -5386,56 +5253,6 @@ export function createApp({ registry, stores, webRoot, tutors, sandbox, keys, fi
     const after = scoreAll(store.state, store.scheduler, now + 1, store.listUnitDueOverrides());
     scheduleIdleDream(user.id, store);
     return c.json({ ok: true, grade, next_in_ms: after.scores.get(body.unit_id)?.next_in_ms ?? null });
-  });
-
-  app.get("/api/map", (c) => {
-    const { user } = c.get("session");
-    const store = stores.get(user.id);
-    store.catchUp();
-    const state = store.state;
-    const now = Date.now();
-    const { scheduler, scores } = scoreAll(state, store.scheduler, now, store.listUnitDueOverrides());
-
-    const units = Object.values(state.units)
-      .filter((u) => u.status === "active" && !u.observe_only)
-      .map((u) => {
-        const s = scores.get(u.id);
-        const trend = latencyTrend(state, u);
-        return {
-          id: u.id,
-          text: u.text,
-          kind: u.kind,
-          topic: u.topic,
-          status: u.status,
-          rests_on: u.rests_on,
-          told: u.told,
-          rebuilt_once: u.rebuilt_once,
-          p_imm: s?.p_imm ?? 0,
-          reviews: s?.reviews ?? 0,
-          next_in_ms: s?.next_in_ms ?? null,
-          first_latency_ms: trend.first_ms,
-          last_latency_ms: trend.prev_ms,
-          found_at: u.found_at,
-        };
-      });
-
-    const habits = activeHabits(state).map((h) => ({
-      id: h.id,
-      text: h.text,
-      kind: h.kind,
-      topic: h.topic,
-      present: h.observations.present,
-      missing: h.observations.missing,
-      found_at: h.found_at,
-    }));
-
-    const pages = Object.values(state.pages)
-      .map((p) => ({ id: p.id, title: p.title, created_at: p.created_at, edited_at: p.edited_at, rev: p.rev }))
-      .sort((a, b) => b.edited_at - a.edited_at);
-
-    const goals = Object.values(state.goals).filter((g) => g.active);
-
-    return c.json({ scheduler, units, habits, pages, goals });
   });
 
   // --- Agent Memory (learner.md) & Offline Dreaming ---

@@ -8,10 +8,17 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
-import { resolveAgyBinary } from "./tutor/agy.js";
+
+/** Resolves `agy` on PATH or `~/.local/bin/agy`. */
+export function resolveAgyBinary(preferred?: string): string {
+  if (preferred) return preferred;
+  const local = join(homedir(), ".local", "bin", "agy");
+  if (existsSync(local)) return local;
+  return "agy";
+}
 
 export interface AgyTurnTrace {
   transport?: "acp" | "stream-json" | undefined;

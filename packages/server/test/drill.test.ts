@@ -139,14 +139,15 @@ describe("v2 drill and map API", () => {
     });
     expect(overRes.status).toBe(200);
 
-    // Map reflects both the unit (with review count) and the Thinking Move (present: 1)
-    const mapRes = await app.request("/api/map", { headers: authed() });
-    expect(mapRes.status).toBe(200);
-    const mapData = (await mapRes.json()) as { units: { id: string; reviews: number }[]; habits: { text: string; present: number }[] };
-    expect(mapData.units.find((u) => u.id === unit_id)?.reviews).toBe(1);
-    expect(mapData.habits.find((h) => h.text === "Verify on a boundary case")?.present).toBe(1);
+    // Queue & state reflect both the unit (with review count) and the Thinking Move (present: 1)
+    const queueMid = (await (await app.request("/api/drill/queue", { headers: authed() })).json()) as {
+      items: { unit_id: string; reviews: number }[];
+    };
+    expect(queueMid.items.find((u) => u.unit_id === unit_id)?.reviews).toBe(1);
+    const habitUnit = Object.values(stores.get(user.id).state.units).find((u) => u.observe_only && u.text === "Verify on a boundary case");
+    expect(habitUnit?.observations.present).toBe(1);
 
-    // Removing a unit retires it and hides it from queue & map
+    // Removing a unit retires it and hides it from queue & active state
     const rmRes = await app.request(`/api/units/${encodeURIComponent(unit_id)}/remove`, {
       method: "POST",
       headers: authed({ "content-type": "application/json" }),
@@ -156,9 +157,7 @@ describe("v2 drill and map API", () => {
 
     const queueAfter = (await (await app.request("/api/drill/queue", { headers: authed() })).json()) as { items: { unit_id: string }[] };
     expect(queueAfter.items.some((u) => u.unit_id === unit_id)).toBe(false);
-
-    const mapAfter = (await (await app.request("/api/map", { headers: authed() })).json()) as { units: { id: string }[] };
-    expect(mapAfter.units.some((u) => u.id === unit_id)).toBe(false);
+    expect(stores.get(user.id).state.units[unit_id]?.status).toBe("retired");
   });
 
   it("auto-adds missing prerequisites, links rests_on, and ranks weak foundations ahead of compound units", async () => {
@@ -235,10 +234,7 @@ describe("v2 drill and map API", () => {
       },
     ]);
 
-    const mapData = (await (await app.request("/api/map", { headers: authed() })).json()) as {
-      units: { id: string; rests_on: string[] }[];
-    };
-    expect(mapData.units.find((u) => u.id === compId)?.rests_on).toContain(prereqId);
+    expect(stores.get(user.id).state.units[compId]?.rests_on).toContain(prereqId);
 
     // DAG-aware queue ranks the weak prerequisite BEFORE the compound unit even though compound was created earlier
     const queueData = (await (await app.request("/api/drill/queue", { headers: authed() })).json()) as {
@@ -433,10 +429,10 @@ describe("v2 drill and map API", () => {
     const d2 = (await r2.json()) as { message: string; added_units: { unit_id: string; text: string }[] };
     expect(d2.added_units).toHaveLength(1);
 
-    const mapData = (await (await app.request("/api/map", { headers: authed() })).json()) as {
-      units: { id: string }[];
+    const queueAfterAdd = (await (await app.request("/api/drill/queue", { headers: authed() })).json()) as {
+      items: { unit_id: string }[];
     };
-    expect(mapData.units.some((u) => u.id === d2.added_units[0]!.unit_id)).toBe(true);
+    expect(queueAfterAdd.items.some((u) => u.unit_id === d2.added_units[0]!.unit_id)).toBe(true);
 
     // Delete briefing cleans it up
     const delRes = await app.request(`/api/frontiers/${frontier.id}`, {

@@ -35,7 +35,7 @@ import {
 import type { InternalMcpServer } from "./mcp/server.js";
 import { PerfLog, type PerfOp, type PerfRecord, type PerfWorker } from "./perf.js";
 import type { RepModality } from "./rwkv.js";
-import { resolveAgyBinary } from "./tutor/agy.js";
+import { resolveAgyBinary } from "./agy-acp.js";
 
 export type { AgyTurnTrace, AttemptState, ExerciseV2, RepModality, ServerTurnDecision };
 export { AgyAcpClient };

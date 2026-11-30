@@ -21,7 +21,7 @@ describe("PR 2: myelin token CLI & myelin mcp stdio bridge", () => {
 
   it("bridges stdio MCP JSON-RPC cleanly to live /mcp using a 0600 token file with zero stray stdout", async () => {
     dir = mkdtempSync(join(tmpdir(), "myelin-cli-mcp-"));
-    const srv = await startServer({ port: 0, host: "127.0.0.1", dataDir: dir, sandbox: false });
+    const srv = await startServer({ port: 0, host: "127.0.0.1", dataDir: dir });
     closeSrv = srv.close;
 
     const user = srv.registry.createUser("ben");

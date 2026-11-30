@@ -4,7 +4,7 @@ import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { ACTIVITIES, importStudyMode, metrics, type Metrics } from "@myelin/core";
-import { hostModel, keyEnvFor, ModelKeys, providerName, readPerfRecords, Registry, Stores, startServer, summarizePerf, type AgentTokenRecord, type RunningServer, type SandboxOptions, type TutorOptions, type User } from "@myelin/server";
+import { readPerfRecords, Registry, Stores, startServer, summarizePerf, type AgentTokenRecord, type RunningServer, type User } from "@myelin/server";
 
 export const DEFAULT_PORT = 4317;
 
@@ -23,73 +23,6 @@ export function loadEnv(): void {
   for (const p of new Set(paths)) if (existsSync(p)) process.loadEnvFile(p);
 }
 
-export function promptPath(): string {
-  return process.env.MYELIN_PROMPT ?? fileURLToPath(new URL("../../../prompts/tutor.md", import.meta.url));
-}
-
-export const modelSpec = (env: NodeJS.ProcessEnv = process.env) => env.MYELIN_MODEL || "google/gemini-4-neon";
-export const providerOf = (spec: string) => spec.split("/")[0] ?? "";
-
-/**
- * The tutor and whose key it runs on. The first user runs on the host's key, if it is set; everyone
- * else brings their own. Never logs a key.
- */
-export async function tutorFromEnv(dir: string, registry: Registry, log: (s: string) => void): Promise<{ tutor: TutorOptions; keys?: ModelKeys | undefined }> {
-  const spec = modelSpec();
-  const provider = providerOf(spec);
-  const agentDir = join(dir, "pi");
-  const triage = process.env.MYELIN_TRIAGE_MODEL;
-  const pause = Number(process.env.MYELIN_OBSERVE_PAUSE_MS);
-
-  // Local Antigravity CLI backend: MYELIN_MODEL=agy or MYELIN_MODEL=agy/<model-slug>
-  if (provider === "agy") {
-    const model = spec.includes("/") ? spec.slice(spec.indexOf("/") + 1).trim() || undefined : undefined;
-    let triageModel: TutorOptions["triageModel"];
-    if (triage && providerOf(triage) !== "agy") {
-      const tKey = process.env[keyEnvFor(providerOf(triage))];
-      if (tKey) triageModel = await hostModel({ spec: triage, apiKey: tKey, agentDir });
-    }
-    log(`The tutor is Antigravity CLI (agy${model ? `, model ${model}` : ", default model"})${triageModel ? `, with ${triage} for triage` : ""}.`);
-    const tutor: TutorOptions = {
-      systemPrompt: readFileSync(promptPath(), "utf8"),
-      agy: { binary: process.env.MYELIN_AGY_BIN || undefined, model, effort: process.env.MYELIN_AGY_EFFORT || undefined },
-      triageModel,
-      agentDir,
-      timeZone: process.env.TZ || undefined,
-    };
-    if (pause > 0) tutor.observePauseMs = pause;
-    return { tutor, keys: undefined };
-  }
-
-  const keyName = keyEnvFor(provider);
-  const hostKey = process.env[keyName] || undefined;
-  const keys = await ModelKeys.create({
-    registry,
-    agentDir,
-    spec,
-    hostKey,
-    triage: triage ? { spec: triage, hostKey: process.env[keyEnvFor(providerOf(triage))] || undefined } : undefined,
-  });
-  log(`The tutor is ${spec}${triage && triage !== spec ? `, with ${triage} for triage when there is a key for it` : ""}.`);
-  const name = providerName(provider);
-  log(hostKey ? `You run on ${keyName}. Each friend brings their own ${name} key.` : `${keyName} is not set, so every learner, you too, brings their own ${name} key.`);
-  const tutor: TutorOptions = { systemPrompt: readFileSync(promptPath(), "utf8"), model: keys.model, triageModel: keys.triage, agentDir, timeZone: process.env.TZ || undefined };
-  if (pause > 0) tutor.observePauseMs = pause;
-  return { tutor, keys };
-}
-
-/** The sandbox as the environment sets it. In the container, runs go to a user of their own. */
-export function sandboxFromEnv(env: NodeJS.ProcessEnv = process.env): SandboxOptions {
-  const num = (v: string | undefined) => (v && Number(v) > 0 ? Number(v) : undefined);
-  const uid = num(env.MYELIN_SANDBOX_UID);
-  return {
-    python: env.MYELIN_PYTHON || undefined,
-    timeoutMs: num(env.MYELIN_RUN_TIMEOUT_MS),
-    memoryMb: num(env.MYELIN_RUN_MEMORY_MB),
-    user: uid === undefined ? undefined : { uid, gid: num(env.MYELIN_SANDBOX_GID) ?? uid },
-  };
-}
-
 const linkFor = (base: string, token: string) => `${base.replace(/\/$/, "")}/login/${token}`;
 
 /** Runs the server. On a fresh data directory it makes the first user. Prints a sign-in link for the first user. */
@@ -99,23 +32,12 @@ export async function up(opts: {
   data?: string;
   name?: string;
   log?: (s: string) => void;
-  /** false turns the tutor off; by default it runs on keys from the environment and from friends. */
-  tutor?: TutorOptions | false;
 }): Promise<RunningServer & { link: string }> {
   const log = opts.log ?? console.log;
   const root = webRoot();
   const dir = dataDir(opts.data);
   const registry = new Registry(dir);
-  let tutor: TutorOptions | undefined;
-  let keys: ModelKeys | undefined;
-  try {
-    if (opts.tutor !== false) ({ tutor, keys } = opts.tutor ? { tutor: opts.tutor, keys: undefined } : await tutorFromEnv(dir, registry, log));
-  } catch (e) {
-    registry.close();
-    throw e;
-  }
-  const sandbox = sandboxFromEnv();
-  const srv = await startServer({ port: opts.port ?? DEFAULT_PORT, host: opts.host ?? "127.0.0.1", dataDir: dir, webRoot: root, tutor, keys, registry, sandbox });
+  const srv = await startServer({ port: opts.port ?? DEFAULT_PORT, host: opts.host ?? "127.0.0.1", dataDir: dir, webRoot: root, registry });
   let owner = srv.registry.users()[0];
   if (!owner) {
     owner = srv.registry.createUser(opts.name ?? "me");
@@ -129,21 +51,15 @@ export async function up(opts: {
   return { ...srv, link };
 }
 
-/**
- * Makes a user, or a new device link for an existing one. Says which provider's key they will be
- * asked for when they sign in, if any.
- */
-export function invite(name: string, opts: { data?: string; url?: string }): { user: User; created: boolean; link: string; bringsKey: string | null } {
+/** Makes a user, or a new device link for an existing one. */
+export function invite(name: string, opts: { data?: string; url?: string }): { user: User; created: boolean; link: string } {
   const registry = new Registry(dataDir(opts.data));
   try {
     let user = registry.userByName(name.trim());
     const created = !user;
     user ??= registry.createUser(name);
     const base = opts.url ?? process.env.MYELIN_URL ?? `http://localhost:${DEFAULT_PORT}`;
-    const provider = providerOf(modelSpec());
-    const owner = registry.users()[0]?.id === user.id;
-    const hasKey = provider === "agy" || registry.modelKey(user.id, provider) !== undefined || (owner && !!process.env[keyEnvFor(provider)]);
-    return { user, created, link: linkFor(base, registry.issueLink(user.id)), bringsKey: hasKey ? null : providerName(provider) };
+    return { user, created, link: linkFor(base, registry.issueLink(user.id)) };
   } finally {
     registry.close();
   }
