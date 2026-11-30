@@ -1691,4 +1691,267 @@ describe("ExerciseV2 contract & server-owned turn decision engine (Slices 1-3)",
     );
     expect(res.suggested_units[0]!.rests_on).toEqual(["u_1"]);
   });
+
+  it("enforces Phase 2 attempt lifecycle: server-issued production attempts, receipt-before-revision replay, sketch hashing, idempotent gate continuation, and no production leak on settled gates", async () => {
+    const dir = tempDir();
+    const reg = new Registry(join(dir, "registry.sqlite"));
+    const stores = new Stores(join(dir, "users"));
+    const user = reg.createUser("phase2");
+    const store = stores.get(user.id);
+    const now = Date.now();
+    const unitId = uuidv7(now - 5000);
+    store.append([
+      makeEvent(
+        "unit.found",
+        {
+          unit_id: unitId,
+          text: "RMSNorm omits mean centering so it needs one reduction instead of two.",
+          kind: "mechanism",
+          topic: "Normalization",
+          rests_on: [],
+          origin: "need",
+          told: false,
+          observe_only: false,
+          message_id: null,
+        },
+        { id: uuidv7(now - 5000), device_id: "test", ts: now - 5000 },
+      ),
+    ]);
+
+    let judgeTurnCalls = 0;
+    const mockFetch: typeof fetch = async (_url, init) => {
+      const bodyStr = String(init?.body ?? "");
+      if (bodyStr.includes("required") && bodyStr.includes("requests")) {
+        return new Response(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  content: JSON.stringify({
+                    setup: "Comparing RMSNorm and LayerNorm kernels.",
+                    requests: [{ id: "main", text: "Why does RMSNorm need fewer reductions than LayerNorm?", deliverable: "causal_explanation" }],
+                    required: [{ id: "no_mean", requestId: "main", unitId, accepts: "RMSNorm drops mean subtraction so it avoids the mean reduction." }],
+                    starter: null,
+                  }),
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      judgeTurnCalls++;
+      return new Response(
+        JSON.stringify({
+          choices: [
+            {
+              message: {
+                content: JSON.stringify({
+                  ok: true,
+                  grade: "good",
+                  message: "Exactly right—dropping mean subtraction removes the first reduction.",
+                  observations: [{ criterion_id: "no_mean", judgment: "met", quote: "drops mean subtraction" }],
+                }),
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    };
+
+    const judge = new FastJudge({ apiKey: "test-key", fetchFn: mockFetch });
+    const app = createApp({ registry: reg, stores, judge });
+    const tok = reg.issueLink(user.id);
+    const loginRes = await app.fetch(
+      new Request("http://localhost/api/login", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ token: tok }),
+      }),
+    );
+    const cookie = loginRes.headers.get("set-cookie")!.split(";")[0]!;
+
+    // 1. POST /api/drill/issue mints a server-issued attempt_id + revision + exercise_id and freezes it on repeat issue
+    const issue1 = (await (
+      await app.fetch(
+        new Request("http://localhost/api/drill/issue", {
+          method: "POST",
+          headers: { "content-type": "application/json", cookie },
+          body: JSON.stringify({ unit_id: unitId }),
+        }),
+      )
+    ).json()) as { rep: { attempt_id: string; revision: number; exercise_id: string; prompt: string } };
+    expect(issue1.rep.attempt_id).toBeTruthy();
+    expect(issue1.rep.revision).toBe(1);
+    expect(issue1.rep.exercise_id).toBeTruthy();
+
+    const issue2 = (await (
+      await app.fetch(
+        new Request("http://localhost/api/drill/issue", {
+          method: "POST",
+          headers: { "content-type": "application/json", cookie },
+          body: JSON.stringify({ unit_id: unitId }),
+        }),
+      )
+    ).json()) as { rep: { attempt_id: string; revision: number; exercise_id: string } };
+    expect(issue2.rep.attempt_id).toBe(issue1.rep.attempt_id);
+    expect(issue2.rep.revision).toBe(issue1.rep.revision);
+    expect(issue2.rep.exercise_id).toBe(issue1.rep.exercise_id);
+
+    // 2. Submit turn via canonical POST /api/drill/attempts/:id/turns with turn_id + expected_revision + sketch
+    const turnId = uuidv7();
+    const sketchA = "data:image/png;base64,AAAA";
+    const sketchB = "data:image/png;base64,BBBB";
+    const turn1Res = await app.fetch(
+      new Request(`http://localhost/api/drill/attempts/${issue1.rep.attempt_id}/turns`, {
+        method: "POST",
+        headers: { "content-type": "application/json", cookie },
+        body: JSON.stringify({
+          turn_id: turnId,
+          expected_revision: issue1.rep.revision,
+          intent: "check",
+          text: "RMSNorm drops mean subtraction so it only does one reduction.",
+          sketch_data_url: sketchA,
+        }),
+      }),
+    );
+    expect(turn1Res.status).toBe(200);
+    const turn1Body = (await turn1Res.json()) as { ok: boolean; revision: number; probe_id: string };
+    expect(turn1Body.ok).toBe(true);
+    expect(turn1Body.revision).toBeGreaterThan(issue1.rep.revision);
+    expect(judgeTurnCalls).toBe(1);
+
+    // 3. Receipt-before-revision: retrying exact same turn_id with OLD expected_revision=1 replays 200 (NOT 409!)
+    const replayRes = await app.fetch(
+      new Request(`http://localhost/api/drill/attempts/${issue1.rep.attempt_id}/turns`, {
+        method: "POST",
+        headers: { "content-type": "application/json", cookie },
+        body: JSON.stringify({
+          turn_id: turnId,
+          expected_revision: issue1.rep.revision,
+          intent: "check",
+          text: "RMSNorm drops mean subtraction so it only does one reduction.",
+          sketch_data_url: sketchA,
+        }),
+      }),
+    );
+    expect(replayRes.status).toBe(200);
+    const replayBody = (await replayRes.json()) as { probe_id: string; revision: number };
+    expect(replayBody.probe_id).toBe(turn1Body.probe_id);
+    expect(judgeTurnCalls).toBe(1);
+
+    // 4. Full action hash includes sketch attachment identity: same turn_id with different sketch -> 409 conflict
+    const conflictRes = await app.fetch(
+      new Request(`http://localhost/api/drill/attempts/${issue1.rep.attempt_id}/turns`, {
+        method: "POST",
+        headers: { "content-type": "application/json", cookie },
+        body: JSON.stringify({
+          turn_id: turnId,
+          expected_revision: issue1.rep.revision,
+          intent: "check",
+          text: "RMSNorm drops mean subtraction so it only does one reduction.",
+          sketch_data_url: sketchB,
+        }),
+      }),
+    );
+    expect(conflictRes.status).toBe(409);
+
+    // 5. Brand-new turn_id with stale expected_revision -> 409 revision mismatch
+    const staleRes = await app.fetch(
+      new Request(`http://localhost/api/drill/attempts/${issue1.rep.attempt_id}/turns`, {
+        method: "POST",
+        headers: { "content-type": "application/json", cookie },
+        body: JSON.stringify({
+          turn_id: uuidv7(),
+          expected_revision: issue1.rep.revision,
+          intent: "check",
+          text: "stale retry",
+        }),
+      }),
+    );
+    expect(staleRes.status).toBe(409);
+    const staleBody = (await staleRes.json()) as { revision: number };
+    expect(staleBody.revision).toBe(turn1Body.revision);
+
+    // 6. Settled preliminary gate detail MUST NOT leak private mcq.production, and continue_to_production is idempotent
+    const gateAttemptId = uuidv7(now + 100);
+    store.upsertAttempt({
+      attempt_id: gateAttemptId,
+      unit_id: unitId,
+      depth: "rebuild",
+      prompt: "Gate question?",
+      first_attempt: "",
+      turns: [],
+      status: "passed",
+      assistance_count: 1,
+      active_ms: 2000,
+      probe_id: uuidv7(now + 101),
+      grade: "again",
+      result: { ok: true, grade: "again" },
+      mcq: {
+        item_id: "mcq_1",
+        version: 1,
+        role: "preliminary",
+        choices: [
+          { id: "c1", source_id: "a", text: "Choice A" },
+          { id: "c2", source_id: "b", text: "Choice B" },
+        ],
+        correct_id: "c1",
+        explanation: "Because A.",
+        why_wrong: { c2: "B is wrong." },
+        selected_choice_id: "c2",
+        outcome: "wrong",
+        phase: "settled",
+        gate_prompt: "Gate question?",
+        production: {
+          depth: "rebuild",
+          prompt: "Secret paired production prompt?",
+          modality: "direct",
+          expected_crux: "SUPER_SECRET_CRUX",
+          exercise: {
+            id: "ex_secret",
+            prompt: "Secret paired production prompt?",
+            expected_crux: "SUPER_SECRET_CRUX",
+          },
+        },
+      },
+      created_at: now + 100,
+      updated_at: now + 100,
+    });
+
+    const detailRes = await app.fetch(
+      new Request(`http://localhost/api/drill/attempts/${gateAttemptId}`, { headers: { cookie } }),
+    );
+    expect(detailRes.status).toBe(200);
+    const detailText = await detailRes.text();
+    expect(detailText).not.toContain("SUPER_SECRET_CRUX");
+    expect(detailText).not.toContain("Secret paired production prompt");
+
+    // Idempotent continue_to_production: two calls produce the exact same Stage 2 attempt_id
+    const cont1 = (await (
+      await app.fetch(
+        new Request(`http://localhost/api/drill/attempts/${gateAttemptId}/turns`, {
+          method: "POST",
+          headers: { "content-type": "application/json", cookie },
+          body: JSON.stringify({ intent: "check", continue_to_production: true }),
+        }),
+      )
+    ).json()) as { attempt_id: string; revision: number };
+    const cont2 = (await (
+      await app.fetch(
+        new Request(`http://localhost/api/drill/attempts/${gateAttemptId}/turns`, {
+          method: "POST",
+          headers: { "content-type": "application/json", cookie },
+          body: JSON.stringify({ intent: "check", continue_to_production: true }),
+        }),
+      )
+    ).json()) as { attempt_id: string; revision: number };
+    expect(cont1.attempt_id).toBeTruthy();
+    expect(cont2.attempt_id).toBe(cont1.attempt_id);
+    expect(cont2.revision).toBe(cont1.revision);
+
+    stores.close();
+    reg.close();
+  });
 });

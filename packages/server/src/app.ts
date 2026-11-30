@@ -30,6 +30,7 @@ import { streamSSE } from "hono/streaming";
 import { FrontierStore, type Frontier } from "./frontiers.js";
 import { FastJudge, PROMPT_POLICY_VERSION, validateMcqSpec, type ClarifyHelpLevel, type JudgeStreamCallbacks } from "./judge.js";
 import {
+  initAttemptState,
   normalizeAttemptState,
   parseStoredExerciseV2,
   renderExercisePrompt,
@@ -60,6 +61,7 @@ import {
   type AgentMemoryRecord,
   type Appended,
   type BriefingRecord,
+  type DrillAttemptRecord,
   type DreamLogRecord,
   type ExplorationRecord,
   type StoredDrillExercise,
@@ -862,7 +864,9 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
       for (let i = 0; i < events.length; i++) {
         const ev = events[i] as { type?: unknown; payload?: { unit_id?: unknown } } | undefined;
         if (ev?.type === "unit.reworded" && typeof ev.payload?.unit_id === "string" && ev.payload.unit_id.trim()) {
-          judge.invalidateUnitCache(ev.payload.unit_id.trim(), user.id);
+          const uid = ev.payload.unit_id.trim();
+          judge.invalidateUnitCache(uid, user.id);
+          stores.get(user.id).abandonUntouchedActiveAttempts(uid);
         }
       }
       return c.json({ results });
@@ -1452,6 +1456,9 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
         (err) => {
           const aborted = Boolean(c.req.raw.signal?.aborted) || (err instanceof Error && err.name === "AbortError");
           finalizePerf(false, aborted, err instanceof Error ? err.message : String(err));
+          if (err instanceof StaleError) {
+            return c.json({ error: err.message, stale: true }, 409);
+          }
           throw err;
         },
       );
@@ -2080,8 +2087,10 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
         const chosenChoice = a.mcq?.selected_choice_id
           ? a.mcq.choices.find((ch) => ch.id === a.mcq!.selected_choice_id)
           : undefined;
+        const activeExerciseId = a.exercise?.id ?? (isStage2 ? a.mcq?.production?.exercise?.id ?? null : null);
         return {
           attempt_id: a.attempt_id,
+          ...(activeExerciseId ? { exercise_id: activeExerciseId } : {}),
           unit_id: a.unit_id,
           depth: a.depth,
           prompt: a.prompt,
@@ -2105,7 +2114,10 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
                     choices: a.mcq.choices.map((ch) => ({ id: ch.id, text: ch.text })),
                   },
                 }
-              : {}),
+              : {
+                  ...(a.exercise?.modality ? { modality: a.exercise.modality as RepModality } : {}),
+                  ...(a.exercise?.starter ? { starter: a.exercise.starter } : {}),
+                }),
           turns: a.turns,
           revision: a.revision ?? 0,
           assistance_count: a.assistance_count,
@@ -2702,6 +2714,7 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
       }
       if (repUnit && willReword && res.rep_fix?.reworded_unit) {
         judge.invalidateUnitCache(repUnit.id, user.id);
+        store.abandonUntouchedActiveAttempts(repUnit.id, fixNow + 4);
       }
       if (repUnit && willImprovePrompt && res.rep_fix?.improved_prompt) {
         const refreshed = store.state.units[repUnit.id] ?? repUnit;
@@ -2719,6 +2732,7 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
           user.id,
           nextModality,
         );
+        store.abandonUntouchedActiveAttempts(repUnit.id, fixNow + 4);
       }
       if (changes.length > 0) {
         rep_fix_applied = {
@@ -2789,20 +2803,25 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
     }, "explore");
   });
 
-  app.get("/api/drill/next", async (c) => {
+  interface DrillIssueParams {
+    requestedId?: string | undefined;
+    excludeId?: string | undefined;
+    sittingId: string | null;
+    sittingSize: number;
+    isCompact: boolean;
+    isManual: boolean;
+    isRetry: boolean;
+    nextIdsParam: string;
+  }
+
+  async function issueDrillRep(c: Context, params: DrillIssueParams) {
     const t0 = Date.now();
     const { user } = c.get("session");
     const store = stores.get(user.id);
     store.catchUp();
     const state = store.state;
     const now = Date.now();
-    const requestedId = c.req.query("unit_id");
-    const excludeId = c.req.query("exclude");
-    const sittingId = (c.req.query("sitting_id") ?? "").trim() || null;
-    const sittingSize = Math.max(0, Number.parseInt(c.req.query("sitting_size") ?? "0", 10) || 0);
-    const isCompact = c.req.query("compact") === "1";
-    const isManual = c.req.query("manual") === "1";
-    const isRetry = c.req.query("retry") === "1";
+    const { requestedId, excludeId, sittingId, sittingSize, isCompact, isManual, isRetry, nextIdsParam } = params;
     const { scheduler, scores } = scoreAll(state, store.scheduler, now, store.listUnitDueOverrides());
     const habits = activeHabits(state).map((h) => ({ id: h.id, text: h.text }));
 
@@ -2846,40 +2865,73 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
     const modality: RepModality = isRetry && rawModality === "faded_skeleton" ? "direct" : rawModality;
     const stats = unitExposureStats(state, picked.id, depth, now);
 
-    // 1. If this unit already has an active issued MCQ (or Stage 2 gate->production) attempt, restore its exact phase.
-    const existingActiveMcq = !isRetry
-      ? store.getActiveAttempts().find((a) => a.unit_id === picked!.id && Boolean(a.mcq))
+    // 1. If this unit already has an active issued attempt:
+    // - Always restore an active MCQ / Stage 2 attempt or any production attempt with learner turns.
+    // - Defer untouched production attempts until after MCQ eligibility so manual/retry previews don't block sitting MCQs.
+    const existingActive = !isRetry
+      ? store.getActiveAttempts().find((a) => a.unit_id === picked!.id)
       : undefined;
-    if (existingActiveMcq?.mcq) {
+    const untouchedProdAttempt =
+      existingActive && !existingActive.mcq && existingActive.turns.length === 0 ? existingActive : undefined;
+    if (existingActive && !untouchedProdAttempt) {
       const trend = latencyTrend(state, picked);
-      if (existingActiveMcq.mcq.phase === "production" && existingActiveMcq.mcq.production) {
-        const prod = existingActiveMcq.mcq.production;
-        const prodExerciseId = existingActiveMcq.exercise?.id ?? prod.exercise?.id ?? null;
-        const chosenChoice = existingActiveMcq.mcq.selected_choice_id
-          ? existingActiveMcq.mcq.choices.find((ch) => ch.id === existingActiveMcq.mcq!.selected_choice_id)
-          : undefined;
+      if (existingActive.mcq) {
+        if (existingActive.mcq.phase === "production" && existingActive.mcq.production) {
+          const prod = existingActive.mcq.production;
+          const prodExerciseId = existingActive.exercise?.id ?? prod.exercise?.id ?? null;
+          const chosenChoice = existingActive.mcq.selected_choice_id
+            ? existingActive.mcq.choices.find((ch) => ch.id === existingActive.mcq!.selected_choice_id)
+            : undefined;
+          return c.json({
+            scheduler,
+            total_units: candidates.length,
+            active_habits: habits,
+            judge_enabled: judge.enabled,
+            rep: {
+              attempt_id: existingActive.attempt_id,
+              revision: existingActive.revision ?? 0,
+              ...(prodExerciseId ? { exercise_id: prodExerciseId } : {}),
+              unit_id: picked.id,
+              text: picked.text,
+              kind: picked.kind,
+              topic: picked.topic,
+              depth: prod.depth,
+              prompt: prod.prompt,
+              modality: prod.modality as RepModality,
+              ...(prod.starter ? { starter: prod.starter } : {}),
+              gate_summary: {
+                prompt: existingActive.mcq.gate_prompt ?? "",
+                chosen_text: chosenChoice?.text ?? "",
+                outcome: existingActive.mcq.outcome ?? "correct",
+                assisted: Boolean(existingActive.mcq.assisted),
+                continued_after_miss: Boolean(existingActive.mcq.gate_continued),
+              },
+              rests_on: restsOn,
+              p_imm: score?.p_imm ?? 0,
+              reviews: score?.reviews ?? 0,
+              prev_latency_ms: trend.prev_ms,
+              first_latency_ms: trend.first_ms,
+            },
+          });
+        }
         return c.json({
           scheduler,
           total_units: candidates.length,
           active_habits: habits,
           judge_enabled: judge.enabled,
           rep: {
-            attempt_id: existingActiveMcq.attempt_id,
-            ...(prodExerciseId ? { exercise_id: prodExerciseId } : {}),
+            attempt_id: existingActive.attempt_id,
+            revision: existingActive.revision ?? 0,
             unit_id: picked.id,
             text: picked.text,
             kind: picked.kind,
             topic: picked.topic,
-            depth: prod.depth,
-            prompt: prod.prompt,
-            modality: prod.modality as RepModality,
-            ...(prod.starter ? { starter: prod.starter } : {}),
-            gate_summary: {
-              prompt: existingActiveMcq.mcq.gate_prompt ?? "",
-              chosen_text: chosenChoice?.text ?? "",
-              outcome: existingActiveMcq.mcq.outcome ?? "correct",
-              assisted: Boolean(existingActiveMcq.mcq.assisted),
-              continued_after_miss: Boolean(existingActiveMcq.mcq.gate_continued),
+            depth: "recall" as Depth,
+            prompt: existingActive.prompt,
+            modality: "mcq" as RepModality,
+            mcq: {
+              role: existingActive.mcq.role ?? "standalone",
+              choices: existingActive.mcq.choices.map((ch) => ({ id: ch.id, text: ch.text })),
             },
             rests_on: restsOn,
             p_imm: score?.p_imm ?? 0,
@@ -2889,24 +2941,29 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
           },
         });
       }
+      // Existing in-progress production attempt — freeze exact exercise, prompt, attempt_id, and stored revision.
+      const resumedExerciseId = existingActive.exercise?.id ?? null;
+      const resumedDepth = (["recall", "rebuild", "explain", "use"].includes(existingActive.depth)
+        ? existingActive.depth
+        : depth) as Depth;
+      const resumedModality = (existingActive.exercise?.modality ?? modality) as RepModality;
       return c.json({
         scheduler,
         total_units: candidates.length,
         active_habits: habits,
         judge_enabled: judge.enabled,
         rep: {
-          attempt_id: existingActiveMcq.attempt_id,
+          attempt_id: existingActive.attempt_id,
+          revision: existingActive.revision ?? 0,
+          ...(resumedExerciseId ? { exercise_id: resumedExerciseId } : {}),
           unit_id: picked.id,
           text: picked.text,
           kind: picked.kind,
           topic: picked.topic,
-          depth: "recall" as Depth,
-          prompt: existingActiveMcq.prompt,
-          modality: "mcq" as RepModality,
-          mcq: {
-            role: existingActiveMcq.mcq.role ?? "standalone",
-            choices: existingActiveMcq.mcq.choices.map((ch) => ({ id: ch.id, text: ch.text })),
-          },
+          depth: resumedDepth,
+          prompt: existingActive.prompt,
+          modality: resumedModality,
+          ...(existingActive.exercise?.starter ? { starter: existingActive.exercise.starter } : {}),
           rests_on: restsOn,
           p_imm: score?.p_imm ?? 0,
           reviews: score?.reviews ?? 0,
@@ -2937,6 +2994,7 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
       });
 
       if (decision.role === "standalone" || decision.role === "preliminary") {
+        const mcqRole: McqRole = decision.role;
         const cachedProdEntry = judge.peekPromptEntry(picked, depth, restsOn, stats.depthExposures, modality, [], user.id);
         let pairedProduction: { prompt: string; depth: Depth; expectedCrux?: string | undefined } | undefined;
         let skipBlockingMcq = false;
@@ -3044,83 +3102,87 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
             if (opId) opaqueWhyWrong[opId] = reason;
           }
           const mcqAttemptId = uuidv7(now);
-          if (
-            opaqueCorrectId &&
-            store.reserveMcqIssuance(sittingId, picked.id, mcqAttemptId, now, decision.role, decision.budgetForRole)
-          ) {
-            let pairedProdExercise: StoredDrillExercise | null = null;
-            if (decision.role === "preliminary" && preloadedProdEntry) {
-              const prodModality = preloadedProdEntry.modality ?? modality;
-              const prodV2: ExerciseV2 =
-                preloadedProdEntry.exercise ??
-                synthesizeLegacyExerciseV2({
-                  id: uuidv7(now + 1),
-                  unitId: picked.id,
-                  unitText: picked.text,
-                  unitKind: picked.kind,
-                  depth,
-                  modality: prodModality,
-                  prompt: preloadedProdEntry.prompt,
-                  expectedCrux: preloadedProdEntry.crux ?? null,
-                  starter: preloadedProdEntry.starter ?? null,
-                });
-              store.saveExercise(prodV2, now);
-              pairedProdExercise = {
-                id: prodV2.id,
-                prompt: preloadedProdEntry.prompt,
-                expected_crux: preloadedProdEntry.crux ?? summarizeExerciseCrux(prodV2),
-                starter: preloadedProdEntry.starter ?? prodV2.public.starter ?? null,
-                modality: prodModality,
-                model: judge.routing.prompt.model,
-                policy_version: PROMPT_POLICY_VERSION,
-                v2: prodV2,
-              };
-            }
-            const storedMcq: StoredMcqAttempt = {
-              item_id: mcqEntry.mcq.item_id,
-              version: mcqEntry.mcq.version,
-              role: decision.role,
-              choices: opaqueChoices,
-              correct_id: opaqueCorrectId,
-              explanation: mcqEntry.mcq.explanation,
-              why_wrong: opaqueWhyWrong,
-              worked_step: mcqEntry.mcq.worked_step ?? null,
-              sitting_id: sittingId,
-              assisted: false,
-              selected_choice_id: null,
-              outcome: null,
-              phase: "gate",
-              gate_prompt: mcqEntry.prompt,
-              production:
-                decision.role === "preliminary" && preloadedProdEntry
-                  ? {
+          const issuedMcqRev = opaqueCorrectId
+            ? store.runInTransaction(() => {
+                if (!store.reserveMcqIssuance(sittingId, picked!.id, mcqAttemptId, now, mcqRole, decision.budgetForRole)) {
+                  return null;
+                }
+                let pairedProdExercise: StoredDrillExercise | null = null;
+                if (mcqRole === "preliminary" && preloadedProdEntry) {
+                  const prodModality = preloadedProdEntry.modality ?? modality;
+                  const prodV2: ExerciseV2 =
+                    preloadedProdEntry.exercise ??
+                    synthesizeLegacyExerciseV2({
+                      id: uuidv7(now + 1),
+                      unitId: picked!.id,
+                      unitText: picked!.text,
+                      unitKind: picked!.kind,
                       depth,
+                      modality: prodModality,
                       prompt: preloadedProdEntry.prompt,
-                      modality: preloadedProdEntry.modality ?? modality,
+                      expectedCrux: preloadedProdEntry.crux ?? null,
                       starter: preloadedProdEntry.starter ?? null,
-                      expected_crux: preloadedProdEntry.crux ?? null,
-                      exercise: pairedProdExercise,
-                    }
-                  : null,
-            };
-            store.abandonActiveAttempts(picked.id, mcqAttemptId, now);
-            store.upsertAttempt({
-              attempt_id: mcqAttemptId,
-              unit_id: picked.id,
-              depth: decision.role === "preliminary" ? depth : "recall",
-              prompt: mcqEntry.prompt,
-              first_attempt: "",
-              turns: [],
-              status: "active",
-              assistance_count: 0,
-              active_ms: null,
-              probe_id: null,
-              grade: null,
-              result: null,
-              mcq: storedMcq,
-              created_at: now,
-              updated_at: now,
-            });
+                    });
+                  store.saveExercise(prodV2, now);
+                  pairedProdExercise = {
+                    id: prodV2.id,
+                    prompt: preloadedProdEntry.prompt,
+                    expected_crux: preloadedProdEntry.crux ?? summarizeExerciseCrux(prodV2),
+                    starter: preloadedProdEntry.starter ?? prodV2.public.starter ?? null,
+                    modality: prodModality,
+                    model: judge.routing.prompt.model,
+                    policy_version: PROMPT_POLICY_VERSION,
+                    v2: prodV2,
+                  };
+                }
+                const storedMcq: StoredMcqAttempt = {
+                  item_id: mcqEntry.mcq!.item_id,
+                  version: mcqEntry.mcq!.version,
+                  role: mcqRole,
+                  choices: opaqueChoices,
+                  correct_id: opaqueCorrectId,
+                  explanation: mcqEntry.mcq!.explanation,
+                  why_wrong: opaqueWhyWrong,
+                  worked_step: mcqEntry.mcq!.worked_step ?? null,
+                  sitting_id: sittingId,
+                  assisted: false,
+                  selected_choice_id: null,
+                  outcome: null,
+                  phase: "gate",
+                  gate_prompt: mcqEntry.prompt,
+                  production:
+                    mcqRole === "preliminary" && preloadedProdEntry
+                      ? {
+                          depth,
+                          prompt: preloadedProdEntry.prompt,
+                          modality: preloadedProdEntry.modality ?? modality,
+                          starter: preloadedProdEntry.starter ?? null,
+                          expected_crux: preloadedProdEntry.crux ?? null,
+                          exercise: pairedProdExercise,
+                        }
+                      : null,
+                };
+                store.abandonActiveAttempts(picked!.id, mcqAttemptId, now);
+                return store.upsertAttempt({
+                  attempt_id: mcqAttemptId,
+                  unit_id: picked!.id,
+                  depth: mcqRole === "preliminary" ? depth : "recall",
+                  prompt: mcqEntry.prompt,
+                  first_attempt: "",
+                  turns: [],
+                  status: "active",
+                  assistance_count: 0,
+                  active_ms: null,
+                  probe_id: null,
+                  grade: null,
+                  result: null,
+                  mcq: storedMcq,
+                  created_at: now,
+                  updated_at: now,
+                });
+              })
+            : null;
+          if (issuedMcqRev !== null) {
             const trend = latencyTrend(state, picked);
             return c.json({
               scheduler,
@@ -3129,6 +3191,7 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
               judge_enabled: judge.enabled,
               rep: {
                 attempt_id: mcqAttemptId,
+                revision: issuedMcqRev,
                 unit_id: picked.id,
                 text: picked.text,
                 kind: picked.kind,
@@ -3150,6 +3213,39 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
           }
         }
       }
+    }
+
+    if (untouchedProdAttempt) {
+      const trend = latencyTrend(state, picked);
+      const resumedExerciseId = untouchedProdAttempt.exercise?.id ?? null;
+      const resumedDepth = (["recall", "rebuild", "explain", "use"].includes(untouchedProdAttempt.depth)
+        ? untouchedProdAttempt.depth
+        : depth) as Depth;
+      const resumedModality = (untouchedProdAttempt.exercise?.modality ?? modality) as RepModality;
+      return c.json({
+        scheduler,
+        total_units: candidates.length,
+        active_habits: habits,
+        judge_enabled: judge.enabled,
+        rep: {
+          attempt_id: untouchedProdAttempt.attempt_id,
+          revision: untouchedProdAttempt.revision ?? 0,
+          ...(resumedExerciseId ? { exercise_id: resumedExerciseId } : {}),
+          unit_id: picked.id,
+          text: picked.text,
+          kind: picked.kind,
+          topic: picked.topic,
+          depth: resumedDepth,
+          prompt: untouchedProdAttempt.prompt,
+          modality: resumedModality,
+          ...(untouchedProdAttempt.exercise?.starter ? { starter: untouchedProdAttempt.exercise.starter } : {}),
+          rests_on: restsOn,
+          p_imm: score?.p_imm ?? 0,
+          reviews: score?.reviews ?? 0,
+          prev_latency_ms: trend.prev_ms,
+          first_latency_ms: trend.first_ms,
+        },
+      });
     }
 
     const cachedEntry = preloadedProdEntry ?? judge.peekPromptEntry(picked, depth, restsOn, stats.depthExposures, modality, [], user.id);
@@ -3179,7 +3275,6 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
     c.header("Server-Timing", formatServerTiming(nextRec));
 
     // Eagerly prefetch the learner's exact next sitting cards first, then fallback ranked cards.
-    const nextIdsParam = (c.req.query("next_ids") ?? "").trim();
     const requestedNextIds = nextIdsParam
       ? nextIdsParam
           .split(",")
@@ -3255,6 +3350,7 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
       }
     }
 
+    const servedModality = promptEntry.modality ?? modality;
     const servedExercise: ExerciseV2 =
       promptEntry.exercise ??
       synthesizeLegacyExerciseV2({
@@ -3263,12 +3359,43 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
         unitText: picked.text,
         unitKind: picked.kind,
         depth,
-        modality: promptEntry.modality ?? modality,
+        modality: servedModality,
         prompt,
         expectedCrux: promptEntry.crux ?? null,
         starter: promptEntry.starter ?? null,
       });
-    store.saveExercise(servedExercise, now);
+    const prodAttemptId = uuidv7(now);
+    const issuedProdRev = store.runInTransaction(() => {
+      store.saveExercise(servedExercise, now);
+      store.abandonActiveAttempts(picked!.id, prodAttemptId, now);
+      return store.upsertAttempt({
+        attempt_id: prodAttemptId,
+        unit_id: picked!.id,
+        depth,
+        prompt,
+        first_attempt: "",
+        turns: [],
+        status: "active",
+        assistance_count: 0,
+        active_ms: null,
+        probe_id: null,
+        grade: null,
+        result: null,
+        exercise: {
+          id: servedExercise.id,
+          prompt,
+          expected_crux: promptEntry.crux ?? summarizeExerciseCrux(servedExercise),
+          starter: promptEntry.starter ?? servedExercise.public.starter ?? null,
+          modality: servedModality,
+          model: judge.routing.prompt.model,
+          policy_version: PROMPT_POLICY_VERSION,
+          v2: servedExercise,
+        },
+        attempt_state: initAttemptState(servedExercise, 0),
+        created_at: now,
+        updated_at: now,
+      });
+    });
 
     return c.json({
       scheduler,
@@ -3276,6 +3403,8 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
       active_habits: habits,
       judge_enabled: judge.enabled,
       rep: {
+        attempt_id: prodAttemptId,
+        revision: issuedProdRev,
         unit_id: picked.id,
         exercise_id: servedExercise.id,
         text: picked.text,
@@ -3283,7 +3412,7 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
         topic: picked.topic,
         depth,
         prompt,
-        modality: promptEntry.modality ?? modality,
+        modality: servedModality,
         ...(promptEntry.starter ? { starter: promptEntry.starter } : {}),
         rests_on: restsOn,
         p_imm: score?.p_imm ?? 0,
@@ -3291,6 +3420,53 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
         prev_latency_ms: trend.prev_ms,
         first_latency_ms: trend.first_ms,
       },
+    });
+  }
+
+  app.get("/api/drill/next", (c) =>
+    issueDrillRep(c, {
+      requestedId: c.req.query("unit_id"),
+      excludeId: c.req.query("exclude"),
+      sittingId: (c.req.query("sitting_id") ?? "").trim() || null,
+      sittingSize: Math.max(0, Number.parseInt(c.req.query("sitting_size") ?? "0", 10) || 0),
+      isCompact: c.req.query("compact") === "1",
+      isManual: c.req.query("manual") === "1",
+      isRetry: c.req.query("retry") === "1",
+      nextIdsParam: (c.req.query("next_ids") ?? "").trim(),
+    }),
+  );
+
+  app.post("/api/drill/issue", async (c) => {
+    const body = (await c.req.json().catch(() => null)) as {
+      unit_id?: string;
+      exclude?: string;
+      sitting_id?: string;
+      sitting_size?: number;
+      compact?: boolean;
+      manual?: boolean;
+      retry?: boolean;
+      next_ids?: string[] | string;
+    } | null;
+    const nextIdsStr = Array.isArray(body?.next_ids)
+      ? body.next_ids.filter((x): x is string => typeof x === "string" && x.trim().length > 0).join(",")
+      : typeof body?.next_ids === "string"
+        ? body.next_ids.trim()
+        : (c.req.query("next_ids") ?? "").trim();
+    return issueDrillRep(c, {
+      requestedId: typeof body?.unit_id === "string" && body.unit_id.trim() ? body.unit_id.trim() : c.req.query("unit_id"),
+      excludeId: typeof body?.exclude === "string" && body.exclude.trim() ? body.exclude.trim() : c.req.query("exclude"),
+      sittingId:
+        (typeof body?.sitting_id === "string" ? body.sitting_id.trim() : "") ||
+        (c.req.query("sitting_id") ?? "").trim() ||
+        null,
+      sittingSize:
+        typeof body?.sitting_size === "number" && Number.isFinite(body.sitting_size)
+          ? Math.max(0, Math.floor(body.sitting_size))
+          : Math.max(0, Number.parseInt(c.req.query("sitting_size") ?? "0", 10) || 0),
+      isCompact: body?.compact === true || c.req.query("compact") === "1",
+      isManual: body?.manual === true || c.req.query("manual") === "1",
+      isRetry: body?.retry === true || c.req.query("retry") === "1",
+      nextIdsParam: nextIdsStr,
     });
   });
 
@@ -3300,6 +3476,7 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
     store.catchUp();
     const body = (await c.req.json().catch(() => null)) as {
       attempt_id?: string;
+      _turn_id?: string;
       exercise_id?: string;
       expected_revision?: number;
       unit_id?: string;
@@ -3330,46 +3507,67 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
     const preAttempt = reqAttemptId ? store.getAttempt(reqAttemptId) : null;
 
     // Explicit "Try the full problem anyway" after a preliminary gate short-circuit (wrong/idk):
-    // spawns a fresh Stage 2 guided production attempt without mutating the settled Stage 1 record.
+    // idempotently spawns ONE Stage 2 guided production attempt without mutating Stage 1's settled grade/result.
     if (body?.continue_to_production === true && preAttempt?.mcq?.role === "preliminary" && preAttempt.mcq.production) {
       const prod = preAttempt.mcq.production;
       const nowCont = Date.now();
-      const newAttemptId = uuidv7(nowCont);
       const chosenChoice = preAttempt.mcq.selected_choice_id
         ? preAttempt.mcq.choices.find((ch) => ch.id === preAttempt.mcq!.selected_choice_id)
         : undefined;
-      const continuedMcq: StoredMcqAttempt = {
-        ...preAttempt.mcq,
-        phase: "production",
-        assisted: true,
-        gate_continued: true,
-      };
-      store.abandonActiveAttempts(preAttempt.unit_id, newAttemptId, nowCont);
-      store.upsertAttempt({
-        attempt_id: newAttemptId,
-        unit_id: preAttempt.unit_id,
-        depth: prod.depth,
-        prompt: prod.prompt,
-        first_attempt: "",
-        turns: [],
-        status: "active",
-        assistance_count: 1,
-        active_ms: null,
-        probe_id: null,
-        grade: null,
-        result: null,
-        exercise: prod.exercise ?? null,
-        mcq: continuedMcq,
-        created_at: nowCont,
-        updated_at: nowCont,
+      const { contAttemptId, contRevision } = store.runInTransaction(() => {
+        const latestStage1 = store.getAttempt(preAttempt.attempt_id);
+        const prevContId = latestStage1?.mcq?.continued_attempt_id;
+        if (prevContId) {
+          const existingCont = store.getAttempt(prevContId);
+          if (existingCont) {
+            return { contAttemptId: existingCont.attempt_id, contRevision: existingCont.revision ?? 0 };
+          }
+        }
+        const newAttemptId = uuidv7(nowCont);
+        const continuedMcq: StoredMcqAttempt = {
+          ...preAttempt.mcq!,
+          phase: "production",
+          assisted: true,
+          gate_continued: true,
+        };
+        store.abandonActiveAttempts(preAttempt.unit_id, newAttemptId, nowCont);
+        const rev = store.upsertAttempt({
+          attempt_id: newAttemptId,
+          unit_id: preAttempt.unit_id,
+          depth: prod.depth,
+          prompt: prod.prompt,
+          first_attempt: "",
+          turns: [],
+          status: "active",
+          assistance_count: 1,
+          active_ms: null,
+          probe_id: null,
+          grade: null,
+          result: null,
+          exercise: prod.exercise ?? null,
+          attempt_state: prod.exercise?.v2 ? initAttemptState(prod.exercise.v2, 0) : null,
+          mcq: continuedMcq,
+          created_at: nowCont,
+          updated_at: nowCont,
+        });
+        // Persist continuation link on Stage 1 so retries always return this exact Stage 2 attempt_id.
+        if (latestStage1?.mcq) {
+          const updatedStage1Mcq: StoredMcqAttempt = { ...latestStage1.mcq, continued_attempt_id: newAttemptId };
+          store.db
+            .prepare("UPDATE drill_attempts SET mcq_json = ? WHERE attempt_id = ?")
+            .run(JSON.stringify(updatedStage1Mcq), preAttempt.attempt_id);
+        }
+        return { contAttemptId: newAttemptId, contRevision: rev };
       });
       return c.json({
         ok: true,
         gate_passed: false,
         gate_transition: "production",
-        attempt_id: newAttemptId,
+        attempt_id: contAttemptId,
+        revision: contRevision,
         next_stage: {
-          attempt_id: newAttemptId,
+          attempt_id: contAttemptId,
+          revision: contRevision,
           ...(prod.exercise?.id ? { exercise_id: prod.exercise.id } : {}),
           depth: prod.depth,
           prompt: prod.prompt,
@@ -4141,10 +4339,11 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
         scheduler,
       };
 
+      const reqTurnId = typeof body._turn_id === "string" && body._turn_id.trim() ? body._turn_id.trim() : null;
       if (verdict.ok && !verdict.failed) {
-        store.db
-          .prepare("UPDATE drill_attempts SET result_json = ? WHERE attempt_id = ?")
-          .run(JSON.stringify(payload), attemptId);
+        store.setAttemptResult(attemptId, payload, { turnId: reqTurnId });
+      } else if (reqTurnId && !verdict.failed) {
+        store.completeTurnRequest(attemptId, reqTurnId, payload);
       }
 
       return payload;
@@ -4157,6 +4356,7 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
     store.catchUp();
     const body = (await c.req.json().catch(() => null)) as {
       attempt_id?: string;
+      _turn_id?: string;
       exercise_id?: string;
       expected_revision?: number;
       unit_id?: string;
@@ -4840,10 +5040,11 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
         scheduler,
       };
 
+      const reqTurnId = typeof body._turn_id === "string" && body._turn_id.trim() ? body._turn_id.trim() : null;
       if (verdict.ok && !verdict.failed) {
-        store.db
-          .prepare("UPDATE drill_attempts SET result_json = ? WHERE attempt_id = ?")
-          .run(JSON.stringify(payload), attemptId);
+        store.setAttemptResult(attemptId, payload, { turnId: reqTurnId });
+      } else if (reqTurnId && !verdict.failed) {
+        store.completeTurnRequest(attemptId, reqTurnId, payload);
       }
 
       return payload;
@@ -4862,13 +5063,7 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
     return c.json({ ok: true, attempt_id: id });
   });
 
-  app.get("/api/drill/attempts/:id", (c) => {
-    const { user } = c.get("session");
-    const store = stores.get(user.id);
-    store.catchUp();
-    const id = c.req.param("id");
-    const attempt = store.getAttempt(id);
-    if (!attempt) return c.json({ error: "unknown attempt" }, 404);
+  function projectPublicAttempt(attempt: DrillAttemptRecord) {
     const isActive = attempt.status === "active";
     const safeMcq = attempt.mcq
       ? isActive
@@ -4878,39 +5073,62 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
             choices: attempt.mcq.choices.map((ch) => ({ id: ch.id, text: ch.text })),
             assisted: Boolean(attempt.mcq.assisted),
           }
-        : attempt.mcq
+        : {
+            role: attempt.mcq.role ?? "standalone",
+            phase: attempt.mcq.phase ?? "settled",
+            choices: attempt.mcq.choices.map((ch) => ({ id: ch.id, text: ch.text })),
+            assisted: Boolean(attempt.mcq.assisted),
+            selected_choice_id: attempt.mcq.selected_choice_id ?? null,
+            outcome: attempt.mcq.outcome ?? null,
+            correct_id: attempt.mcq.correct_id,
+            explanation: attempt.mcq.explanation,
+            why_wrong: attempt.mcq.why_wrong,
+            worked_step: attempt.mcq.worked_step ?? null,
+            gate_prompt: attempt.mcq.gate_prompt ?? null,
+            gate_continued: Boolean(attempt.mcq.gate_continued),
+            continued_attempt_id: attempt.mcq.continued_attempt_id ?? null,
+          }
       : null;
     const safeExercise = attempt.exercise
       ? {
+          ...(attempt.exercise.id ? { id: attempt.exercise.id } : {}),
           prompt: attempt.exercise.prompt,
           starter: attempt.exercise.starter ?? null,
           modality: attempt.exercise.modality ?? null,
           ...(!isActive && attempt.exercise.expected_crux ? { expected_crux: attempt.exercise.expected_crux } : {}),
         }
       : null;
-    return c.json({
-      attempt: {
-        attempt_id: attempt.attempt_id,
-        unit_id: attempt.unit_id,
-        depth: attempt.depth,
-        prompt: attempt.prompt,
-        first_attempt: attempt.first_attempt,
-        turns: attempt.turns,
-        post_turns: attempt.post_turns ?? [],
-        revision: attempt.revision ?? 0,
-        promoted_exploration_id: attempt.promoted_exploration_id ?? null,
-        status: attempt.status,
-        assistance_count: attempt.assistance_count,
-        active_ms: attempt.active_ms,
-        probe_id: attempt.probe_id,
-        grade: attempt.grade,
-        result: attempt.result,
-        mcq: safeMcq,
-        exercise: safeExercise,
-        created_at: attempt.created_at,
-        updated_at: attempt.updated_at,
-      },
-    });
+    return {
+      attempt_id: attempt.attempt_id,
+      unit_id: attempt.unit_id,
+      depth: attempt.depth,
+      prompt: attempt.prompt,
+      first_attempt: attempt.first_attempt,
+      turns: attempt.turns,
+      post_turns: attempt.post_turns ?? [],
+      revision: attempt.revision ?? 0,
+      promoted_exploration_id: attempt.promoted_exploration_id ?? null,
+      status: attempt.status,
+      assistance_count: attempt.assistance_count,
+      active_ms: attempt.active_ms,
+      probe_id: attempt.probe_id,
+      grade: attempt.grade,
+      result: attempt.result,
+      mcq: safeMcq,
+      exercise: safeExercise,
+      created_at: attempt.created_at,
+      updated_at: attempt.updated_at,
+    };
+  }
+
+  app.get("/api/drill/attempts/:id", (c) => {
+    const { user } = c.get("session");
+    const store = stores.get(user.id);
+    store.catchUp();
+    const id = c.req.param("id");
+    const attempt = store.getAttempt(id);
+    if (!attempt) return c.json({ error: "unknown attempt" }, 404);
+    return c.json({ attempt: projectPublicAttempt(attempt) });
   });
 
   /** Idempotently promotes a drill attempt (plus its durable post-rep exchanges) into a saved Exploration. */
@@ -5008,10 +5226,12 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
   });
 
   /**
-   * Canonical drill turn endpoint supporting optimistic concurrency (`expected_revision`)
+   * Canonical drill turn handler supporting optimistic concurrency (`expected_revision`)
    * and idempotent turn receipts (`turn_id` -> `attempt_turn_requests`).
+   * Receipts are checked BEFORE revision enforcement so retries after a dropped response
+   * replay the committed result cleanly instead of returning a bogus 409.
    */
-  app.post("/api/drill/turn", async (c) => {
+  async function handleCanonicalDrillTurn(c: Context, forcedAttemptId?: string) {
     const { user } = c.get("session");
     const store = stores.get(user.id);
     store.catchUp();
@@ -5042,20 +5262,24 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
       return c.json({ error: "valid intent required (clarify|check|hint|reveal|post_rep)" }, 400);
     }
 
-    const attemptId = typeof body.attempt_id === "string" && body.attempt_id.trim() ? body.attempt_id.trim() : uuidv7();
+    const attemptId =
+      forcedAttemptId?.trim() ||
+      (typeof body.attempt_id === "string" && body.attempt_id.trim() ? body.attempt_id.trim() : uuidv7());
     const existing = store.getAttempt(attemptId);
-    const currentRevision = existing?.revision ?? 0;
-
-    if (typeof body.expected_revision === "number" && Number.isFinite(body.expected_revision)) {
-      if (body.expected_revision !== currentRevision) {
-        return c.json({ error: "attempt revision mismatch", attempt_id: attemptId, revision: currentRevision }, 409);
-      }
+    if (forcedAttemptId && !existing && !body.unit_id) {
+      return c.json({ error: "unknown attempt" }, 404);
     }
+    const currentRevision = existing?.revision ?? 0;
+    const hasExpectedRevision = typeof body.expected_revision === "number" && Number.isFinite(body.expected_revision);
 
     const unitId = existing?.unit_id ?? body.unit_id;
     if (!unitId) return c.json({ error: "unit_id required" }, 400);
 
     const turnId = typeof body.turn_id === "string" && body.turn_id.trim() ? body.turn_id.trim() : null;
+    const sketchHash =
+      typeof body.sketch_data_url === "string" && body.sketch_data_url.length > 0
+        ? createHash("sha256").update(body.sketch_data_url).digest("hex")
+        : null;
     const payloadHash = createHash("sha256")
       .update(
         JSON.stringify({
@@ -5066,16 +5290,21 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
           idk: Boolean(body.idk),
           reveal: Boolean(body.reveal),
           continue_to_production: Boolean(body.continue_to_production),
+          revised_attempt: Boolean(body.revised_attempt),
+          submitted_starter: Boolean(body.submitted_starter),
+          sketch_sha256: sketchHash,
         }),
       )
       .digest("hex");
 
+    // Receipt check FIRST (atomically checks receipt replay before enforcing expected_revision).
     if (turnId) {
       const claim = store.claimTurnRequest({
         attemptId,
         turnId,
         payloadHash,
-        expectedRevision: body.expected_revision ?? currentRevision,
+        expectedRevision: hasExpectedRevision ? body.expected_revision! : currentRevision,
+        enforceRevision: hasExpectedRevision,
       });
       if (claim.status === "conflict") {
         return c.json({ error: "turn_id already used with different payload" }, 409);
@@ -5086,6 +5315,11 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
       if (claim.status === "completed") {
         return c.json(claim.response as Record<string, unknown>);
       }
+      if (claim.status === "stale") {
+        return c.json({ error: "attempt revision mismatch", attempt_id: attemptId, revision: claim.revision }, 409);
+      }
+    } else if (hasExpectedRevision && body.expected_revision !== currentRevision) {
+      return c.json({ error: "attempt revision mismatch", attempt_id: attemptId, revision: currentRevision }, 409);
     }
 
     const streamQuery = c.req.query("stream") === "1" ? "?stream=1" : "";
@@ -5101,10 +5335,7 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
         if (t.coach.trim()) pair.push({ role: "assistant", text: t.coach });
         return pair;
       });
-    const expectedRevisionForward =
-      typeof body.expected_revision === "number" && Number.isFinite(body.expected_revision)
-        ? body.expected_revision
-        : undefined;
+    const expectedRevisionForward = hasExpectedRevision ? body.expected_revision : undefined;
 
     const isMcqGateReveal =
       Boolean(body.reveal) ||
@@ -5119,6 +5350,7 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
       targetPath = "/api/drill/check";
       targetBody = {
         attempt_id: attemptId,
+        ...(turnId ? { _turn_id: turnId } : {}),
         unit_id: unitId,
         ...(body.choice_id ? { choice_id: body.choice_id } : {}),
         ...(body.idk ? { idk: true } : {}),
@@ -5150,6 +5382,7 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
       targetPath = `/api/drill/followup${streamQuery}`;
       targetBody = {
         attempt_id: attemptId,
+        ...(turnId ? { _turn_id: turnId } : {}),
         ...(forwardedExerciseId ? { exercise_id: forwardedExerciseId } : {}),
         ...(expectedRevisionForward !== undefined ? { expected_revision: expectedRevisionForward } : {}),
         unit_id: unitId,
@@ -5174,6 +5407,7 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
         targetPath = `/api/drill/followup${streamQuery}`;
         targetBody = {
           attempt_id: attemptId,
+          ...(turnId ? { _turn_id: turnId } : {}),
           ...(forwardedExerciseId ? { exercise_id: forwardedExerciseId } : {}),
           ...(expectedRevisionForward !== undefined ? { expected_revision: expectedRevisionForward } : {}),
           unit_id: unitId,
@@ -5196,6 +5430,7 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
         targetPath = `/api/drill/check${streamQuery}`;
         targetBody = {
           attempt_id: attemptId,
+          ...(turnId ? { _turn_id: turnId } : {}),
           ...(forwardedExerciseId ? { exercise_id: forwardedExerciseId } : {}),
           ...(expectedRevisionForward !== undefined ? { expected_revision: expectedRevisionForward } : {}),
           unit_id: unitId,
@@ -5303,7 +5538,10 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
       if (turnId) store.failTurnRequest(attemptId, turnId);
       throw err;
     }
-  });
+  }
+
+  app.post("/api/drill/attempts/:id/turns", (c) => handleCanonicalDrillTurn(c, c.req.param("id")));
+  app.post("/api/drill/turn", (c) => handleCanonicalDrillTurn(c));
 
   app.post("/api/drill/override", async (c) => {
     const { user } = c.get("session");

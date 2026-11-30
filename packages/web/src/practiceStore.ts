@@ -46,6 +46,10 @@ export interface Beat {
   added?: AddedUnit[];
   pending?: boolean;
   pendingId?: string;
+  /** Durable idempotency receipt key persisted before sending so retries replay cleanly. */
+  turnId?: string;
+  /** Optimistic-concurrency attempt revision captured before sending this turn. */
+  expectedRevision?: number;
   /** Transient tool-activity status shown while pending (e.g. "Searching past notes…"). */
   statusLabel?: string;
   failed?: boolean;
@@ -1585,16 +1589,14 @@ export function createPracticeStore(userId: string, opts: { autoLoad?: boolean }
           }
         }
 
-        // Cross-device resume: hydrate unfinished server attempts (including untouched issued MCQs & Stage 2 gates) into empty local unit sessions.
+        // Cross-device resume: hydrate unfinished server attempts (including untouched server-issued production, MCQ, and Stage 2 attempts) into empty local unit sessions.
         for (const a of res.active_attempts ?? []) {
-          const isActiveMcq = a.modality === "mcq" && Boolean(a.mcq?.choices?.length);
-          const isActiveStage2 = Boolean(a.gate_summary);
-          if (!isActiveMcq && !isActiveStage2 && (!a.turns || a.turns.length === 0)) continue;
           if (!sessionHasWork(s.sessions[a.unit_id])) {
             const q = itemsById.get(a.unit_id);
             const restored = emptyUnitSession(
               {
                 unit_id: a.unit_id,
+                ...(a.exercise_id ? { exercise_id: a.exercise_id } : {}),
                 text: q?.text ?? a.prompt,
                 kind: q?.kind ?? "move",
                 topic: q?.topic ?? null,
@@ -1603,6 +1605,7 @@ export function createPracticeStore(userId: string, opts: { autoLoad?: boolean }
                 ...(a.modality ? { modality: a.modality } : {}),
                 ...(a.starter ? { starter: a.starter } : {}),
                 attempt_id: a.attempt_id,
+                ...(typeof a.revision === "number" ? { revision: a.revision } : {}),
                 ...(a.mcq ? { mcq: a.mcq } : {}),
                 ...(a.gate_summary ? { gate_summary: a.gate_summary } : {}),
                 rests_on: [],

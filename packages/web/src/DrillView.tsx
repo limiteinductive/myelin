@@ -23,6 +23,7 @@ import {
   rescheduleDrillUnit,
   respondFrontier,
   saveExploration,
+  submitAttemptTurn,
   submitMcqChoice,
   tidyDraft,
   waitExplorationSidecar,
@@ -666,6 +667,7 @@ export function DrillView() {
           d.scheduler = res.scheduler;
           d.rep = res.rep;
           if (res.rep?.attempt_id) d.attemptId = res.rep.attempt_id;
+          if (typeof res.rep?.revision === "number") d.revision = res.rep.revision;
           if (issuedMcq && !res.rep?.mcq?.choices.some((c) => c.id === d.mcqSelectedChoiceId)) {
             d.mcqSelectedChoiceId = null;
           }
@@ -1163,6 +1165,7 @@ export function DrillView() {
       const prevRep = d.rep;
       if (!prevRep) return;
       d.attemptId = nextStage.attempt_id;
+      if (typeof nextStage.revision === "number") d.revision = nextStage.revision;
       d.passedVerdict = null;
       d.overridden = false;
       d.mcqSelectedChoiceId = null;
@@ -1511,6 +1514,8 @@ export function DrillView() {
     frontier: ReturnType<typeof activeFrontier>;
     unitRep: ReturnType<typeof rep>;
     attemptId?: string;
+    turnId?: string;
+    expectedRevision?: number;
     latencyMs: number | null;
     priorBeats: Beat[];
     payloadText: string;
@@ -1609,6 +1614,37 @@ export function DrillView() {
     const r = opts.unitRep;
     if (!r) return null;
 
+    if (opts.attemptId) {
+      const intent: "clarify" | "check" | "reveal" = opts.clarify
+        ? "clarify"
+        : opts.showPivot
+          ? "reveal"
+          : "check";
+      const res = await submitAttemptTurn(
+        opts.attemptId,
+        {
+          ...(opts.turnId ? { turn_id: opts.turnId } : {}),
+          ...(typeof opts.expectedRevision === "number" ? { expected_revision: opts.expectedRevision } : {}),
+          ...(r.exercise_id ? { exercise_id: r.exercise_id } : {}),
+          intent,
+          unit_id: r.unit_id,
+          depth: r.depth,
+          prompt: r.prompt,
+          text: opts.payloadText,
+          ...(opts.submittedStarter ? { submitted_starter: true } : {}),
+          ...(r.modality ? { modality: r.modality } : {}),
+          ...(r.bundled_unit_ids && r.bundled_unit_ids.length > 0 ? { bundled_unit_ids: r.bundled_unit_ids } : {}),
+          sketch_data_url: opts.sketch,
+          latency_ms: opts.latencyMs,
+          hints_used: opts.showPivot ? 1 : 0,
+        },
+        opts.signal,
+        opts.onDelta,
+        opts.onStatus,
+      );
+      return { kind: "drill", res };
+    }
+
     if (cleanPrior.length === 0) {
       const res = await checkDrill(
         {
@@ -1704,6 +1740,8 @@ export function DrillView() {
     setError(null);
 
     const pendingId = uuidv7();
+    const turnId = !modeExplore && !frontier ? uuidv7() : undefined;
+    const expectedRevision = !modeExplore && !frontier ? practice.state.sessions[ownerKey]?.revision : undefined;
     const pendingBeat: Beat = {
       user: text,
       ...(beatKind ? { kind: beatKind } : {}),
@@ -1711,6 +1749,8 @@ export function DrillView() {
       coach: "",
       pending: true,
       pendingId,
+      ...(turnId ? { turnId } : {}),
+      ...(typeof expectedRevision === "number" ? { expectedRevision } : {}),
     };
     if (isFreshExplore) {
       practice.updateExplore((d) => {
@@ -1756,6 +1796,8 @@ export function DrillView() {
         frontier,
         unitRep,
         attemptId,
+        turnId,
+        expectedRevision,
         latencyMs,
         priorBeats,
         payloadText,
@@ -1789,6 +1831,11 @@ export function DrillView() {
         return;
       }
 
+      if (out.kind === "drill" && typeof out.res.revision === "number") {
+        practice.updateUnitSession(ownerKey, (d) => {
+          d.revision = out.res.revision;
+        });
+      }
       if (out.kind === "drill" && out.res.ok) {
         const curBeats = snapshot(practice.state.sessions[ownerKey]?.beats ?? []);
         const idx = curBeats.findIndex((b) => b.pending && b.pendingId === pendingId);
@@ -1865,6 +1912,8 @@ export function DrillView() {
         user: text,
         ...(beatKind ? { kind: beatKind } : {}),
         ...(pendingCitations.length > 0 ? { citations: pendingCitations } : {}),
+        ...(turnId ? { turnId } : {}),
+        ...(typeof expectedRevision === "number" ? { expectedRevision } : {}),
         coach: e instanceof Error ? e.message : "Could not check that reply just now.",
         failed: true,
       };
@@ -1906,6 +1955,13 @@ export function DrillView() {
     pauseActivity();
 
     const pendingId = uuidv7();
+    const retryTurnId = !modeExplore && !frontier ? target.turnId || uuidv7() : undefined;
+    const retryExpectedRevision =
+      !modeExplore && !frontier
+        ? typeof target.expectedRevision === "number"
+          ? target.expectedRevision
+          : practice.state.sessions[ownerKey]?.revision
+        : undefined;
     const ctrl = new AbortController();
     activeAbort = ctrl;
     setBusy(true);
@@ -1913,7 +1969,15 @@ export function DrillView() {
 
     updateBeatsFor(ownerKey, (list) => {
       if (list[beatIdx]) {
-        list[beatIdx] = { ...target, pending: true, pendingId, failed: false, coach: "" };
+        list[beatIdx] = {
+          ...target,
+          pending: true,
+          pendingId,
+          ...(retryTurnId ? { turnId: retryTurnId } : {}),
+          ...(typeof retryExpectedRevision === "number" ? { expectedRevision: retryExpectedRevision } : {}),
+          failed: false,
+          coach: "",
+        };
       }
     });
 
@@ -1932,6 +1996,8 @@ export function DrillView() {
         frontier,
         unitRep,
         attemptId,
+        turnId: retryTurnId,
+        expectedRevision: retryExpectedRevision,
         latencyMs,
         priorBeats,
         payloadText,
@@ -1955,6 +2021,11 @@ export function DrillView() {
         return;
       }
 
+      if (out.kind === "drill" && typeof out.res.revision === "number") {
+        practice.updateUnitSession(ownerKey, (d) => {
+          d.revision = out.res.revision;
+        });
+      }
       if (out.kind === "drill" && out.res.ok) {
         triggerComplete(ownerKey, out.res, target.user, pendingCitations, target.sketch ?? null, beatIdx, target.kind);
         return;

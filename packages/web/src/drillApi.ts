@@ -54,6 +54,7 @@ export interface GateSummary {
 
 export interface GateNextStage {
   attempt_id: string;
+  revision?: number;
   exercise_id?: string | null;
   depth: Depth;
   prompt: string;
@@ -82,6 +83,7 @@ export interface StoredTurnDto {
 
 export interface ActiveAttempt {
   attempt_id: string;
+  exercise_id?: string;
   unit_id: string;
   depth: Depth;
   prompt: string;
@@ -175,6 +177,7 @@ export interface DrillRep {
   prompt: string;
   modality?: RepModality;
   attempt_id?: string;
+  revision?: number;
   mcq?: { role?: McqRole; choices: McqChoice[] };
   gate_summary?: GateSummary | null;
   starter?: string | null;
@@ -610,6 +613,46 @@ export function fetchNextDrill(
   if (nextClean.length > 0) qs.set("next_ids", nextClean.join(","));
   const q = qs.toString();
   return req<NextDrillResponse>(`/api/drill/next${q ? `?${q}` : ""}`, signal ? { signal } : undefined);
+}
+
+export function submitAttemptTurn(
+  attemptId: string,
+  payload: {
+    turn_id?: string;
+    expected_revision?: number;
+    exercise_id?: string;
+    intent: "clarify" | "check" | "hint" | "reveal" | "post_rep";
+    unit_id: string;
+    depth?: Depth;
+    prompt?: string;
+    text?: string;
+    choice_id?: string | null;
+    idk?: boolean;
+    reveal?: boolean;
+    continue_to_production?: boolean;
+    sketch_data_url?: string | null;
+    latency_ms?: number | null;
+    hints_used?: number;
+    revised_attempt?: boolean;
+    submitted_starter?: boolean;
+    modality?: RepModality;
+    bundled_unit_ids?: string[];
+  },
+  signal?: AbortSignal,
+  onDelta?: (text: string) => void,
+  onStatus?: (label: string | null) => void,
+): Promise<CheckDrillResponse> {
+  return reqStream<CheckDrillResponse>(
+    `/api/drill/attempts/${encodeURIComponent(attemptId)}/turns`,
+    {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(payload),
+      signal,
+    },
+    onDelta,
+    onStatus,
+  );
 }
 
 export function submitMcqChoice(

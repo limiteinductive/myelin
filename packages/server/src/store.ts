@@ -124,6 +124,8 @@ export interface StoredMcqAttempt {
   gate_passed_at?: number | null;
   /** True when the learner missed/IDK'd a preliminary gate and opted into "Try the full problem anyway". */
   gate_continued?: boolean;
+  /** Server-issued Stage 2 production attempt ID spawned by `continue_to_production` (idempotent retries return this same ID). */
+  continued_attempt_id?: string | null;
 }
 
 export interface StoredDrillExercise {
@@ -1109,13 +1111,15 @@ export class EventStore {
     turnId: string;
     payloadHash: string;
     expectedRevision: number;
+    enforceRevision?: boolean;
     leaseMs?: number;
     now?: number;
   }):
     | { status: "claimed" }
     | { status: "completed"; response: unknown }
     | { status: "in_progress" }
-    | { status: "conflict" } {
+    | { status: "conflict" }
+    | { status: "stale"; revision: number } {
     return this.runInTransaction(() => {
       const now = args.now ?? Date.now();
       const leaseUntil = now + (args.leaseMs ?? 120_000);
@@ -1128,13 +1132,21 @@ export class EventStore {
         if (existing.state === "in_progress" && existing.lease_until && existing.lease_until > now) {
           return { status: "in_progress" };
         }
+      }
+      if (args.enforceRevision) {
+        const curRev = this.getAttempt(args.attemptId)?.revision ?? 0;
+        if (args.expectedRevision !== curRev) {
+          return { status: "stale", revision: curRev };
+        }
+      }
+      if (existing) {
         this.db
           .prepare(
             `UPDATE attempt_turn_requests
-             SET state = 'in_progress', lease_until = ?, updated_at = ?
+             SET state = 'in_progress', expected_revision = ?, lease_until = ?, updated_at = ?
              WHERE attempt_id = ? AND turn_id = ?`,
           )
-          .run(leaseUntil, now, args.attemptId, args.turnId);
+          .run(args.expectedRevision, leaseUntil, now, args.attemptId, args.turnId);
         return { status: "claimed" };
       }
       this.db
@@ -1144,6 +1156,34 @@ export class EventStore {
         )
         .run(args.attemptId, args.turnId, args.payloadHash, args.expectedRevision, leaseUntil, now);
       return { status: "claimed" };
+    });
+  }
+
+  /** Atomically stores the final attempt result JSON and optionally marks a turn receipt completed in the same transaction. */
+  setAttemptResult(
+    attemptId: string,
+    result: Record<string, unknown>,
+    opts?: { turnId?: string | null; now?: number },
+  ): void {
+    const now = opts?.now ?? Date.now();
+    this.runInTransaction(() => {
+      this.db
+        .prepare("UPDATE drill_attempts SET result_json = ?, updated_at = ? WHERE attempt_id = ?")
+        .run(JSON.stringify(result), now, attemptId);
+      if (opts?.turnId) {
+        this.completeTurnRequest(attemptId, opts.turnId, result, now);
+      }
+    });
+  }
+
+  /** Abandons any untouched active attempts (`turns_json = '[]'`) for a unit (e.g. after prompt override or reword). */
+  abandonUntouchedActiveAttempts(unitId: string, now = Date.now()): void {
+    this.runInTransaction(() => {
+      this.db
+        .prepare(
+          "UPDATE drill_attempts SET status = 'abandoned', updated_at = ? WHERE unit_id = ? AND status = 'active' AND turns_json = '[]'",
+        )
+        .run(now, unitId);
     });
   }
 
@@ -1162,7 +1202,7 @@ export class EventStore {
       .prepare(
         `UPDATE attempt_turn_requests
          SET state = 'failed', lease_until = NULL, updated_at = ?
-         WHERE attempt_id = ? AND turn_id = ?`,
+         WHERE attempt_id = ? AND turn_id = ? AND state != 'completed'`,
       )
       .run(now, attemptId, turnId);
   }
