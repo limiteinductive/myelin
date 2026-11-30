@@ -1402,6 +1402,20 @@ export class FastJudge {
     }
   }
 
+  /** Evicts all in-memory and SQLite-persisted prompt/MCQ cache entries for a unit (used on reword/override). */
+  invalidateUnitCache(unitId: string, userId?: string): void {
+    if (!unitId) return;
+    const prefix = userId ? `${userId}::` : "";
+    const unitSegment = `:${unitId}:`;
+    for (const memKey of [...this.promptCache.keys()]) {
+      if (prefix && !memKey.startsWith(prefix)) continue;
+      if (memKey.includes(unitSegment)) this.promptCache.delete(memKey);
+    }
+    if (userId && this.promptCacheStore?.supersedeUnit) {
+      this.promptCacheStore.supersedeUnit(userId, unitId);
+    }
+  }
+
   /** Advances the durable ACP session cursor AFTER application DB commit succeeds. */
   acknowledgeSession(sessionKey: string, cursor: { turns?: number; revision?: number }): void {
     this.acpClient?.acknowledgeSession(sessionKey, cursor);
@@ -4213,8 +4227,8 @@ STRICT RULES:
             expectedCrux: resolvedCrux ?? null,
             starter: samePrompt ? (prev?.starter ?? null) : null,
           });
-    if (userId && this.promptCacheStore?.supersedeUnit && !samePrompt) {
-      this.promptCacheStore.supersedeUnit(userId, unit.id);
+    if (!samePrompt) {
+      this.invalidateUnitCache(unit.id, userId);
     }
     this.cacheStore(
       key,

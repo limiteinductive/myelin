@@ -312,6 +312,12 @@ export const ACTION_TOOL_JSON_SCHEMAS = {
           },
         },
       },
+      speech_act: {
+        type: "string",
+        enum: ["attempt", "clarification_question", "give_up"],
+        description:
+          "Classify the learner's latest turn: 'attempt' (default, substantive answer), 'clarification_question' (meta/clarifying question like 'wasn't this my first argument?' — keeps rep open with zero probe/grade penalty), or 'give_up' (explicit 'idk'/'show me' — immediately teaches and closes).",
+      },
       ambiguous_request: {
         type: "string",
         minLength: 4,

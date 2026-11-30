@@ -2751,6 +2751,9 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
         const after = scoreAll(store.state, store.scheduler, fixNow + 3, store.listUnitDueOverrides());
         nextInMs = after.scores.get(repUnit.id)?.next_in_ms ?? null;
       }
+      if (repUnit && willReword && res.rep_fix?.reworded_unit) {
+        judge.invalidateUnitCache(repUnit.id, user.id);
+      }
       if (repUnit && willImprovePrompt && res.rep_fix?.improved_prompt) {
         const refreshed = store.state.units[repUnit.id] ?? repUnit;
         const restsOn = refreshed.rests_on.map((id) => store.state.units[id]?.text ?? id);

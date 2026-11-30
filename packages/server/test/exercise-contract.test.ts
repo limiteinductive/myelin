@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { makeEvent, uuidv7 } from "@myelin/core";
 import { afterEach, describe, expect, it } from "vitest";
 import {
+  ACTION_TOOL_JSON_SCHEMAS,
   buildCanonicalTurnPacket,
   chooseDeliverable,
   compactNotationPreferences,
@@ -1088,7 +1089,12 @@ describe("ExerciseV2 contract & server-owned turn decision engine (Slices 1-3)",
     expect(e2.directive.kind).toBe("teach_then_close");
     expect(e2.derivedGrade).toBe("again");
 
-    // 2. Semantic speechAct routing: clarification_question keeps open without incrementing probe count; give_up closes immediately
+    // 2. Semantic speechAct routing: tool schema exposes speech_act; clarification_question keeps open without incrementing probe count; give_up closes immediately
+    expect(ACTION_TOOL_JSON_SCHEMAS.record_turn_assessment.properties.speech_act.enum).toEqual([
+      "attempt",
+      "clarification_question",
+      "give_up",
+    ]);
     const eClar = decideAttemptTurn({
       mode: "CHECK",
       exercise: explainEx,
@@ -1288,8 +1294,9 @@ describe("ExerciseV2 contract & server-owned turn decision engine (Slices 1-3)",
     expect(reloadedB).toBeNull();
     expect(restartCalls).toBe(0);
 
-    // Superseding cached prompts for the unit invalidates on next restart
-    stores.get(userA.id).supersedeCachedPromptsForUnit(unit.id);
+    // Superseding cached prompts invalidates BOTH the live in-memory FastJudge AND SQLite on restart
+    judge2.invalidateUnitCache(unit.id, userA.id);
+    expect(judge2.peekPromptEntry(unit, "explain", [], 0, "direct", [], userA.id)).toBeNull();
     const judge3 = new FastJudge({ apiKey: "test-key" });
     createApp({ registry: reg, stores, judge: judge3 });
     expect(judge3.peekPromptEntry(unit, "explain", [], 0, "direct", [], userA.id)).toBeNull();
