@@ -397,6 +397,13 @@ const reducers: { [T in EventType]?: Reducer<T> } = {
     u.retired_at = e.ts;
   },
 
+  "unit.restored": (state, e) => {
+    const u = resolveUnit(state, e.payload.unit_id);
+    if (!u || u.status !== "retired") return anomaly(state, e, `cannot restore unit ${e.payload.unit_id}`);
+    u.status = "active";
+    u.retired_at = null;
+  },
+
   "unit.probed": (state, e, s) => {
     const p = e.payload;
     if (isCorrection(p)) {

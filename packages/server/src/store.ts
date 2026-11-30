@@ -214,6 +214,34 @@ export interface DreamLogRecord {
   created_at: number;
 }
 
+export type DiagnosticNoteKind = "slip" | "confusion_pair";
+
+export interface DiagnosticNoteRecord {
+  id: string;
+  kind: DiagnosticNoteKind;
+  unit_ids: string[];
+  evidence_attempt_ids: string[];
+  claim: string;
+  pass_streak_to_clear: number;
+  clean_pass_streak: number;
+  status: "active" | "graduated";
+  created_at: number;
+  updated_at: number;
+}
+
+export type DreamProposalKind = "merge" | "split" | "reword" | "preference";
+
+export interface DreamProposalRecord {
+  id: string;
+  kind: DreamProposalKind;
+  payload: Record<string, unknown>;
+  rationale: string;
+  evidence_refs: string[];
+  status: "pending" | "accepted" | "dismissed";
+  created_at: number;
+  resolved_at: number | null;
+}
+
 export interface BriefingRecord {
   id: string;
   title: string;
@@ -442,6 +470,32 @@ export class EventStore {
     if (!attemptCols.some((c) => c.name === "attempt_state_json")) {
       this.db.exec("ALTER TABLE drill_attempts ADD COLUMN attempt_state_json TEXT");
     }
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS diagnostic_notes (
+        id TEXT PRIMARY KEY,
+        kind TEXT NOT NULL,
+        unit_ids_json TEXT NOT NULL,
+        evidence_attempt_ids_json TEXT NOT NULL,
+        claim TEXT NOT NULL,
+        pass_streak_to_clear INTEGER NOT NULL DEFAULT 2,
+        clean_pass_streak INTEGER NOT NULL DEFAULT 0,
+        status TEXT NOT NULL DEFAULT 'active',
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS diagnostic_notes_status_idx ON diagnostic_notes(status, updated_at);
+      CREATE TABLE IF NOT EXISTS dream_proposals (
+        id TEXT PRIMARY KEY,
+        kind TEXT NOT NULL,
+        payload_json TEXT NOT NULL,
+        rationale TEXT NOT NULL,
+        evidence_refs_json TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'pending',
+        created_at INTEGER NOT NULL,
+        resolved_at INTEGER
+      );
+      CREATE INDEX IF NOT EXISTS dream_proposals_status_idx ON dream_proposals(status, created_at);
+    `);
     this.state = emptyState(scheduler);
     this.catchUp();
   }
@@ -622,6 +676,7 @@ export class EventStore {
       case "unit.found":
       case "unit.reworded":
       case "unit.retired":
+      case "unit.restored":
       case "unit.linked":
       case "unit.probed":
       case "unit.observed":
@@ -632,6 +687,24 @@ export class EventStore {
           reason: e.type,
           changed_at: e.ts,
         });
+        break;
+      case "unit.split":
+        this.recordLearningChange({
+          source_kind: "unit",
+          source_id: e.payload.unit_id,
+          revision: seq,
+          reason: e.type,
+          changed_at: e.ts,
+        });
+        for (const part of e.payload.into) {
+          this.recordLearningChange({
+            source_kind: "unit",
+            source_id: part.unit_id,
+            revision: seq,
+            reason: "unit.split.child",
+            changed_at: e.ts,
+          });
+        }
         break;
       case "unit.merged":
         this.recordLearningChange({
@@ -1619,5 +1692,200 @@ export class EventStore {
       });
     }
     return out;
+  }
+
+  // --- Dream v2 Typed Diagnostic Cards (auto-graduating, NEVER read by live CHECK judge) ---
+
+  private parseDiagnosticRow(r: Record<string, unknown>): DiagnosticNoteRecord {
+    return {
+      id: String(r.id),
+      kind: r.kind === "confusion_pair" ? "confusion_pair" : "slip",
+      unit_ids: JSON.parse(String(r.unit_ids_json || "[]")) as string[],
+      evidence_attempt_ids: JSON.parse(String(r.evidence_attempt_ids_json || "[]")) as string[],
+      claim: String(r.claim ?? ""),
+      pass_streak_to_clear: Math.max(1, Number(r.pass_streak_to_clear ?? 2)),
+      clean_pass_streak: Math.max(0, Number(r.clean_pass_streak ?? 0)),
+      status: r.status === "graduated" ? "graduated" : "active",
+      created_at: Number(r.created_at ?? 0),
+      updated_at: Number(r.updated_at ?? 0),
+    };
+  }
+
+  listDiagnosticNotes(status: "active" | "graduated" | "all" = "active", unitId?: string): DiagnosticNoteRecord[] {
+    const rows =
+      status === "all"
+        ? (this.db.prepare("SELECT * FROM diagnostic_notes ORDER BY updated_at DESC LIMIT 64").all() as unknown as Record<string, unknown>[])
+        : (this.db
+            .prepare("SELECT * FROM diagnostic_notes WHERE status = ? ORDER BY updated_at DESC LIMIT 64")
+            .all(status) as unknown as Record<string, unknown>[]);
+    const list = rows.map((r) => this.parseDiagnosticRow(r));
+    return unitId ? list.filter((n) => n.unit_ids.includes(unitId)) : list;
+  }
+
+  upsertDiagnosticNote(args: {
+    id?: string;
+    kind: DiagnosticNoteKind;
+    unit_ids: string[];
+    evidence_attempt_ids: string[];
+    claim: string;
+    pass_streak_to_clear?: number;
+    now?: number;
+  }): DiagnosticNoteRecord | null {
+    const unitIds = [...new Set(args.unit_ids.map((s) => s.trim()).filter(Boolean))].slice(0, 4);
+    const evidenceIds = [...new Set(args.evidence_attempt_ids.map((s) => s.trim()).filter(Boolean))].slice(0, 6);
+    const claim = args.claim.trim().slice(0, 280);
+    if (unitIds.length === 0 || evidenceIds.length === 0 || claim.length < 8) return null;
+    const now = args.now ?? Date.now();
+    return this.runInTransaction(() => {
+      // Deduplicate against active notes sharing the same kind and sorted unit_ids.
+      const sig = `${args.kind}:${[...unitIds].sort().join(",")}`;
+      const active = this.listDiagnosticNotes("active");
+      const existing = active.find((n) => `${n.kind}:${[...n.unit_ids].sort().join(",")}` === sig);
+      if (existing) {
+        const mergedEvidence = [...new Set([...existing.evidence_attempt_ids, ...evidenceIds])].slice(-6);
+        this.db
+          .prepare(
+            `UPDATE diagnostic_notes
+             SET evidence_attempt_ids_json = ?, claim = ?, clean_pass_streak = 0, updated_at = ?
+             WHERE id = ?`,
+          )
+          .run(JSON.stringify(mergedEvidence), claim, now, existing.id);
+        return { ...existing, evidence_attempt_ids: mergedEvidence, claim, clean_pass_streak: 0, updated_at: now };
+      }
+      const id = args.id || uuidv7(now);
+      const streakTarget = Math.max(1, Math.min(5, Math.floor(args.pass_streak_to_clear ?? 2)));
+      this.db
+        .prepare(
+          `INSERT INTO diagnostic_notes
+            (id, kind, unit_ids_json, evidence_attempt_ids_json, claim, pass_streak_to_clear, clean_pass_streak, status, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, 0, 'active', ?, ?)`,
+        )
+        .run(id, args.kind, JSON.stringify(unitIds), JSON.stringify(evidenceIds), claim, streakTarget, now, now);
+      return {
+        id,
+        kind: args.kind,
+        unit_ids: unitIds,
+        evidence_attempt_ids: evidenceIds,
+        claim,
+        pass_streak_to_clear: streakTarget,
+        clean_pass_streak: 0,
+        status: "active",
+        created_at: now,
+        updated_at: now,
+      };
+    });
+  }
+
+  /** Deterministically advances clean pass streak on active diagnostic notes for `unitId` and graduates resolved notes. */
+  recordCleanUnitPassForDiagnostics(unitId: string, now = Date.now()): string[] {
+    return this.runInTransaction(() => {
+      const notes = this.listDiagnosticNotes("active", unitId);
+      const graduatedClaims: string[] = [];
+      for (const n of notes) {
+        const nextStreak = n.clean_pass_streak + 1;
+        const done = nextStreak >= n.pass_streak_to_clear;
+        this.db
+          .prepare("UPDATE diagnostic_notes SET clean_pass_streak = ?, status = ?, updated_at = ? WHERE id = ?")
+          .run(nextStreak, done ? "graduated" : "active", now, n.id);
+        if (done) graduatedClaims.push(n.claim);
+      }
+      return graduatedClaims;
+    });
+  }
+
+  /** Resets clean pass streak on active diagnostic notes for `unitId` after an `again` or `hard` probe. */
+  resetDiagnosticStreakForUnit(unitId: string, now = Date.now()): void {
+    this.runInTransaction(() => {
+      const notes = this.listDiagnosticNotes("active", unitId);
+      for (const n of notes) {
+        if (n.clean_pass_streak > 0) {
+          this.db
+            .prepare("UPDATE diagnostic_notes SET clean_pass_streak = 0, updated_at = ? WHERE id = ?")
+            .run(now, n.id);
+        }
+      }
+    });
+  }
+
+  // --- Dream v2 Proposal Inbox (merge / split / reword / preference — strictly human-approved) ---
+
+  private parseProposalRow(r: Record<string, unknown>): DreamProposalRecord {
+    const kind: DreamProposalKind =
+      r.kind === "merge" || r.kind === "split" || r.kind === "reword" ? r.kind : "preference";
+    const status = r.status === "accepted" || r.status === "dismissed" ? r.status : "pending";
+    return {
+      id: String(r.id),
+      kind,
+      payload: JSON.parse(String(r.payload_json || "{}")) as Record<string, unknown>,
+      rationale: String(r.rationale ?? ""),
+      evidence_refs: JSON.parse(String(r.evidence_refs_json || "[]")) as string[],
+      status,
+      created_at: Number(r.created_at ?? 0),
+      resolved_at: typeof r.resolved_at === "number" ? r.resolved_at : null,
+    };
+  }
+
+  getDreamProposal(id: string): DreamProposalRecord | null {
+    const r = this.db.prepare("SELECT * FROM dream_proposals WHERE id = ?").get(id) as Record<string, unknown> | undefined;
+    return r ? this.parseProposalRow(r) : null;
+  }
+
+  listDreamProposals(status: "pending" | "accepted" | "dismissed" | "all" = "pending"): DreamProposalRecord[] {
+    const rows =
+      status === "all"
+        ? (this.db.prepare("SELECT * FROM dream_proposals ORDER BY created_at DESC LIMIT 50").all() as unknown as Record<string, unknown>[])
+        : (this.db
+            .prepare("SELECT * FROM dream_proposals WHERE status = ? ORDER BY created_at DESC LIMIT 50")
+            .all(status) as unknown as Record<string, unknown>[]);
+    return rows.map((r) => this.parseProposalRow(r));
+  }
+
+  addDreamProposal(args: {
+    id?: string;
+    kind: DreamProposalKind;
+    payload: Record<string, unknown>;
+    rationale: string;
+    evidence_refs?: string[];
+    now?: number;
+  }): DreamProposalRecord | null {
+    const rationale = args.rationale.trim().slice(0, 320);
+    if (!rationale) return null;
+    const now = args.now ?? Date.now();
+    const canonPayload = canonicalJson(args.payload);
+    return this.runInTransaction(() => {
+      const pending = this.listDreamProposals("pending");
+      if (pending.some((p) => p.kind === args.kind && canonicalJson(p.payload) === canonPayload)) {
+        return null;
+      }
+      const id = args.id || uuidv7(now);
+      const refs = [...new Set((args.evidence_refs ?? []).map((s) => s.trim()).filter(Boolean))].slice(0, 6);
+      this.db
+        .prepare(
+          `INSERT INTO dream_proposals (id, kind, payload_json, rationale, evidence_refs_json, status, created_at, resolved_at)
+           VALUES (?, ?, ?, ?, ?, 'pending', ?, NULL)`,
+        )
+        .run(id, args.kind, JSON.stringify(args.payload), rationale, JSON.stringify(refs), now);
+      return {
+        id,
+        kind: args.kind,
+        payload: args.payload,
+        rationale,
+        evidence_refs: refs,
+        status: "pending",
+        created_at: now,
+        resolved_at: null,
+      };
+    });
+  }
+
+  resolveDreamProposal(id: string, status: "accepted" | "dismissed", now = Date.now()): DreamProposalRecord | null {
+    return this.runInTransaction(() => {
+      const existing = this.getDreamProposal(id);
+      if (!existing || existing.status !== "pending") return existing;
+      this.db
+        .prepare("UPDATE dream_proposals SET status = ?, resolved_at = ? WHERE id = ?")
+        .run(status, now, id);
+      return { ...existing, status, resolved_at: now };
+    });
   }
 }

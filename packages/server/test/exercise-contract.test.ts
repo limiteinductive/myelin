@@ -1954,4 +1954,200 @@ describe("ExerciseV2 contract & server-owned turn decision engine (Slices 1-3)",
     stores.close();
     reg.close();
   });
+
+  it("runs Dream v2 Sleep-Time Compiler safely: preserves human learner.md, never auto-retires/auto-merges, auto-links orphans, validates diagnostic notes with deterministic graduation, and applies accepted proposals", async () => {
+    const dir = tempDir();
+    const reg = new Registry(join(dir, "registry.sqlite"));
+    const stores = new Stores(join(dir, "users"));
+    const user = reg.createUser("dreamv2");
+    const store = stores.get(user.id);
+    const now = Date.now();
+
+    const uBase = uuidv7(now - 9000);
+    const uOrphan = uuidv7(now - 8000);
+    const uRetired = uuidv7(now - 7000);
+    store.append([
+      makeEvent(
+        "unit.found",
+        { unit_id: uBase, text: "Causal linear attention maintains S_t = S_{t-1} + k_t v_t^T.", kind: "concept", topic: "Linear Attention", rests_on: [], origin: "need", told: false, observe_only: false, message_id: null },
+        { id: uuidv7(now - 9000), device_id: "test", ts: now - 9000 },
+      ),
+      makeEvent(
+        "unit.found",
+        { unit_id: uOrphan, text: "DeltaNet erases along k_t before writing v_t.", kind: "mechanism", topic: "Linear Attention", rests_on: [], origin: "need", told: false, observe_only: false, message_id: null },
+        { id: uuidv7(now - 8000), device_id: "test", ts: now - 8000 },
+      ),
+      makeEvent(
+        "unit.found",
+        { unit_id: uRetired, text: "Linearity of expectation holds even for dependent variables.", kind: "result", topic: "Probability", rests_on: [], origin: "need", told: false, observe_only: false, message_id: null },
+        { id: uuidv7(now - 7000), device_id: "test", ts: now - 7000 },
+      ),
+      makeEvent(
+        "unit.retired",
+        { unit_id: uRetired, reason: "Retired by Dream compaction (mastered baseline)" },
+        { id: uuidv7(now - 6000), device_id: "test", ts: now - 6000 },
+      ),
+    ]);
+    // Verify unit.restored restores a retired unit cleanly
+    store.append([
+      makeEvent(
+        "unit.restored",
+        { unit_id: uRetired, reason: "Restored from Dream v1 auto-retirement" },
+        { id: uuidv7(now - 5000), device_id: "test", ts: now - 5000 },
+      ),
+    ]);
+    expect(store.state.units[uRetired]?.status).toBe("active");
+
+    // Human-owned learner.md must NEVER be overwritten by Dream v2
+    const humanPref = "## Notation & Explanation Style\n- Always use grad_x instead of dx.";
+    store.saveAgentMemory({
+      key: "learner",
+      content: humanPref,
+      last_dream_seq: 0,
+      last_dream_at: 0,
+      dream_count: 0,
+      updated_at: now - 4000,
+      updated_by: "learner",
+    });
+
+    // Record a real struggled attempt so diagnostic_notes can cite it
+    const badAttemptId = uuidv7(now - 3000);
+    store.upsertAttempt({
+      attempt_id: badAttemptId,
+      unit_id: uOrphan,
+      depth: "rebuild",
+      prompt: "Derive DeltaNet update.",
+      first_attempt: "S_t = S_{t-1} + k_t v_t^T",
+      turns: [{ user: "S_t = S_{t-1} + k_t v_t^T", coach: "Forgot the erase term." }],
+      status: "passed",
+      assistance_count: 1,
+      active_ms: 4000,
+      probe_id: uuidv7(now - 2900),
+      grade: "again",
+      result: { ok: true, grade: "again" },
+      created_at: now - 3000,
+      updated_at: now - 3000,
+    });
+
+    const mockFetch: typeof fetch = async (_url, init) => {
+      const bodyStr = String(init?.body ?? "");
+      if (bodyStr.includes("Sleep-Time Compiler")) {
+        return new Response(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  content: JSON.stringify({
+                    summary: "Linked DeltaNet to linear attention and recorded erase-term slip.",
+                    links: [{ unit_id: uOrphan, rests_on: [uBase] }],
+                    retire_ids: [uBase], // Must be ignored even if a model hallucinates it
+                    merges: [{ keep_id: uBase, merge_ids: [uOrphan], text: null }], // Must become proposal-only, NEVER auto-merged
+                    diagnostic_notes: [
+                      {
+                        kind: "slip",
+                        unit_ids: [uOrphan],
+                        evidence_attempt_ids: [badAttemptId],
+                        claim: "Omits the beta_t k_t k_t^T S_{t-1} erase term when writing DeltaNet updates.",
+                      },
+                      {
+                        kind: "slip",
+                        unit_ids: [uBase],
+                        evidence_attempt_ids: ["fake-nonexistent-attempt"], // Must be rejected!
+                        claim: "Hallucinated slip without valid attempt evidence.",
+                      },
+                    ],
+                    proposals: [
+                      {
+                        kind: "preference",
+                        payload: { section: "notation", rule: "Show tensor shapes as (B, T, D)." },
+                        rationale: "Learner repeatedly annotated shapes in (B, T, D).",
+                        evidence_refs: [badAttemptId],
+                      },
+                    ],
+                  }),
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          choices: [
+            {
+              message: {
+                content: JSON.stringify({
+                  setup: "DeltaNet update check.",
+                  requests: [{ id: "main", text: "Write the DeltaNet state update.", deliverable: "derivation" }],
+                  required: [{ id: "erase", requestId: "main", unitId: uOrphan, accepts: "Includes erase term." }],
+                  starter: null,
+                }),
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    };
+
+    const judge = new FastJudge({ apiKey: "test-key", fetchFn: mockFetch });
+    const app = createApp({ registry: reg, stores, judge });
+    const tok = reg.issueLink(user.id);
+    const loginRes = await app.fetch(
+      new Request("http://localhost/api/login", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ token: tok }),
+      }),
+    );
+    const cookie = loginRes.headers.get("set-cookie")!.split(";")[0]!;
+
+    const dreamRes = await app.fetch(
+      new Request("http://localhost/api/memory/dream", {
+        method: "POST",
+        headers: { "content-type": "application/json", cookie },
+        body: JSON.stringify({ force: true }),
+      }),
+    );
+    expect(dreamRes.status).toBe(200);
+
+    // 1. Human learner.md preserved verbatim; no auto-retire; no auto-merge; orphan auto-linked!
+    expect(store.getAgentMemory("learner")?.content).toBe(humanPref);
+    expect(store.getAgentMemory("learner")?.updated_by).toBe("learner");
+    expect(store.state.units[uBase]?.status).toBe("active");
+    expect(store.state.units[uOrphan]?.status).toBe("active");
+    expect(store.state.units[uOrphan]?.rests_on).toEqual([uBase]);
+
+    // 2. Only evidence-cited diagnostic note persisted; uncited hallucination dropped
+    const notes = store.listDiagnosticNotes("active");
+    expect(notes).toHaveLength(1);
+    expect(notes[0]!.claim).toContain("erase term");
+
+    // 3. Deterministic graduation after 2 clean passes (with streak reset on miss)
+    expect(store.recordCleanUnitPassForDiagnostics(uOrphan, now + 10)).toEqual([]);
+    store.resetDiagnosticStreakForUnit(uOrphan, now + 20);
+    expect(store.recordCleanUnitPassForDiagnostics(uOrphan, now + 30)).toEqual([]);
+    expect(store.recordCleanUnitPassForDiagnostics(uOrphan, now + 40)).toHaveLength(1);
+    expect(store.listDiagnosticNotes("active")).toHaveLength(0);
+
+    // 4. Proposals queued (preference + legacy merge converted to proposal) & accepting preference appends to learner.md
+    const proposals = store.listDreamProposals("pending");
+    const prefProp = proposals.find((p) => p.kind === "preference")!;
+    expect(prefProp).toBeTruthy();
+    expect(proposals.some((p) => p.kind === "merge")).toBe(true);
+
+    const accRes = await app.fetch(
+      new Request(`http://localhost/api/dream/proposals/${prefProp.id}/accept`, {
+        method: "POST",
+        headers: { "content-type": "application/json", cookie },
+      }),
+    );
+    expect(accRes.status).toBe(200);
+    expect(store.getAgentMemory("learner")?.content).toContain("Show tensor shapes as (B, T, D).");
+    expect(store.getAgentMemory("learner")?.content).toContain("Always use grad_x instead of dx.");
+
+    stores.close();
+    reg.close();
+  });
 });

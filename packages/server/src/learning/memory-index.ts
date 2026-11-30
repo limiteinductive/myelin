@@ -507,11 +507,15 @@ export function syncMemoryIndex(store: EventStore): { event_seq: number; change_
           e.type === "unit.found" ||
           e.type === "unit.reworded" ||
           e.type === "unit.retired" ||
+          e.type === "unit.restored" ||
           e.type === "unit.linked" ||
           e.type === "unit.probed" ||
           e.type === "unit.observed"
         ) {
           units.add(e.payload.unit_id);
+        } else if (e.type === "unit.split") {
+          units.add(e.payload.unit_id);
+          for (const part of e.payload.into) units.add(part.unit_id);
         } else if (e.type === "unit.merged") {
           units.add(e.payload.unit_id);
           for (const mid of e.payload.merged) units.add(mid);

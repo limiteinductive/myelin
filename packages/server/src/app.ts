@@ -287,6 +287,12 @@ function buildUnitPromptHistoryContext(
   if (neighbors.length > 0) {
     lines.push(`Related context: ${neighbors.join(" | ")}`);
   }
+  const activeNotes = store.listDiagnosticNotes("active", unit.id).slice(0, 2);
+  if (activeNotes.length > 0) {
+    lines.push(
+      `Known recurring slips/confusions to target with contrast/fix_bug (NEVER leak in setup): ${activeNotes.map((n) => `[${n.kind}] ${n.claim}`).join(" | ")}`,
+    );
+  }
   return lines.length > 0 ? lines.join("\n") : undefined;
 }
 
@@ -446,8 +452,8 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
   const frontiers = new FrontierStore(dataDir ? join(dataDir, "frontiers.json") : undefined);
   const dreamingUsers = new Set<string>();
   const idleDreamTimers = new Map<string, ReturnType<typeof setTimeout>>();
-  const AUTO_DREAM_IDLE_MS = 10 * 60_000;
-  const AUTO_DREAM_MIN_EVENTS = 3;
+  const AUTO_DREAM_IDLE_MS = 30 * 60_000;
+  const AUTO_DREAM_MIN_PROBES = 8;
 
   const learnerMemoryOf = (store: ReturnType<Stores["get"]>): string | undefined => {
     const content = store.getAgentMemory("learner")?.content.trim();
@@ -519,22 +525,17 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
       };
     }
 
-    const pendingCount = countMeaningfulEventsSince(store, fromSeq);
+    const pendingProbes = store
+      .read(fromSeq, 500)
+      .filter((e) => e.type === "unit.probed").length;
     const dreamCheckpoint = store.getConsumerCheckpoint("dream") ?? 0;
     const dreamWatermark = store.latestLearningChangeSeq();
     const pendingChanges = store
       .listLearningChanges(dreamCheckpoint, 500)
       .filter((ch) => ch.reason !== "memory.dream" && ch.reason !== "attempt.abandoned");
     const postRepChangeCount = pendingChanges.filter((ch) => ch.reason === "attempt.post_turn").length;
-    const meaningfulChangeCount = pendingChanges.filter(
-      (ch) =>
-        ch.reason === "attempt.post_turn" ||
-        ch.reason === "exploration.saved" ||
-        ch.reason === "unit.probed" ||
-        ch.reason === "unit.found" ||
-        ch.reason === "unit.reworded" ||
-        ch.reason === "unit.observed" ||
-        ch.reason === "memory.learner",
+    const newCrystallizedCount = pendingChanges.filter(
+      (ch) => ch.reason === "exploration.saved" || ch.reason === "briefing.saved",
     ).length;
     const recentExplorations = store
       .listExplorations(true)
@@ -542,9 +543,9 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
       .slice(0, 6);
     if (
       !opts.force &&
-      pendingCount < AUTO_DREAM_MIN_EVENTS &&
-      meaningfulChangeCount < AUTO_DREAM_MIN_EVENTS &&
+      pendingProbes < AUTO_DREAM_MIN_PROBES &&
       postRepChangeCount < 2 &&
+      newCrystallizedCount === 0 &&
       recentExplorations.length === 0
     ) {
       return {
@@ -555,7 +556,7 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
           last_dream_at: sinceAt,
           dream_count: 0,
           updated_at: 0,
-          updated_by: "dream",
+          updated_by: "learner",
         },
         log: null,
         skipped: true,
@@ -569,21 +570,36 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
       const { scores } = scoreAll(state, store.scheduler, now, store.listUnitDueOverrides());
       const activeUnits = Object.values(state.units).filter((u) => u.status === "active" && !u.observe_only);
 
+      const directReviews = new Map<string, number>();
+      for (const ev of Object.values(state.evidence)) {
+        if (ev.source === "probe") {
+          directReviews.set(ev.unit_id, (directReviews.get(ev.unit_id) ?? 0) + 1);
+        }
+      }
+
       const masteredUnits = activeUnits
-        .map((u) => ({ u, s: scores.get(u.id) }))
-        .filter(({ s }) => (s?.reviews ?? 0) >= 2 && (s?.p_imm ?? 0) >= 0.88)
+        .map((u) => ({ u, s: scores.get(u.id), rev: directReviews.get(u.id) ?? 0 }))
+        .filter(({ rev, s }) => rev >= 2 && (s?.p_imm ?? 0) >= 0.88)
         .sort((a, b) => (b.s?.p_imm ?? 0) - (a.s?.p_imm ?? 0))
         .slice(0, 25)
-        .map(({ u, s }) => ({ text: u.text, topic: u.topic, p_imm: s?.p_imm ?? 0, reviews: s?.reviews ?? 0 }));
+        .map(({ u, s, rev }) => ({ text: u.text, topic: u.topic, p_imm: s?.p_imm ?? 0, reviews: rev }));
 
       const shakyUnits = activeUnits
-        .map((u) => ({ u, s: scores.get(u.id) }))
-        .filter(({ s }) => (s?.reviews ?? 0) > 0 && (s?.p_imm ?? 0) < 0.78)
+        .map((u) => ({ u, s: scores.get(u.id), rev: directReviews.get(u.id) ?? 0 }))
+        .filter(({ rev, s }) => rev > 0 && (s?.p_imm ?? 0) < 0.78)
         .sort((a, b) => (a.s?.p_imm ?? 0) - (b.s?.p_imm ?? 0))
         .slice(0, 20)
-        .map(({ u, s }) => ({ text: u.text, topic: u.topic, p_imm: s?.p_imm ?? 0, reviews: s?.reviews ?? 0 }));
+        .map(({ u, s, rev }) => ({ text: u.text, topic: u.topic, p_imm: s?.p_imm ?? 0, reviews: rev }));
 
-      const attempts = store.listRecentAttempts(opts.force ? 0 : sinceAt, 12).map((a) => ({
+      const rawRecentAttempts = store.listRecentAttempts(opts.force ? 0 : sinceAt, 12);
+      const validStruggleAttemptIds = new Set(
+        rawRecentAttempts
+          .filter((a) => a.grade === "again" || a.grade === "hard" || a.status === "abandoned")
+          .map((a) => a.attempt_id),
+      );
+      const attempts = rawRecentAttempts.map((a) => ({
+        attempt_id: a.attempt_id,
+        unit_id: a.unit_id,
         prompt: a.prompt,
         unitText: state.units[a.unit_id]?.text ?? a.prompt,
         grade: a.grade,
@@ -606,6 +622,7 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
         }
       }
 
+      // Pass direct unit probe count (`directReviews`) — never synthetic FIRe counts — and full untruncated text.
       const allUnitsCatalog = activeUnits.slice(0, 80).map((u) => {
         const s = scores.get(u.id);
         return {
@@ -615,16 +632,24 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
           topic: u.topic,
           rests_on: u.rests_on,
           p_imm: s?.p_imm ?? 0,
-          reviews: s?.reviews ?? 0,
+          reviews: directReviews.get(u.id) ?? 0,
         };
       });
 
+      const activeDiagnostics = store.listDiagnosticNotes("active").map((n) => ({
+        id: n.id,
+        kind: n.kind,
+        unit_ids: n.unit_ids,
+        claim: n.claim,
+      }));
+
       const dreamed = await judge.dream({
         currentMemory: existing?.content ?? "",
-        updatedBy: existing?.updated_by ?? "dream",
+        updatedBy: existing?.updated_by ?? "learner",
         masteredUnits,
         shakyUnits,
         allUnits: allUnitsCatalog,
+        activeDiagnostics,
         recentAttempts: attempts,
         recentExplorations: recentExplorations.map((e) => ({
           title: e.title,
@@ -637,48 +662,15 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
         recentOverrides,
       });
 
-      // Conservative offline Map Compaction: apply validated merges, baseline retires, and missing DAG links.
-      let mergedCount = 0;
-      let retiredCount = 0;
+      // Dream v2 Sleep-Time Compiler split write authority:
+      // 1. NEVER auto-retire mastered units.
+      // 2. NEVER auto-execute destructive merges or splits.
+      // 3. NEVER overwrite human-owned learner.md content.
+      // 4. Auto-apply ONLY strictly additive, cycle-safe `unit.linked` edges on active units.
       let linkedCount = 0;
+      let diagCount = 0;
+      let proposalCount = 0;
       let evOffset = 1;
-      const compactedIds = new Set<string>();
-
-      for (const m of dreamed.merges ?? []) {
-        const liveState = store.state;
-        const keeper = resolveUnit(liveState, m.keep_id);
-        if (!keeper || keeper.status !== "active" || keeper.observe_only || compactedIds.has(keeper.id)) continue;
-        const validMerged = m.merge_ids
-          .map((id) => resolveUnit(liveState, id))
-          .filter((u): u is Unit => Boolean(u && u.status === "active" && !u.observe_only && u.id !== keeper.id && !compactedIds.has(u.id)))
-          .map((u) => u.id);
-        if (validMerged.length === 0) continue;
-        const ev = makeEvent(
-          "unit.merged",
-          { unit_id: keeper.id, merged: validMerged, text: m.text?.trim() || null },
-          { id: uuidv7(now + evOffset++), device_id: DRILL_DEVICE, ts: now + evOffset },
-        );
-        store.append([ev]);
-        for (const id of validMerged) compactedIds.add(id);
-        mergedCount += validMerged.length;
-      }
-
-      for (const rid of dreamed.retire_ids ?? []) {
-        const liveState = store.state;
-        const target = resolveUnit(liveState, rid);
-        const s = target ? scores.get(target.id) : undefined;
-        if (!target || target.status !== "active" || target.observe_only || compactedIds.has(target.id)) continue;
-        // Safety rail: only auto-retire genuinely mastered baseline units.
-        if ((s?.reviews ?? 0) < 3 || (s?.p_imm ?? 0) < 0.9) continue;
-        const ev = makeEvent(
-          "unit.retired",
-          { unit_id: target.id, reason: "Retired by Dream compaction (mastered baseline)" },
-          { id: uuidv7(now + evOffset++), device_id: DRILL_DEVICE, ts: now + evOffset },
-        );
-        store.append([ev]);
-        compactedIds.add(target.id);
-        retiredCount++;
-      }
 
       for (const l of dreamed.links ?? []) {
         const liveState = store.state;
@@ -704,28 +696,61 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
         linkedCount++;
       }
 
-      const compactNotes: string[] = [];
-      if (mergedCount > 0) compactNotes.push(`merged ${mergedCount} duplicate${mergedCount === 1 ? "" : "s"}`);
-      if (retiredCount > 0) compactNotes.push(`retired ${retiredCount} mastered`);
-      if (linkedCount > 0) compactNotes.push(`linked ${linkedCount} prereq${linkedCount === 1 ? "" : "s"}`);
-      const finalSummary =
-        compactNotes.length > 0 ? `${dreamed.summary} (Compaction: ${compactNotes.join(", ")}.)` : dreamed.summary;
+      const promotedClaims: string[] = [];
+      for (const d of dreamed.diagnostic_notes ?? []) {
+        const validUnits = d.unit_ids.filter((uid) => {
+          const u = resolveUnit(store.state, uid);
+          return Boolean(u && u.status === "active" && !u.observe_only);
+        });
+        const validEvidence = d.evidence_attempt_ids.filter((aid) => validStruggleAttemptIds.has(aid));
+        if (validUnits.length === 0 || validEvidence.length === 0) continue;
+        const saved = store.upsertDiagnosticNote({
+          kind: d.kind,
+          unit_ids: validUnits,
+          evidence_attempt_ids: validEvidence,
+          claim: d.claim,
+          now,
+        });
+        if (saved) {
+          diagCount++;
+          promotedClaims.push(saved.claim);
+        }
+      }
 
+      for (const p of dreamed.proposals ?? []) {
+        const saved = store.addDreamProposal({
+          kind: p.kind,
+          payload: p.payload,
+          rationale: p.rationale,
+          evidence_refs: p.evidence_refs,
+          now,
+        });
+        if (saved) proposalCount++;
+      }
+
+      const compilerNotes: string[] = [];
+      if (linkedCount > 0) compilerNotes.push(`linked ${linkedCount} prereq${linkedCount === 1 ? "" : "s"}`);
+      if (diagCount > 0) compilerNotes.push(`recorded ${diagCount} diagnostic note${diagCount === 1 ? "" : "s"}`);
+      if (proposalCount > 0) compilerNotes.push(`queued ${proposalCount} proposal${proposalCount === 1 ? "" : "s"}`);
+      const finalSummary =
+        compilerNotes.length > 0 ? `${dreamed.summary} (${compilerNotes.join(", ")}.)` : dreamed.summary;
+
+      // Preserve human-owned learner.md content and authorship untouched!
       const updated: AgentMemoryRecord = {
         key: "learner",
-        content: dreamed.memory,
+        content: existing?.content ?? "",
         last_dream_seq: store.head,
         last_dream_at: now,
         dream_count: (existing?.dream_count ?? 0) + 1,
-        updated_at: now,
-        updated_by: "dream",
+        updated_at: existing?.updated_at ?? now,
+        updated_by: existing?.updated_by ?? "learner",
       };
       const log: DreamLogRecord = {
         id: uuidv7(now),
         from_seq: fromSeq,
         to_seq: store.head,
         summary: finalSummary,
-        promoted: dreamed.promoted,
+        promoted: promotedClaims,
         graduated: dreamed.graduated,
         created_at: now,
       };
@@ -734,6 +759,46 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
         store.addDreamLog(log);
         store.setConsumerCheckpoint("dream", dreamWatermark, now);
       });
+
+      // Sleep-Time Compute: pre-warm personalized exercises for top upcoming due units (next 18h)
+      // grounded in active diagnostic_notes (0ms hot-path latency, zero grading impact).
+      if (judge.enabled) {
+        const postState = store.state;
+        const postScores = scoreAll(postState, store.scheduler, now + 50, store.listUnitDueOverrides()).scores;
+        const postActive = Object.values(postState.units).filter((u) => u.status === "active" && !u.observe_only);
+        const upcoming18h = rankDrillCandidates(
+          postActive.filter((u) => {
+            const s = postScores.get(u.id);
+            return !s || s.reviews === 0 || (s.next_in_ms ?? 0) <= 18 * 3_600_000;
+          }),
+          postState,
+          postScores,
+        ).slice(0, 4);
+        if (upcoming18h.length > 0) {
+          const mem = learnerMemoryOf(store);
+          judge.warmPrompts(
+            upcoming18h.map((item) => {
+              const d = pickDrillDepth(item, postState);
+              const ro = item.rests_on.map((id) => postState.units[id]?.text ?? id);
+              const st = unitExposureStats(postState, item.id, d, now + 50);
+              const m = pickRepModality(item, postState, d);
+              return {
+                userId,
+                unit: item,
+                restsOn: ro,
+                depth: d,
+                variant: st.depthExposures,
+                priorPrompts: st.priorPrompts,
+                delayedTransfer: st.passes >= 1 && st.daysSinceLastExposure >= 5,
+                learnerMemory: mem,
+                situationalContext: buildUnitPromptHistoryContext(postState, store, item, now + 50),
+                modality: m,
+              };
+            }),
+          );
+        }
+      }
+
       return { memory: updated, log };
     } finally {
       dreamingUsers.delete(userId);
@@ -4417,6 +4482,11 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
             };
           }),
         );
+        if (!verdict.unscored) {
+          const cleanUnassisted = (finalGradeCheck === "good" || finalGradeCheck === "easy") && (verdict.decision?.effectiveHints ?? 0) === 0;
+          if (cleanUnassisted) store.recordCleanUnitPassForDiagnostics(u.id, now + 2);
+          else if (finalGradeCheck === "again" || finalGradeCheck === "hard") store.resetDiagnosticStreakForUnit(u.id, now + 2);
+        }
         scheduleIdleDream(user.id, store);
       }
 
@@ -5118,6 +5188,11 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
             };
           }),
         );
+        if (!verdict.unscored) {
+          const cleanUnassisted = (finalGrade === "good" || finalGrade === "easy") && (verdict.decision?.effectiveHints ?? 0) === 0;
+          if (cleanUnassisted) store.recordCleanUnitPassForDiagnostics(u.id, now + 2);
+          else if (finalGrade === "again" || finalGrade === "hard") store.resetDiagnosticStreakForUnit(u.id, now + 2);
+        }
         scheduleIdleDream(user.id, store);
       }
 
@@ -5691,8 +5766,164 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
       updated_by: "dream" as const,
     };
     const logs = store.listDreamLogs(8);
+    const diagnostic_notes = store.listDiagnosticNotes("active");
+    const proposals = store.listDreamProposals("pending");
     const pending_events = countMeaningfulEventsSince(store, memory.last_dream_seq);
-    return c.json({ memory, logs, dreaming: dreamingUsers.has(user.id), pending_events });
+    return c.json({ memory, logs, diagnostic_notes, proposals, dreaming: dreamingUsers.has(user.id), pending_events });
+  });
+
+  app.get("/api/dream/proposals", (c) => {
+    const { user } = c.get("session");
+    const store = stores.get(user.id);
+    const statusParam = c.req.query("status");
+    const status =
+      statusParam === "accepted" || statusParam === "dismissed" || statusParam === "all" ? statusParam : "pending";
+    return c.json({
+      proposals: store.listDreamProposals(status),
+      diagnostic_notes: store.listDiagnosticNotes("active"),
+    });
+  });
+
+  app.post("/api/dream/proposals/:id/dismiss", (c) => {
+    const { user } = c.get("session");
+    const store = stores.get(user.id);
+    const id = c.req.param("id");
+    const resolved = store.resolveDreamProposal(id, "dismissed");
+    if (!resolved) return c.json({ error: "unknown proposal" }, 404);
+    return c.json({ ok: true, proposal: resolved });
+  });
+
+  app.post("/api/dream/proposals/:id/accept", (c) => {
+    const { user } = c.get("session");
+    const store = stores.get(user.id);
+    store.catchUp();
+    const id = c.req.param("id");
+    const prop = store.getDreamProposal(id);
+    if (!prop) return c.json({ error: "unknown proposal" }, 404);
+    if (prop.status !== "pending") return c.json({ ok: true, proposal: prop, already_resolved: true });
+
+    const now = Date.now();
+    if (prop.kind === "merge") {
+      const keepId = typeof prop.payload.keep_id === "string" ? prop.payload.keep_id.trim() : "";
+      const mergeIdsRaw = Array.isArray(prop.payload.merge_ids) ? prop.payload.merge_ids : [];
+      const keeper = resolveUnit(store.state, keepId);
+      if (!keeper || keeper.status !== "active" || keeper.observe_only) {
+        return c.json({ error: "merge target is no longer active" }, 409);
+      }
+      const validMerged = mergeIdsRaw
+        .filter((x): x is string => typeof x === "string")
+        .map((mid) => resolveUnit(store.state, mid))
+        .filter((u): u is Unit => Boolean(u && u.status === "active" && !u.observe_only && u.id !== keeper.id))
+        .map((u) => u.id);
+      if (validMerged.length === 0) return c.json({ error: "no active units to merge" }, 409);
+      const newText = typeof prop.payload.text === "string" && prop.payload.text.trim().length > 4 ? prop.payload.text.trim() : null;
+      store.runInTransaction(() => {
+        store.append([
+          makeEvent(
+            "unit.merged",
+            { unit_id: keeper.id, merged: validMerged, text: newText },
+            { id: uuidv7(now), device_id: DRILL_DEVICE, ts: now },
+          ),
+        ]);
+        store.resolveDreamProposal(id, "accepted", now);
+      });
+      judge.invalidateUnitCache(keeper.id, user.id);
+      store.abandonUntouchedActiveAttempts(keeper.id, now);
+      for (const mid of validMerged) {
+        judge.invalidateUnitCache(mid, user.id);
+        store.abandonUntouchedActiveAttempts(mid, now);
+      }
+      return c.json({ ok: true, proposal: store.getDreamProposal(id) });
+    }
+
+    if (prop.kind === "reword") {
+      const unitId = typeof prop.payload.unit_id === "string" ? prop.payload.unit_id.trim() : "";
+      const newText = typeof prop.payload.text === "string" ? prop.payload.text.trim() : "";
+      const target = resolveUnit(store.state, unitId);
+      if (!target || target.status !== "active" || newText.length <= 4) {
+        return c.json({ error: "reword target is invalid or no longer active" }, 409);
+      }
+      store.runInTransaction(() => {
+        store.append([
+          makeEvent(
+            "unit.reworded",
+            { unit_id: target.id, text: newText, by: "learner" },
+            { id: uuidv7(now), device_id: DRILL_DEVICE, ts: now },
+          ),
+        ]);
+        store.resolveDreamProposal(id, "accepted", now);
+      });
+      judge.invalidateUnitCache(target.id, user.id);
+      store.abandonUntouchedActiveAttempts(target.id, now);
+      return c.json({ ok: true, proposal: store.getDreamProposal(id) });
+    }
+
+    if (prop.kind === "split") {
+      const unitId = typeof prop.payload.unit_id === "string" ? prop.payload.unit_id.trim() : "";
+      const target = resolveUnit(store.state, unitId);
+      if (!target || target.status !== "active" || target.observe_only) {
+        return c.json({ error: "split target is no longer active" }, 409);
+      }
+      // Guard: refuse splitting a parent with an active in-progress attempt that already has learner turns.
+      const openAttempt = store.getActiveAttempts().find((a) => a.unit_id === target.id && a.turns.length > 0);
+      if (openAttempt) {
+        return c.json({ error: "cannot split unit while an in-progress attempt is active" }, 409);
+      }
+      const rawInto = Array.isArray(prop.payload.into) ? prop.payload.into : [];
+      const specs = rawInto
+        .filter((x): x is Record<string, unknown> => Boolean(x && typeof x === "object" && typeof (x as { text?: unknown }).text === "string"))
+        .slice(0, 2)
+        .map((x, idx) => ({
+          unit_id: uuidv7(now + idx + 1),
+          text: String(x.text).trim(),
+          kind: typeof x.kind === "string" && x.kind.trim() ? x.kind.trim() : target.kind,
+          topic: target.topic,
+          rests_on: Array.isArray(x.rests_on)
+            ? x.rests_on.filter((pid): pid is string => typeof pid === "string" && Boolean(store.state.units[pid]?.status === "active"))
+            : target.rests_on,
+        }))
+        .filter((s) => s.text.length > 4);
+      if (specs.length < 2) return c.json({ error: "split proposal needs 2 valid children" }, 400);
+      store.runInTransaction(() => {
+        store.abandonUntouchedActiveAttempts(target.id, now);
+        store.append([
+          makeEvent(
+            "unit.split",
+            { unit_id: target.id, into: specs },
+            { id: uuidv7(now), device_id: DRILL_DEVICE, ts: now },
+          ),
+        ]);
+        store.resolveDreamProposal(id, "accepted", now);
+      });
+      judge.invalidateUnitCache(target.id, user.id);
+      return c.json({ ok: true, proposal: store.getDreamProposal(id), children: specs.map((s) => s.unit_id) });
+    }
+
+    if (prop.kind === "preference") {
+      const rule = typeof prop.payload.rule === "string" ? prop.payload.rule.trim() : "";
+      if (!rule) return c.json({ error: "preference proposal missing rule" }, 400);
+      const section = prop.payload.section === "scope" ? "## Background & Active Arcs" : "## Notation & Explanation Style";
+      const prev = store.getAgentMemory("learner");
+      const base = prev?.content.trim() ?? "";
+      const nextContent = base.includes(section)
+        ? base.replace(section, `${section}\n- ${rule}`)
+        : `${base ? `${base}\n\n` : ""}${section}\n- ${rule}`;
+      store.runInTransaction(() => {
+        store.saveAgentMemory({
+          key: "learner",
+          content: nextContent.slice(0, 4000),
+          last_dream_seq: prev?.last_dream_seq ?? 0,
+          last_dream_at: prev?.last_dream_at ?? 0,
+          dream_count: prev?.dream_count ?? 0,
+          updated_at: now,
+          updated_by: "learner",
+        });
+        store.resolveDreamProposal(id, "accepted", now);
+      });
+      return c.json({ ok: true, proposal: store.getDreamProposal(id), memory: store.getAgentMemory("learner") });
+    }
+
+    return c.json({ error: "unsupported proposal kind" }, 400);
   });
 
   app.put("/api/memory", async (c) => {

@@ -151,6 +151,7 @@ export const payloads = {
   /** `merged` units fold into the surviving `unit_id`. */
   "unit.merged": z.object({ unit_id: Id, merged: z.array(Id).min(1), text: z.string().min(1).nullable().default(null) }),
   "unit.retired": z.object({ unit_id: Id, reason: z.string().nullable().default(null) }),
+  "unit.restored": z.object({ unit_id: Id, reason: z.string().nullable().default(null) }),
 
   "unit.probed": z.union([ProbeCorrection, ProbeRecord]),
   "unit.observed": z.object({

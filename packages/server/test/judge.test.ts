@@ -494,7 +494,7 @@ for await (const line of rl) {
     const mockFetch: typeof fetch = async (_url, init) => {
       const body = String(init?.body ?? "");
       bodies.push(body);
-      if (body.includes("offline memory consolidation")) {
+      if (body.includes("Sleep-Time Compiler")) {
         return new Response(
           JSON.stringify({
             choices: [
@@ -530,17 +530,18 @@ for await (const line of rl) {
       );
     };
     const judge = new FastJudge({ apiKey: "test-key", fetchFn: mockFetch });
+    const humanMem = "## Background & Active Arcs\n- Strong PyTorch intuition.\n## Notation & Explanation Style\n- Prefers explicit tensor shapes.";
     const res = await judge.dream({
-      currentMemory: "",
-      updatedBy: "dream",
+      currentMemory: humanMem,
+      updatedBy: "learner",
       masteredUnits: [{ text: "1/sqrt(d_k) scaling prevents softmax saturation", p_imm: 0.94, reviews: 3 }],
       shakyUnits: [{ text: "RMSNorm gamma has shape (d,) not (B,)", p_imm: 0.4, reviews: 1 }],
       recentAttempts: [],
       recentExplorations: [],
       recentOverrides: [],
     });
-    expect(res.memory).toContain("Baseline & Horizons");
-    expect(res.promoted).toEqual(["Flips batch vs feature dims on broadcast"]);
+    // Dream v2 preserves human-owned memory verbatim (no silent prose overwrites)
+    expect(res.memory).toBe(humanMem);
     expect(res.graduated).toEqual(["1/sqrt(d_k) variance scaling"]);
 
     const prompt = await judge.promptFor(
@@ -798,10 +799,16 @@ for await (const line of rl) {
       recentExplorations: [],
       recentOverrides: [],
     });
-    expect(dreamed.merges).toEqual([
-      { keep_id: "u_p1", merge_ids: ["u_p2"], text: "Poisson PMF: P(Y=y|lambda) = lambda^y e^-lambda / y!" },
+    // Dream v2 converts legacy merges into proposal-only items, ignores retire_ids, and preserves additive links.
+    expect(dreamed.merges).toBeUndefined();
+    expect(dreamed.proposals).toEqual([
+      {
+        kind: "merge",
+        payload: { keep_id: "u_p1", merge_ids: ["u_p2"], text: "Poisson PMF: P(Y=y|lambda) = lambda^y e^-lambda / y!" },
+        rationale: "Consolidate duplicate units testing the same skill.",
+        evidence_refs: ["u_p1", "u_p2"],
+      },
     ]);
-    expect(dreamed.retire_ids).toEqual(["u_old"]);
     expect(dreamed.links).toEqual([{ unit_id: "u_child", rests_on: ["u_p1"] }]);
   });
 

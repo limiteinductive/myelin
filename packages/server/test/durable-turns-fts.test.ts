@@ -226,7 +226,7 @@ describe("PR 1A: durable post-rep turns, atomic transactions, learning_changes &
     let lastDreamPayloadText = "";
     const mockFetch: typeof fetch = async (_url, init) => {
       const bodyStr = typeof init?.body === "string" ? init.body : "";
-      if (bodyStr.includes("offline memory consolidation")) {
+      if (bodyStr.includes("Sleep-Time Compiler")) {
         dreamCalls++;
         lastDreamPayloadText = bodyStr;
         return new Response(

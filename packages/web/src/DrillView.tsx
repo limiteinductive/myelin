@@ -3987,35 +3987,17 @@ export function DrillView() {
         {/* Thread-level crystallization summary & optional immediate settle for saved Explorations */}
         <Show when={activeExploration()}>
           {(exp) => {
-            const settledCount = () => beats().filter((b) => !b.pending && !isFailedBeat(b)).length;
-            const effectiveTurns = () => Math.max(settledCount(), exp()?.total_turns ?? 0);
-            const hasUncrystallized = () => effectiveTurns() > (exp()?.crystallized_turn_count ?? 0);
             const crystallizedList = () => exp()?.crystallized_units ?? [];
             return (
-              <Show when={crystallizedList().length > 0 || (hasUncrystallized() && !busy())}>
+              <Show when={crystallizedList().length > 0}>
                 <div class="v2-explore-settle">
-                  <Show when={crystallizedList().length > 0}>
-                    <div class="v2-explore-crystallized">
-                      <AddedUnitsList
-                        items={crystallizedList()}
-                        removingId={removingId()}
-                        onUndo={(u) => void handleUndoAddedUnit(u)}
-                      />
-                    </div>
-                  </Show>
-                  <Show when={hasUncrystallized() && !busy()}>
-                    <div class="v2-explore-settle-bar">
-                      <button
-                        type="button"
-                        class="v2-explore-settle-btn"
-                        disabled={crystallizing()}
-                        data-tip="Distill 0–2 practice units now (also runs automatically when you leave or archive)"
-                        onClick={() => void triggerManualCrystallize()}
-                      >
-                        {crystallizing() ? "Saving to practice…" : "Save to practice"}
-                      </button>
-                    </div>
-                  </Show>
+                  <div class="v2-explore-crystallized">
+                    <AddedUnitsList
+                      items={crystallizedList()}
+                      removingId={removingId()}
+                      onUndo={(u) => void handleUndoAddedUnit(u)}
+                    />
+                  </div>
                 </div>
               </Show>
             );

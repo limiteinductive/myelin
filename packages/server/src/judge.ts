@@ -325,12 +325,26 @@ export interface DreamLinkProposal {
   rests_on: string[];
 }
 
+export interface DreamDiagnosticCandidate {
+  kind: "slip" | "confusion_pair";
+  unit_ids: string[];
+  evidence_attempt_ids: string[];
+  claim: string;
+}
+
+export interface DreamProposalCandidate {
+  kind: "merge" | "split" | "reword" | "preference";
+  payload: Record<string, unknown>;
+  rationale: string;
+  evidence_refs: string[];
+}
+
 export interface DreamInput {
   currentMemory: string;
   updatedBy: "dream" | "learner";
   masteredUnits: { text: string; topic?: string | null; p_imm: number; reviews: number }[];
   shakyUnits: { text: string; topic?: string | null; p_imm: number; reviews: number }[];
-  /** Full active unit catalog (compact) so Dream can compact duplicates, link prereqs, and retire baseline trivia. */
+  /** Full active unit catalog (untruncated) so Dream can wire orphan prerequisites and propose merges/splits/rewords. */
   allUnits?: {
     id: string;
     text: string;
@@ -340,7 +354,15 @@ export interface DreamInput {
     p_imm: number;
     reviews: number;
   }[];
+  activeDiagnostics?: {
+    id: string;
+    kind: "slip" | "confusion_pair";
+    unit_ids: string[];
+    claim: string;
+  }[];
   recentAttempts: {
+    attempt_id?: string;
+    unit_id?: string;
     prompt: string;
     unitText: string;
     grade: string | null;
@@ -361,8 +383,9 @@ export interface DreamResult {
   promoted: string[];
   graduated: string[];
   merges?: DreamMergeProposal[] | undefined;
-  retire_ids?: string[] | undefined;
   links?: DreamLinkProposal[] | undefined;
+  diagnostic_notes?: DreamDiagnosticCandidate[] | undefined;
+  proposals?: DreamProposalCandidate[] | undefined;
 }
 
 export interface PlannedBriefingCrux {
@@ -4312,52 +4335,40 @@ STRICT RULES:
   }
 
   /**
-   * Offline "Dream" consolidation pass (inspired by Anthropic's Components of Agent Memory):
-   * Reviews recent drills, explorations, overrides, and mastery evidence to produce a ruthlessly
-   * lean, always-loaded learner.md (~<=350 words), promoting recurring patterns and graduating
-   * resolved blind spots so the agent's model of the learner grows with them.
+   * Dream v2 ("Sleep-Time Compiler"):
+   * Produces strictly typed, verifiable offline artifacts WITHOUT silently rewriting `learner.md`,
+   * WITHOUT retiring mastered units, and WITHOUT auto-executing destructive merges/splits:
+   * - `links`: cycle-safe prerequisite edges on unlinked (`rests_on=[]`) units (auto-applied).
+   * - `diagnostic_notes`: evidence-cited slips & confusion pairs (read ONLY by offline prompt/exercise gen & Explore; auto-graduated deterministically by server code after clean passes).
+   * - `proposals`: human-approved proposals for `merge`, `split`, `reword`, or `preference` additions.
    */
   async dream(input: DreamInput): Promise<DreamResult> {
     if (!this.apiKey && !this.plannerWorker && !this.agyWorker) {
       throw new Error("Configure OPENROUTER_API_KEY or MYELIN_JUDGE_MODEL to run Dream consolidation.");
     }
 
-    const sys = `You are Myelin's offline memory consolidation ("Dream") pass.
-Distill raw recent learning sessions into ONE ruthlessly lean, always-loaded Markdown file ("learner.md", STRICT MAX 200 WORDS) that helps future coaching and prompt-generation turns meet this human where they actually are.
+    const sys = `You are Myelin's Dream v2 ("Sleep-Time Compiler").
+You DO NOT rewrite learner.md and you NEVER retire mastered units (FSRS/RWKV intervals already handle mastery).
+Instead, analyze the recent delta + active unit catalog and emit ONLY strictly typed, evidence-grounded artifacts:
 
-CORE PRINCIPLES:
-1. NEVER list individual units, paper constants, or specific derivative formulas (the Knowledge Map and per-unit dossiers already carry those!). Store ONLY durable, cross-topic patterns in exactly 3 compact sections:
-   - ## Background & Active Arcs — domains they already hold cold + active multi-day learning arcs.
-   - ## Notation & Explanation Style — explicit notation preferences (e.g. grad_x over dx) and explanation styles that click (e.g. step-by-step algebra before geometric shortcuts, shape traces, code vs prose).
-   - ## Cross-Cutting Habits — recurring cross-topic technical watchouts or thinking moves (NEVER one-off typos, NEVER blame terse active-recall answers, and NEVER write prompt-generation directives like "prompt upfront for complete expressions" or "require multi-part answers"!).
-2. GRADUATE RESOLVED PATTERNS: If an old watchout in Current memory is clearly mastered across reviews, REMOVE it and record it in "graduated".
-3. QUARANTINE SCOPE: learner.md describes the learner's background, notation/explanation preferences, and recurring conceptual watchouts ONLY—never meta-instructions telling prompt generators to make questions longer, stricter, or multi-part.
-4. RESPECT HUMAN EDITS: If Current memory was edited by the learner (updated_by="learner"), preserve their explicit preferences unless superseded.
-5. STAY STRICTLY UNDER 200 WORDS. Prune aggressively.
-6. CONSERVATIVE MAP COMPACTION (when Active unit catalog is provided):
-   - "merges" (max 3): ONLY merge genuine duplicates or near-identical restatements.
-   - "retire_ids" (max 3): ONLY retire trivially mastered baseline vocabulary/facts with reviews >= 3 and P >= 90%.
-   - "links" (max 6): Actively link unlinked (rests_on=[]) units to their direct prerequisite unit IDs in the catalog (no cycles).
-   - If nothing clearly warrants compaction, return empty arrays [].
+1. "links" (max 6, auto-applied):
+   - Wire unlinked (rests_on=[]) active units to their TRUE direct prerequisite unit IDs from the catalog.
+   - Never create cycles. Never add speculative/weak links.
+
+2. "diagnostic_notes" (max 3, used ONLY by offline contrast/fix_bug/mcq exercise generation — NEVER by live grading):
+   - Record concrete recurring technical slips ("slip") or confused unit pairs ("confusion_pair") directly observed in recent again/hard attempts.
+   - CRITICAL: Every diagnostic note MUST cite at least one exact attempt_id from "Recent drill transcripts" (from an again/hard attempt) in "evidence_attempt_ids" and exact catalog unit IDs in "unit_ids".
+   - NEVER blame terse answers, NEVER emit prompt-strictness directives, and NEVER duplicate already-active diagnostic notes.
+
+3. "proposals" (max 4, strictly proposal-only — shown to the learner for 1-click Accept/Dismiss):
+   - kind="merge": payload {"keep_id": string, "merge_ids": string[], "text": string|null} — ONLY true duplicates testing the exact same skill.
+   - kind="split": payload {"unit_id": string, "into": [{"text": string, "kind": string, "rests_on": string[]}]} (exactly 2 crisp single-claim children) — ONLY when a multi-claim unit caused partial-clause friction across attempts.
+   - kind="reword": payload {"unit_id": string, "text": string} — when stripping excess examples/fluff leaves ONE cleaner claim without losing review history.
+   - kind="preference": payload {"section": "notation"|"scope", "rule": string} — ONLY when the learner explicitly expressed a durable notation/framing/scope preference (e.g. "use grad_x instead of dx") not already in Current preferences.
+   - Every proposal MUST include a crisp 1-sentence "rationale" and exact unit/attempt IDs in "evidence_refs".
 
 Return ONLY valid JSON:
-{"memory": string, "summary": string, "promoted": string[], "graduated": string[], "merges": [{"keep_id": string, "merge_ids": string[], "text": string|null}], "retire_ids": string[], "links": [{"unit_id": string, "rests_on": string[]}]}`;
-
-    const masteredBlock =
-      input.masteredUnits.length > 0
-        ? input.masteredUnits
-            .slice(0, 25)
-            .map((u) => `- ${u.text} (P=${Math.round(u.p_imm * 100)}%, ${u.reviews} reviews${u.topic ? `, ${u.topic}` : ""})`)
-            .join("\n")
-        : "(none yet)";
-
-    const shakyBlock =
-      input.shakyUnits.length > 0
-        ? input.shakyUnits
-            .slice(0, 20)
-            .map((u) => `- ${u.text} (P=${Math.round(u.p_imm * 100)}%, ${u.reviews} reviews${u.topic ? `, ${u.topic}` : ""})`)
-            .join("\n")
-        : "(none yet)";
+{"summary": string, "links": [{"unit_id": string, "rests_on": string[]}], "diagnostic_notes": [{"kind": "slip"|"confusion_pair", "unit_ids": string[], "evidence_attempt_ids": string[], "claim": string}], "proposals": [{"kind": "merge"|"split"|"reword"|"preference", "payload": object, "rationale": string, "evidence_refs": string[]}]}`;
 
     const attemptsBlock =
       input.recentAttempts.length > 0
@@ -4375,7 +4386,9 @@ Return ONLY valid JSON:
                       .map((t) => `    Learner: ${t.user.slice(0, 260)}\n    Coach: ${t.coach.slice(0, 220)}`)
                       .join("\n")}`
                   : "";
-              return `Rep ${i + 1} [${a.status}, grade=${a.grade ?? "?"}] Unit: ${a.unitText.slice(0, 160)}\nPrompt: ${a.prompt.slice(0, 180)}\n${turnLines}${postLines}`;
+              const idTag = a.attempt_id ? ` attempt_id=${a.attempt_id}` : "";
+              const unitTag = a.unit_id ? ` unit_id=${a.unit_id}` : "";
+              return `Rep ${i + 1} [${a.status}, grade=${a.grade ?? "?"}${idTag}${unitTag}] Unit: ${a.unitText}\nPrompt: ${a.prompt.slice(0, 220)}\n${turnLines}${postLines}`;
             })
             .join("\n\n")
         : "(no recent drill transcripts)";
@@ -4398,7 +4411,14 @@ Return ONLY valid JSON:
       input.recentOverrides.length > 0
         ? input.recentOverrides
             .slice(0, 12)
-            .map((o) => `- ${o.unitText.slice(0, 120)} -> ${o.grade}${o.note ? ` (${o.note})` : ""}`)
+            .map((o) => `- ${o.unitText.slice(0, 160)} -> ${o.grade}${o.note ? ` (${o.note})` : ""}`)
+            .join("\n")
+        : "(none)";
+
+    const diagnosticsBlock =
+      input.activeDiagnostics && input.activeDiagnostics.length > 0
+        ? input.activeDiagnostics
+            .map((d) => `- [${d.kind}] units=[${d.unit_ids.join(",")}] ${d.claim}`)
             .join("\n")
         : "(none)";
 
@@ -4408,18 +4428,17 @@ Return ONLY valid JSON:
             .slice(0, 80)
             .map(
               (u) =>
-                `- [${u.id}] (${u.kind}, P=${Math.round(u.p_imm * 100)}%, ${u.reviews} rev${u.topic ? `, topic="${u.topic}"` : ""}${u.rests_on.length ? `, rests_on=[${u.rests_on.join(",")}]` : ""}) ${u.text.slice(0, 180)}`,
+                `- [${u.id}] (${u.kind}, P=${Math.round(u.p_imm * 100)}%, ${u.reviews} direct rev${u.topic ? `, topic="${u.topic}"` : ""}${u.rests_on.length ? `, rests_on=[${u.rests_on.join(",")}]` : ", rests_on=[]"}) ${u.text}`,
             )
             .join("\n")
         : "";
 
     const user = [
-      `Current memory (updated_by=${input.updatedBy}):\n${input.currentMemory.trim() || "(empty — first dream pass)"}`,
-      `Mastered units (graduate any matching old blind spots!):\n${masteredBlock}`,
-      `Shaky / active friction units:\n${shakyBlock}`,
-      catalogBlock ? `Active unit catalog (use IDs verbatim for merges / retire_ids / links):\n${catalogBlock}` : "",
+      `Current human-owned preferences (DO NOT overwrite; propose additions via kind="preference" only):\n${input.currentMemory.trim() || "(none)"}`,
+      `Currently active diagnostic notes (do not duplicate):\n${diagnosticsBlock}`,
+      catalogBlock ? `Active unit catalog (untruncated; use exact IDs verbatim):\n${catalogBlock}` : "",
       `Manual schedule overrides & audit adjustments:\n${overridesBlock}`,
-      `Recent drill transcripts:\n${attemptsBlock}`,
+      `Recent drill transcripts (cite exact attempt_id for diagnostic_notes):\n${attemptsBlock}`,
       `Recent explorations:\n${expBlock}`,
     ]
       .filter(Boolean)
@@ -4469,36 +4488,23 @@ Return ONLY valid JSON:
     }
 
     const parsed = parseJudgeJson<{
-      memory?: string;
       summary?: string;
+      links?: unknown;
+      diagnostic_notes?: unknown;
+      proposals?: unknown;
+      // Legacy tolerance if a mock returns old Dream v1 keys
+      memory?: string;
       promoted?: unknown;
       graduated?: unknown;
       merges?: unknown;
-      retire_ids?: unknown;
-      links?: unknown;
     }>(raw);
-    if (!parsed || typeof parsed.memory !== "string" || !parsed.memory.trim()) {
-      throw new Error("Dream pass did not return a valid memory update.");
+    if (!parsed) {
+      throw new Error("Dream v2 pass did not return valid JSON.");
     }
     const toList = (v: unknown) =>
       Array.isArray(v)
         ? v.filter((x): x is string => typeof x === "string" && x.trim().length > 0).map((x) => x.trim()).slice(0, 6)
         : [];
-    const merges: DreamMergeProposal[] = Array.isArray(parsed.merges)
-      ? parsed.merges
-          .filter(
-            (m): m is { keep_id: string; merge_ids: unknown[]; text?: string | null } =>
-              Boolean(m && typeof m === "object" && typeof (m as { keep_id?: unknown }).keep_id === "string" && Array.isArray((m as { merge_ids?: unknown }).merge_ids)),
-          )
-          .map((m) => ({
-            keep_id: m.keep_id.trim(),
-            merge_ids: m.merge_ids.filter((id): id is string => typeof id === "string" && id.trim().length > 0).map((id) => id.trim()),
-            ...(typeof m.text === "string" && m.text.trim().length > 4 ? { text: m.text.trim() } : {}),
-          }))
-          .filter((m) => m.keep_id && m.merge_ids.length > 0)
-          .slice(0, 3)
-      : [];
-    const retire_ids = toList(parsed.retire_ids).slice(0, 3);
     const links: DreamLinkProposal[] = Array.isArray(parsed.links)
       ? parsed.links
           .filter(
@@ -4510,8 +4516,72 @@ Return ONLY valid JSON:
             rests_on: l.rests_on.filter((id): id is string => typeof id === "string" && id.trim().length > 0).map((id) => id.trim()),
           }))
           .filter((l) => l.unit_id && l.rests_on.length > 0)
-          .slice(0, 5)
+          .slice(0, 6)
       : [];
+
+    const validStruggleAttemptIds = new Set(
+      input.recentAttempts
+        .filter((a) => a.attempt_id && (a.grade === "again" || a.grade === "hard" || a.status === "abandoned"))
+        .map((a) => a.attempt_id!),
+    );
+    const validCatalogIds = new Set((input.allUnits ?? []).map((u) => u.id));
+    const diagnostic_notes: DreamDiagnosticCandidate[] = Array.isArray(parsed.diagnostic_notes)
+      ? parsed.diagnostic_notes
+          .filter((d): d is Record<string, unknown> => Boolean(d && typeof d === "object"))
+          .map((d) => {
+            const kind: "slip" | "confusion_pair" = d.kind === "confusion_pair" ? "confusion_pair" : "slip";
+            const unit_ids = toList(d.unit_ids).filter((id) => validCatalogIds.size === 0 || validCatalogIds.has(id)).slice(0, 3);
+            const evidence_attempt_ids = toList(d.evidence_attempt_ids).filter(
+              (id) => validStruggleAttemptIds.size === 0 || validStruggleAttemptIds.has(id),
+            );
+            const claim = typeof d.claim === "string" ? d.claim.trim().slice(0, 260) : "";
+            return { kind, unit_ids, evidence_attempt_ids, claim };
+          })
+          .filter((d) => d.unit_ids.length > 0 && d.evidence_attempt_ids.length > 0 && d.claim.length >= 10)
+          .slice(0, 3)
+      : [];
+
+    const proposals: DreamProposalCandidate[] = Array.isArray(parsed.proposals)
+      ? parsed.proposals
+          .filter((p): p is Record<string, unknown> => Boolean(p && typeof p === "object"))
+          .map((p) => {
+            const rawKind = p.kind;
+            const kind =
+              rawKind === "merge" || rawKind === "split" || rawKind === "reword" || rawKind === "preference"
+                ? rawKind
+                : null;
+            const payload = p.payload && typeof p.payload === "object" && !Array.isArray(p.payload)
+              ? (p.payload as Record<string, unknown>)
+              : null;
+            const rationale = typeof p.rationale === "string" ? p.rationale.trim().slice(0, 300) : "";
+            const evidence_refs = toList(p.evidence_refs);
+            return kind && payload && rationale ? { kind, payload, rationale, evidence_refs } : null;
+          })
+          .filter((p): p is DreamProposalCandidate => Boolean(p))
+          .slice(0, 4)
+      : [];
+
+    // Convert any legacy `merges` returned by older test mocks into proposal-only items (never auto-merged).
+    if (Array.isArray(parsed.merges)) {
+      for (const m of parsed.merges.slice(0, 3)) {
+        if (!m || typeof m !== "object") continue;
+        const rec = m as { keep_id?: unknown; merge_ids?: unknown; text?: unknown };
+        if (typeof rec.keep_id !== "string" || !Array.isArray(rec.merge_ids)) continue;
+        const mergeIds = rec.merge_ids.filter((id): id is string => typeof id === "string" && id.trim().length > 0).map((id) => id.trim());
+        if (mergeIds.length === 0) continue;
+        proposals.push({
+          kind: "merge",
+          payload: {
+            keep_id: rec.keep_id.trim(),
+            merge_ids: mergeIds,
+            text: typeof rec.text === "string" && rec.text.trim().length > 4 ? rec.text.trim() : null,
+          },
+          rationale: "Consolidate duplicate units testing the same skill.",
+          evidence_refs: [rec.keep_id.trim(), ...mergeIds],
+        });
+      }
+    }
+
     this.perf?.record(
       this.buildPerf(t0, "dream", this.promptModel, workerKind, true, {
         background: true,
@@ -4521,13 +4591,14 @@ Return ONLY valid JSON:
       }),
     );
     return {
-      memory: trimLearnerMemory(parsed.memory, 3200),
-      summary: typeof parsed.summary === "string" && parsed.summary.trim() ? parsed.summary.trim() : "Consolidated recent learning patterns.",
-      promoted: toList(parsed.promoted),
+      // Never overwrite human-owned preferences silently.
+      memory: input.currentMemory,
+      summary: typeof parsed.summary === "string" && parsed.summary.trim() ? parsed.summary.trim() : "Compiled sleep-time graph & diagnostic updates.",
+      promoted: diagnostic_notes.map((d) => d.claim),
       graduated: toList(parsed.graduated),
-      ...(merges.length > 0 ? { merges } : {}),
-      ...(retire_ids.length > 0 ? { retire_ids } : {}),
       ...(links.length > 0 ? { links } : {}),
+      ...(diagnostic_notes.length > 0 ? { diagnostic_notes } : {}),
+      ...(proposals.length > 0 ? { proposals } : {}),
     };
   }
 
