@@ -98,6 +98,7 @@ export interface StoredMcqProduction {
   modality: string;
   starter?: string | null;
   expected_crux?: string | null;
+  exercise?: StoredDrillExercise | null;
 }
 
 export interface StoredMcqAttempt {

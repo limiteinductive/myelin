@@ -1175,6 +1175,7 @@ export function DrillView() {
       d.rep = {
         ...prevRep,
         attempt_id: nextStage.attempt_id,
+        ...(nextStage.exercise_id ? { exercise_id: nextStage.exercise_id } : {}),
         depth: nextStage.depth,
         prompt: nextStage.prompt,
         modality: nextStage.modality,

@@ -12,8 +12,10 @@ import {
   defaultGrantsForProfile,
   emptyStagedTurnPlan,
   FastJudge,
+  hasCompoundQuestionDemand,
   initAttemptState,
   MyelinToolRegistry,
+  parseStoredExerciseV2,
   Registry,
   renderExercisePrompt,
   Stores,
@@ -99,8 +101,8 @@ describe("ExerciseV2 contract & server-owned turn decision engine (Slices 1-3)",
     );
     expect(broken).toBeNull();
 
-    // Caps single-unit cards to 1 request and 2 criteria
-    const valid = validateExerciseV2(
+    // Rejects (never silently truncates!) oversized single-unit requests or criteria
+    const oversized = validateExerciseV2(
       {
         setup: "Setup text.",
         requests: [
@@ -110,7 +112,6 @@ describe("ExerciseV2 contract & server-owned turn decision engine (Slices 1-3)",
         required: [
           { id: "c1", requestId: "r1", unitId: "u1", accepts: "First core claim." },
           { id: "c2", requestId: "r1", unitId: "u1", accepts: "Second core claim." },
-          { id: "c3", requestId: "r1", unitId: "u1", accepts: "Third unasked clause." },
         ],
         starter: null,
       },
@@ -121,10 +122,101 @@ describe("ExerciseV2 contract & server-owned turn decision engine (Slices 1-3)",
         defaultDeliverable: "causal_explanation",
       },
     );
-    expect(valid).not.toBeNull();
-    expect(valid!.public.requests).toHaveLength(1);
-    expect(valid!.required).toHaveLength(2);
-    expect(renderExercisePrompt(valid!)).toBe("Setup text. Explain why it fails.");
+    expect(oversized).toBeNull();
+
+    // Rejects double-barreled ATAC-seq prompt on single-criterion causal_explanation
+    expect(
+      hasCompoundQuestionDemand(
+        "Why does ATAC-seq peak at Region A but stay flat at B, and what regulatory element does Region A typically represent?",
+      ),
+    ).toBe(true);
+    const compoundAtac = validateExerciseV2(
+      {
+        setup: "Region A and Region B have equal DNA copy number.",
+        requests: [
+          {
+            id: "main",
+            text: "Why does ATAC-seq peak at Region A but stay flat at B, and what regulatory element does Region A typically represent?",
+            deliverable: "causal_explanation",
+          },
+        ],
+        required: [
+          {
+            id: "crux",
+            requestId: "main",
+            unitId: "u_atac",
+            accepts: "Explains accessibility. AND Identifies promoters or enhancers.",
+          },
+        ],
+        starter: null,
+      },
+      {
+        depth: "explain",
+        modality: "direct",
+        primaryUnitId: "u_atac",
+        defaultDeliverable: "causal_explanation",
+      },
+    );
+    expect(compoundAtac).toBeNull();
+
+    // Allows legitimate single questions containing "and" (comparisons / formulas) and 2-criterion derivations
+    expect(hasCompoundQuestionDemand("Why does ATAC-seq peak at Region A and stay flat at Region B?")).toBe(false);
+    expect(hasCompoundQuestionDemand("Write one einsum for Q and K with shapes (B, H, T, D) and (B, H, S, D).")).toBe(false);
+    const validSingle = validateExerciseV2(
+      {
+        setup: "Region A and Region B have equal DNA copy number.",
+        requests: [
+          {
+            id: "main",
+            text: "Why does ATAC-seq peak at Region A and stay flat at Region B?",
+            deliverable: "causal_explanation",
+          },
+        ],
+        required: [
+          {
+            id: "accessibility",
+            requestId: "main",
+            unitId: "u_atac",
+            accepts: "ATAC-seq reads out chromatin accessibility (open vs tightly packed DNA).",
+          },
+        ],
+        starter: null,
+      },
+      {
+        depth: "explain",
+        modality: "direct",
+        primaryUnitId: "u_atac",
+        defaultDeliverable: "causal_explanation",
+      },
+    );
+    expect(validSingle).not.toBeNull();
+    expect(validSingle!.public.requests).toHaveLength(1);
+    expect(validSingle!.required).toHaveLength(1);
+    expect(renderExercisePrompt(validSingle!)).toBe(
+      "Region A and Region B have equal DNA copy number. Why does ATAC-seq peak at Region A and stay flat at Region B?",
+    );
+
+    // Explicit derivation deliverable permits up to 2 criteria
+    const validDeriv = validateExerciseV2(
+      {
+        setup: "Let x_hat = (x - mu) / sigma.",
+        requests: [{ id: "derive", text: "Derive dL/dx_i in terms of dL/dx_hat.", deliverable: "derivation" }],
+        required: [
+          { id: "direct", requestId: "derive", unitId: "u_ln", accepts: "Includes the direct (1/sigma) * dL/dx_hat_i term." },
+          { id: "indirect", requestId: "derive", unitId: "u_ln", accepts: "Includes both broadcast mean and std indirect terms." },
+        ],
+        starter: null,
+      },
+      {
+        depth: "rebuild",
+        modality: "direct",
+        primaryUnitId: "u_ln",
+        defaultDeliverable: "derivation",
+      },
+    );
+    expect(validDeriv).not.toBeNull();
+    expect(validDeriv!.required).toHaveLength(2);
+    expect(parseStoredExerciseV2(validDeriv)).toEqual(validDeriv);
   });
 
   it("replays the 3-turn LayerNorm exchange cleanly with criterion-level state, equivalent proof, and unscored ambiguity", () => {
@@ -622,6 +714,334 @@ describe("ExerciseV2 contract & server-owned turn decision engine (Slices 1-3)",
     expect(replayJson.ok).toBe(true);
     expect(replayJson.grade).toBe("hard");
     expect(seenUserPayloads.length).toBe(countBeforeReplay);
+
+    stores.close();
+    reg.close();
+  });
+
+  it("passes atomic ATAC-seq & LayerNorm density answers on turn 1, probes real gaps (3-path & variance misconception), and excludes raw unit text from <private_criteria>", () => {
+    // 1. ATAC-seq accessibility-only contract: "physical openness" closes immediately on turn 1 with zero assistance
+    const atacEx: ExerciseV2 = {
+      version: 2,
+      id: "ex_atac_1",
+      depth: "explain",
+      modality: "direct",
+      unitIds: ["u_atac"],
+      public: {
+        setup: "In one cell type, Region A and Region B have equal DNA copy number, yet ATAC-seq peaks at A and is flat at B.",
+        requests: [{ id: "main", text: "Why does ATAC-seq peak at Region A and stay flat at Region B?", deliverable: "causal_explanation" }],
+        starter: null,
+      },
+      required: [
+        {
+          id: "accessibility",
+          requestId: "main",
+          unitId: "u_atac",
+          accepts: "ATAC-seq measures physical chromatin accessibility (open vs tightly packed DNA).",
+        },
+      ],
+    };
+    const atacPacket = buildCanonicalTurnPacket({
+      exercise: atacEx,
+      attemptState: initAttemptState(atacEx, 0),
+      mode: "CHECK",
+      unitId: "u_atac",
+      unitText: "ATAC-seq measures chromatin accessibility; open peaks are typically active promoters or enhancers.",
+      unitKind: "mechanism",
+      learnerInput: "physical openness",
+    });
+    // Raw multi-fact unit prose (including secondary examples like "promoters or enhancers") MUST NOT leak into <private_criteria>
+    expect(atacPacket.stablePrefix).not.toContain("promoters or enhancers");
+    expect(atacPacket.stablePrefix).not.toContain("<target_unit");
+    expect(atacPacket.stablePrefix).toContain('id="accessibility"');
+
+    const atacDec = decideAttemptTurn({
+      mode: "CHECK",
+      exercise: atacEx,
+      prevState: initAttemptState(atacEx, 0),
+      turnId: "t_atac_1",
+      learnerText: "physical openness",
+      observations: [{ criterion_id: "accessibility", judgment: "met", quote: "physical openness" }],
+      quality: "solid",
+      latencyMs: 6000,
+    });
+    expect(atacDec.closed).toBe(true);
+    expect(atacDec.directive.kind).toBe("confirm");
+    expect(atacDec.derivedGrade).toBe("good");
+    expect(atacDec.effectiveHints).toBe(0);
+
+    // 2. LayerNorm contrast: density-only card confirms immediately vs explicit 3-path derivation card probes the direct path
+    const lnDensityOnly: ExerciseV2 = {
+      version: 2,
+      id: "ex_ln_density",
+      depth: "explain",
+      modality: "direct",
+      unitIds: ["u_ln"],
+      public: {
+        setup: "LayerNorm broadcasts mean mu and std sigma across all d features.",
+        requests: [{ id: "main", text: "Why is the Jacobian dx_hat/dx dense rather than diagonal?", deliverable: "causal_explanation" }],
+        starter: null,
+      },
+      required: [
+        {
+          id: "shared_stats",
+          requestId: "main",
+          unitId: "u_ln",
+          accepts: "Perturbing x_i changes shared mu and sigma, which enter every normalized coordinate x_hat_j.",
+        },
+      ],
+    };
+    const lnDensityDec = decideAttemptTurn({
+      mode: "CHECK",
+      exercise: lnDensityOnly,
+      prevState: initAttemptState(lnDensityOnly, 0),
+      turnId: "t_ln_d1",
+      learnerText: "because sigma and mu depend on all features and rescale every x_hat_j",
+      observations: [{ criterion_id: "shared_stats", judgment: "met", quote: "sigma and mu depend on all features" }],
+      quality: "solid",
+    });
+    expect(lnDensityDec.closed).toBe(true);
+    expect(lnDensityDec.directive.kind).toBe("confirm");
+
+    const lnThreePaths: ExerciseV2 = {
+      version: 2,
+      id: "ex_ln_3path",
+      depth: "rebuild",
+      modality: "direct",
+      unitIds: ["u_ln"],
+      public: {
+        setup: "LayerNorm computes x_hat = (x - mu) / sigma.",
+        requests: [{ id: "derive", text: "Derive all pathways through which perturbing x_i affects x_hat.", deliverable: "derivation" }],
+        starter: null,
+      },
+      required: [
+        { id: "indirect", requestId: "derive", unitId: "u_ln", accepts: "Indirect paths via broadcast mu and sigma." },
+        { id: "direct", requestId: "derive", unitId: "u_ln", accepts: "Direct path via x_i in x_i - mu affecting x_hat_i." },
+      ],
+    };
+    const lnThreeDec = decideAttemptTurn({
+      mode: "CHECK",
+      exercise: lnThreePaths,
+      prevState: initAttemptState(lnThreePaths, 0),
+      turnId: "t_ln_3p1",
+      learnerText: "because sigma and mu depend on all features",
+      observations: [
+        { criterion_id: "indirect", judgment: "met", quote: "sigma and mu depend on all features" },
+        { criterion_id: "direct", judgment: "open" },
+      ],
+    });
+    expect(lnThreeDec.closed).toBe(false);
+    expect(lnThreeDec.directive.kind).toBe("ask_one");
+    if (lnThreeDec.directive.kind === "ask_one") {
+      expect(lnThreeDec.directive.criterionId).toBe("direct");
+    }
+
+    // 3. Negative control: variance floating-point misconception MUST probe (never pass a wrong mechanism)
+    const varEx: ExerciseV2 = {
+      version: 2,
+      id: "ex_var",
+      depth: "explain",
+      modality: "direct",
+      unitIds: ["u_var"],
+      public: {
+        setup: "A kernel computes variance in float32 via mean(x^2) - mu^2 when |mu| >> sigma.",
+        requests: [{ id: "main", text: "Why does this one-pass variance formula fail in floating point?", deliverable: "causal_explanation" }],
+        starter: null,
+      },
+      required: [
+        {
+          id: "cancellation",
+          requestId: "main",
+          unitId: "u_var",
+          accepts: "Catastrophic cancellation when subtracting two nearly equal large numbers mean(x^2) and mu^2.",
+        },
+      ],
+    };
+    const varDec = decideAttemptTurn({
+      mode: "CHECK",
+      exercise: varEx,
+      prevState: initAttemptState(varEx, 0),
+      turnId: "t_var_1",
+      learnerText: "use Welford online updates because squaring overflows int32",
+      observations: [{ criterion_id: "cancellation", judgment: "contradicted", quote: "squaring overflows int32" }],
+    });
+    expect(varDec.closed).toBe(false);
+    expect(varDec.directive.kind).toBe("ask_one");
+  });
+
+  it("persists and reloads full ExerciseV2 across server restart, regenerates rejected double-barreled v10 prompts, forwards exercise_id on first clarify, and supports JSON observations", async () => {
+    const dir = tempDir();
+    const cachePath = join(dir, "prompts.json");
+    const unit = {
+      id: "u_atac",
+      text: "ATAC-seq measures chromatin accessibility; peaks are typically active promoters or enhancers.",
+      kind: "mechanism",
+      topic: "Genomics",
+    };
+
+    // 1. First generation returns a double-barreled question -> rejected -> regenerated cleanly as atomic v10 contract!
+    let genCalls = 0;
+    const promptFetch: typeof fetch = async () => {
+      genCalls++;
+      const payload =
+        genCalls === 1
+          ? {
+              setup: "Region A and B have equal copy number.",
+              requests: [
+                {
+                  id: "main",
+                  text: "Why does ATAC-seq peak at A, and what regulatory element does A represent?",
+                  deliverable: "causal_explanation",
+                },
+              ],
+              required: [
+                { id: "acc", requestId: "main", unitId: "u_atac", accepts: "Chromatin accessibility." },
+                { id: "reg", requestId: "main", unitId: "u_atac", accepts: "Promoters or enhancers." },
+              ],
+              starter: null,
+            }
+          : {
+              target_claim: "ATAC-seq measures physical chromatin accessibility",
+              setup: "In one cell type, Region A and Region B have equal DNA copy number.",
+              requests: [
+                {
+                  id: "main",
+                  text: "Why does ATAC-seq show a tall peak at Region A and flat signal at Region B?",
+                  deliverable: "causal_explanation",
+                },
+              ],
+              required: [
+                {
+                  id: "accessibility",
+                  requestId: "main",
+                  unitId: "u_atac",
+                  accepts: "ATAC-seq measures physical chromatin accessibility (open vs packed DNA).",
+                },
+              ],
+              starter: null,
+            };
+      return new Response(JSON.stringify({ choices: [{ message: { content: JSON.stringify(payload) } }] }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    };
+
+    const judge1 = new FastJudge({ apiKey: "test-key", cachePath, fetchFn: promptFetch });
+    const generated = await judge1.promptEntryFor(unit, [], "explain", { variant: 0, modality: "direct" });
+    expect(genCalls).toBe(2); // rejected oversized first output, regenerated clean atomic contract
+    expect(generated.exercise).toBeTruthy();
+    expect(generated.exercise!.required).toHaveLength(1);
+    expect(generated.exercise!.required[0]!.id).toBe("accessibility");
+
+    // 2. Simulate server restart: new FastJudge reloads cache from disk with ZERO LLM calls and preserves exact ExerciseV2!
+    let restartCalls = 0;
+    const judge2 = new FastJudge({
+      apiKey: "test-key",
+      cachePath,
+      fetchFn: async () => {
+        restartCalls++;
+        // OpenRouter JSON fallback returns per-criterion observations!
+        return new Response(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  content: JSON.stringify({
+                    message: "Spot on—ATAC-seq reads out physical chromatin accessibility.",
+                    closed: true,
+                    demonstrated: true,
+                    observations: [{ criterion_id: "accessibility", judgment: "met", quote: "physical openness" }],
+                    quality: "solid",
+                  }),
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      },
+    });
+    const reloaded = judge2.peekPromptEntry(unit, "explain", [], 0, "direct");
+    expect(reloaded?.exercise).toEqual(generated.exercise);
+    expect(restartCalls).toBe(0);
+
+    // 3. First-turn clarify via /api/drill/turn carries exercise_id and binds the authoritative ExerciseV2!
+    const reg = new Registry(dir);
+    const stores = new Stores(dir);
+    const user = reg.createUser("ben");
+    const store = stores.get(user.id);
+    const now = Date.now();
+    store.append([
+      makeEvent(
+        "unit.found",
+        {
+          unit_id: unit.id,
+          text: unit.text,
+          kind: "mechanism",
+          topic: "Genomics",
+          rests_on: [],
+          origin: "need",
+          told: false,
+          observe_only: false,
+          message_id: null,
+        },
+        { id: uuidv7(now), device_id: "test", ts: now },
+      ),
+    ]);
+    store.saveExercise(reloaded!.exercise!, now);
+
+    const app = createApp({ registry: reg, stores, judge: judge2 });
+    const tok = reg.issueLink(user.id);
+    const loginRes = await app.fetch(
+      new Request("http://localhost/api/login", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ token: tok }),
+      }),
+    );
+    const cookie = loginRes.headers.get("set-cookie")!.split(";")[0]!;
+    const attId = uuidv7(now + 10);
+
+    const clarifyRes = await app.fetch(
+      new Request("http://localhost/api/drill/turn", {
+        method: "POST",
+        headers: { "content-type": "application/json", cookie },
+        body: JSON.stringify({
+          attempt_id: attId,
+          exercise_id: reloaded!.exercise!.id,
+          turn_id: "t_clar_1",
+          intent: "clarify",
+          unit_id: unit.id,
+          depth: "explain",
+          text: "what does 1D peak mean here?",
+        }),
+      }),
+    );
+    expect(clarifyRes.status).toBe(200);
+    const afterClarify = store.getAttempt(attId)!;
+    expect(afterClarify.exercise?.id).toBe(reloaded!.exercise!.id);
+    expect(afterClarify.exercise?.v2?.required[0]?.id).toBe("accessibility");
+
+    // 4. Subsequent check via OpenRouter JSON observations confirms cleanly on turn 1!
+    const checkRes = await app.fetch(
+      new Request("http://localhost/api/drill/turn", {
+        method: "POST",
+        headers: { "content-type": "application/json", cookie },
+        body: JSON.stringify({
+          attempt_id: attId,
+          turn_id: "t_chk_1",
+          intent: "check",
+          unit_id: unit.id,
+          text: "physical openness",
+        }),
+      }),
+    );
+    expect(checkRes.status).toBe(200);
+    const checkJson = (await checkRes.json()) as { ok: boolean; grade: string };
+    expect(checkJson.ok).toBe(true);
+    expect(checkJson.grade).toBe("good");
+    expect(store.getAttempt(attId)?.attempt_state?.criteria[0]?.id).toBe("accessibility");
+    expect(store.getAttempt(attId)?.attempt_state?.criteria[0]?.status).toBe("met");
 
     stores.close();
     reg.close();

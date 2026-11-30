@@ -54,6 +54,7 @@ export interface GateSummary {
 
 export interface GateNextStage {
   attempt_id: string;
+  exercise_id?: string | null;
   depth: Depth;
   prompt: string;
   modality: RepModality;

@@ -787,12 +787,18 @@ describe("MCQ validation, scheduling isolation, and HTTP lifecycle", () => {
         headers: authed({ "content-type": "application/json" }),
         body: JSON.stringify({ attempt_id: gRes.rep.attempt_id, unit_id: uCode, choice_id: gRight.id, latency_ms: 3500 }),
       })
-    ).json() as { ok: boolean; gate_passed: boolean; next_stage: { attempt_id: string; prompt: string; gate_summary: { chosen_text: string } } };
+    ).json() as {
+      ok: boolean;
+      gate_passed: boolean;
+      next_stage: { attempt_id: string; exercise_id?: string; prompt: string; gate_summary: { chosen_text: string } };
+    };
     expect(gPass.ok).toBe(true);
     expect(gPass.gate_passed).toBe(true);
     expect(gPass.next_stage.attempt_id).toBe(gRes.rep.attempt_id);
+    expect(gPass.next_stage.exercise_id).toBeTruthy();
     expect(gPass.next_stage.prompt).toContain("log-sum-exp");
     expect(gPass.next_stage.gate_summary.chosen_text).toContain("row 2");
+    expect(store.getAttempt(gRes.rep.attempt_id)?.exercise?.id).toBe(gPass.next_stage.exercise_id);
 
     // Zero probe events emitted on gate pass (paired rep counts ONCE when Stage 2 finishes!)
     store.catchUp();

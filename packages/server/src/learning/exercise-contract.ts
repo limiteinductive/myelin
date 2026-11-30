@@ -206,12 +206,53 @@ export function summarizeExerciseCrux(ex: ExerciseV2): string {
     .join(" AND ");
 }
 
+const VALID_MODALITIES = new Set<string>(["direct", "fix_bug", "faded_skeleton", "contrast", "synthesis", "mcq"]);
+const VALID_DEPTHS = new Set<string>(["recall", "rebuild", "explain", "use"]);
+
+/**
+ * Detects clearly double-barreled requests that stack two independent question demands into one
+ * single-criterion card (e.g. "Why does X peak at A, and what regulatory element does A represent?").
+ * Strips LaTeX `$...$` and inline code `` `...` `` first so math/code never false-positives, and
+ * intentionally allows legitimate single questions containing "and" (e.g. comparisons or formulas).
+ */
+export function hasCompoundQuestionDemand(text: string): boolean {
+  const plain = text
+    .replace(/\$\$[\s\S]*?\$\$/g, " ")
+    .replace(/\$[^$\n]+\$/g, " ")
+    .replace(/`[^`\n]+`/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  const qMarks = (plain.match(/\?/g) ?? []).length;
+  if (qMarks > 1) return true;
+  if (/,\s+and\s+(?:what|why|how|which|where|when)\b/i.test(plain)) return true;
+  if (/;\s*(?:and\s+)?(?:what|why|how|which|where|when)\b/i.test(plain)) return true;
+  if (/,\s+and\s+(?:explain|identify|justify|derive|name|state|describe|prove|show)\s+(?:why|how|what|which|all|the)\b/i.test(plain)) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Maximum request/criterion counts allowed by contract policy:
+ * - Synthesis (multi-unit): up to 2 requests, 3 criteria
+ * - Explicit derivation deliverable: 1 request, up to 2 criteria
+ * - Ordinary single-unit cards (recall/explain/use/conceptual rebuild/code): 1 request, 1 criterion
+ */
+export function exerciseCardinalityLimits(opts: {
+  isSynthesis: boolean;
+  deliverable: Deliverable;
+}): { maxRequests: number; maxCriteria: number } {
+  if (opts.isSynthesis) return { maxRequests: 2, maxCriteria: 3 };
+  if (opts.deliverable === "derivation") return { maxRequests: 1, maxCriteria: 2 };
+  return { maxRequests: 1, maxCriteria: 1 };
+}
+
 /**
  * Validates and normalizes model-generated ExerciseV2 JSON.
- * Enforces:
- * - 1 public request for single-unit cards (max 2 for synthesis)
- * - 1–2 required criteria for single-unit cards (max 3 for synthesis)
- * - Every criterion references an existing public `requestId` and valid `unitId`
+ * Rejects (returns null) instead of silently truncating whenever:
+ * - requests exceed maxRequests or criteria exceed maxCriteria
+ * - any request/criterion is malformed or points at an unknown requestId
+ * - a single-criterion card stacks two independent question demands or joins two criteria with " AND "
  */
 export function validateExerciseV2(
   raw: unknown,
@@ -231,14 +272,26 @@ export function validateExerciseV2(
   const setup = typeof pub.setup === "string" ? pub.setup.trim() : "";
 
   const isSynthesis = opts.modality === "synthesis" || (opts.bundledUnitIds?.length ?? 0) > 0;
-  const maxRequests = isSynthesis ? 2 : 1;
-  const maxCriteria = isSynthesis ? 3 : 2;
-
   const rawRequests = Array.isArray(pub.requests) ? pub.requests : [];
+  const primaryDeliverable =
+    rawRequests.length > 0 &&
+    rawRequests[0] &&
+    typeof rawRequests[0] === "object" &&
+    typeof (rawRequests[0] as Record<string, unknown>).deliverable === "string" &&
+    VALID_DELIVERABLES.has(String((rawRequests[0] as Record<string, unknown>).deliverable).trim())
+      ? (String((rawRequests[0] as Record<string, unknown>).deliverable).trim() as Deliverable)
+      : opts.defaultDeliverable;
+  const { maxRequests, maxCriteria } = exerciseCardinalityLimits({
+    isSynthesis,
+    deliverable: opts.defaultDeliverable === "derivation" ? "derivation" : primaryDeliverable,
+  });
+
+  if (rawRequests.length > maxRequests) return null;
+
   const requests: ExercisePublicRequest[] = [];
   const seenReqIds = new Set<string>();
   for (const item of rawRequests) {
-    if (!item || typeof item !== "object") continue;
+    if (!item || typeof item !== "object") return null;
     const r = item as Record<string, unknown>;
     const id = typeof r.id === "string" ? r.id.trim().slice(0, 40) : "";
     const text = typeof r.text === "string" ? r.text.trim() : "";
@@ -246,10 +299,9 @@ export function validateExerciseV2(
       typeof r.deliverable === "string" && VALID_DELIVERABLES.has(r.deliverable.trim())
         ? (r.deliverable.trim() as Deliverable)
         : opts.defaultDeliverable;
-    if (!id || text.length < 4 || seenReqIds.has(id)) continue;
+    if (!id || text.length < 4 || seenReqIds.has(id)) return null;
     seenReqIds.add(id);
     requests.push({ id, text, deliverable: deliv });
-    if (requests.length >= maxRequests) break;
   }
 
   // Fallback if model returned legacy `prompt` alongside `required`
@@ -267,17 +319,19 @@ export function validateExerciseV2(
   const validUnitSet = new Set(validUnitIds);
 
   const rawRequired = Array.isArray(obj.required) ? obj.required : [];
+  if (rawRequired.length === 0 || rawRequired.length > maxCriteria) return null;
+
   const required: ExerciseCriterion[] = [];
   const seenCritIds = new Set<string>();
   for (const item of rawRequired) {
-    if (!item || typeof item !== "object") continue;
+    if (!item || typeof item !== "object") return null;
     const c = item as Record<string, unknown>;
     const id = typeof c.id === "string" ? c.id.trim().slice(0, 48) : "";
     const reqId = typeof c.requestId === "string" ? c.requestId.trim() : requests[0]!.id;
     const accepts = typeof c.accepts === "string" ? c.accepts.trim() : "";
     const rawUnitId = typeof c.unitId === "string" ? c.unitId.trim() : opts.primaryUnitId;
-    if (!id || accepts.length < 5 || seenCritIds.has(id)) continue;
-    if (!seenReqIds.has(reqId)) continue;
+    if (!id || accepts.length < 5 || seenCritIds.has(id)) return null;
+    if (!seenReqIds.has(reqId)) return null;
     seenCritIds.add(id);
     required.push({
       id,
@@ -285,10 +339,14 @@ export function validateExerciseV2(
       unitId: validUnitSet.has(rawUnitId) ? rawUnitId : opts.primaryUnitId,
       accepts,
     });
-    if (required.length >= maxCriteria) break;
   }
 
   if (required.length === 0) return null;
+
+  if (maxCriteria === 1) {
+    if (requests.some((r) => hasCompoundQuestionDemand(r.text))) return null;
+    if (required.some((c) => /\sAND\s/.test(c.accepts))) return null;
+  }
 
   const rendered = setup ? `${setup} ${requests.map((r) => r.text).join(" ")}` : requests.map((r) => r.text).join(" ");
   if (rendered.trim().length < 8) return null;
@@ -306,6 +364,75 @@ export function validateExerciseV2(
     depth: opts.depth,
     modality: opts.modality,
     unitIds: validUnitIds,
+    public: {
+      setup,
+      requests,
+      starter,
+    },
+    required,
+  };
+}
+
+/**
+ * Validates and restores a previously persisted ExerciseV2 object (e.g. from prompts.json or SQLite),
+ * preserving its exact ID, requests, deliverables, starter, and required criteria without truncation.
+ */
+export function parseStoredExerciseV2(raw: unknown): ExerciseV2 | null {
+  if (!raw || typeof raw !== "object") return null;
+  const obj = raw as Record<string, unknown>;
+  if (obj.version !== 2) return null;
+  const id = typeof obj.id === "string" ? obj.id.trim() : "";
+  const depth = typeof obj.depth === "string" && VALID_DEPTHS.has(obj.depth) ? (obj.depth as Depth) : null;
+  const modality =
+    typeof obj.modality === "string" && VALID_MODALITIES.has(obj.modality) ? (obj.modality as RepModality) : null;
+  const unitIds = Array.isArray(obj.unitIds)
+    ? obj.unitIds.filter((u): u is string => typeof u === "string" && u.trim().length > 0).map((u) => u.trim())
+    : [];
+  if (!id || !depth || !modality || unitIds.length === 0) return null;
+  const pub = obj.public;
+  if (!pub || typeof pub !== "object") return null;
+  const pubRec = pub as Record<string, unknown>;
+  const setup = typeof pubRec.setup === "string" ? pubRec.setup.trim() : "";
+  const starter =
+    typeof pubRec.starter === "string" && pubRec.starter.trim().length > 0 ? pubRec.starter.trim() : null;
+  const rawRequests = Array.isArray(pubRec.requests) ? pubRec.requests : [];
+  if (rawRequests.length === 0) return null;
+  const requests: ExercisePublicRequest[] = [];
+  const seenReqIds = new Set<string>();
+  for (const item of rawRequests) {
+    if (!item || typeof item !== "object") return null;
+    const r = item as Record<string, unknown>;
+    const rId = typeof r.id === "string" ? r.id.trim() : "";
+    const text = typeof r.text === "string" ? r.text.trim() : "";
+    const deliv =
+      typeof r.deliverable === "string" && VALID_DELIVERABLES.has(r.deliverable.trim())
+        ? (r.deliverable.trim() as Deliverable)
+        : null;
+    if (!rId || text.length < 4 || !deliv || seenReqIds.has(rId)) return null;
+    seenReqIds.add(rId);
+    requests.push({ id: rId, text, deliverable: deliv });
+  }
+  const rawRequired = Array.isArray(obj.required) ? obj.required : [];
+  if (rawRequired.length === 0) return null;
+  const required: ExerciseCriterion[] = [];
+  const seenCritIds = new Set<string>();
+  for (const item of rawRequired) {
+    if (!item || typeof item !== "object") return null;
+    const c = item as Record<string, unknown>;
+    const cId = typeof c.id === "string" ? c.id.trim() : "";
+    const reqId = typeof c.requestId === "string" ? c.requestId.trim() : "";
+    const unitId = typeof c.unitId === "string" ? c.unitId.trim() : "";
+    const accepts = typeof c.accepts === "string" ? c.accepts.trim() : "";
+    if (!cId || !reqId || !unitId || accepts.length < 5 || seenCritIds.has(cId) || !seenReqIds.has(reqId)) return null;
+    seenCritIds.add(cId);
+    required.push({ id: cId, requestId: reqId, unitId, accepts });
+  }
+  return {
+    version: 2,
+    id,
+    depth,
+    modality,
+    unitIds,
     public: {
       setup,
       requests,
@@ -859,14 +986,13 @@ export function buildCanonicalTurnPacket(args: {
     (c) => `  <criterion id="${c.id}" request="${c.requestId}" unit="${c.unitId}">${c.accepts}</criterion>`,
   );
   const contractLines = [
-    `<exercise_contract id="${args.exercise.id}" depth="${args.exercise.depth}" modality="${args.exercise.modality}" first_contact="${args.firstContact ? "yes" : "no"}">`,
+    `<exercise_contract id="${args.exercise.id}" unit_id="${args.unitId}" unit_kind="${args.unitKind}" depth="${args.exercise.depth}" modality="${args.exercise.modality}" first_contact="${args.firstContact ? "yes" : "no"}">`,
     args.exercise.public.setup ? `  <setup>${args.exercise.public.setup}</setup>` : "",
     ...reqLines,
     args.exercise.public.starter
       ? `  <starter>\n\`\`\`\n${args.exercise.public.starter.slice(0, 800)}\n\`\`\`\n  </starter>`
       : "",
     `  <private_criteria hidden_from_learner="true">`,
-    `    <target_unit id="${args.unitId}" kind="${args.unitKind}">${args.unitText}</target_unit>`,
     ...critLines,
     `  </private_criteria>`,
     `</exercise_contract>`,

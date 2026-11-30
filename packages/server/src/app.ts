@@ -2845,6 +2845,7 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
       const trend = latencyTrend(state, picked);
       if (existingActiveMcq.mcq.phase === "production" && existingActiveMcq.mcq.production) {
         const prod = existingActiveMcq.mcq.production;
+        const prodExerciseId = existingActiveMcq.exercise?.id ?? prod.exercise?.id ?? null;
         const chosenChoice = existingActiveMcq.mcq.selected_choice_id
           ? existingActiveMcq.mcq.choices.find((ch) => ch.id === existingActiveMcq.mcq!.selected_choice_id)
           : undefined;
@@ -2855,6 +2856,7 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
           judge_enabled: judge.enabled,
           rep: {
             attempt_id: existingActiveMcq.attempt_id,
+            ...(prodExerciseId ? { exercise_id: prodExerciseId } : {}),
             unit_id: picked.id,
             text: picked.text,
             kind: picked.kind,
@@ -3031,6 +3033,34 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
             opaqueCorrectId &&
             store.reserveMcqIssuance(sittingId, picked.id, mcqAttemptId, now, decision.role, decision.budgetForRole)
           ) {
+            let pairedProdExercise: StoredDrillExercise | null = null;
+            if (decision.role === "preliminary" && preloadedProdEntry) {
+              const prodModality = preloadedProdEntry.modality ?? modality;
+              const prodV2: ExerciseV2 =
+                preloadedProdEntry.exercise ??
+                synthesizeLegacyExerciseV2({
+                  id: uuidv7(now + 1),
+                  unitId: picked.id,
+                  unitText: picked.text,
+                  unitKind: picked.kind,
+                  depth,
+                  modality: prodModality,
+                  prompt: preloadedProdEntry.prompt,
+                  expectedCrux: preloadedProdEntry.crux ?? null,
+                  starter: preloadedProdEntry.starter ?? null,
+                });
+              store.saveExercise(prodV2, now);
+              pairedProdExercise = {
+                id: prodV2.id,
+                prompt: preloadedProdEntry.prompt,
+                expected_crux: preloadedProdEntry.crux ?? summarizeExerciseCrux(prodV2),
+                starter: preloadedProdEntry.starter ?? prodV2.public.starter ?? null,
+                modality: prodModality,
+                model: judge.routing.prompt.model,
+                policy_version: PROMPT_POLICY_VERSION,
+                v2: prodV2,
+              };
+            }
             const storedMcq: StoredMcqAttempt = {
               item_id: mcqEntry.mcq.item_id,
               version: mcqEntry.mcq.version,
@@ -3054,6 +3084,7 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
                       modality: preloadedProdEntry.modality ?? modality,
                       starter: preloadedProdEntry.starter ?? null,
                       expected_crux: preloadedProdEntry.crux ?? null,
+                      exercise: pairedProdExercise,
                     }
                   : null,
             };
@@ -3308,6 +3339,7 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
         probe_id: null,
         grade: null,
         result: null,
+        exercise: prod.exercise ?? null,
         mcq: continuedMcq,
         created_at: nowCont,
         updated_at: nowCont,
@@ -3319,6 +3351,7 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
         attempt_id: newAttemptId,
         next_stage: {
           attempt_id: newAttemptId,
+          ...(prod.exercise?.id ? { exercise_id: prod.exercise.id } : {}),
           depth: prod.depth,
           prompt: prod.prompt,
           modality: prod.modality as RepModality,
@@ -3365,6 +3398,7 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
         return c.json({ error: "Preliminary gate already settled with a different answer" }, 409);
       }
       const prod = preAttempt.mcq.production;
+      const prodExerciseId = preAttempt.exercise?.id ?? prod.exercise?.id ?? null;
       const chosenChoice = preAttempt.mcq.choices.find((ch) => ch.id === preAttempt.mcq!.selected_choice_id);
       return c.json({
         ok: true,
@@ -3373,6 +3407,7 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
         attempt_id: preAttempt.attempt_id,
         next_stage: {
           attempt_id: preAttempt.attempt_id,
+          ...(prodExerciseId ? { exercise_id: prodExerciseId } : {}),
           depth: prod.depth,
           prompt: prod.prompt,
           modality: prod.modality as RepModality,
@@ -3448,6 +3483,7 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
           prompt: prod.prompt,
           status: "active",
           assistance_count: assisted ? Math.max(1, preAttempt.assistance_count) : preAttempt.assistance_count,
+          exercise: prod.exercise ?? preAttempt.exercise ?? null,
           mcq: nextMcq,
           updated_at: now,
         });
@@ -3458,6 +3494,7 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
           attempt_id: preAttempt.attempt_id,
           next_stage: {
             attempt_id: preAttempt.attempt_id,
+            ...(prod.exercise?.id ? { exercise_id: prod.exercise.id } : {}),
             depth: prod.depth,
             prompt: prod.prompt,
             modality: prod.modality as RepModality,
@@ -3577,20 +3614,28 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
         ? body.modality
         : pickRepModality(u, state, depth, bundledUnits);
     const stage2Prod = preAttempt?.mcq?.phase === "production" ? preAttempt.mcq.production : null;
-    const savedExercise = preAttempt?.exercise ?? null;
+    const savedExercise = preAttempt?.exercise ?? stage2Prod?.exercise ?? null;
     const boundExercise =
       savedExercise?.v2 ??
       (typeof body.exercise_id === "string" && body.exercise_id.trim()
         ? store.getExercise(body.exercise_id.trim())
         : null);
-    const cachedPromptEntry =
+    const samePrompt = (a: string | null | undefined, b: string | null | undefined) =>
+      Boolean(a && b && a.trim().replace(/\s+/g, " ") === b.trim().replace(/\s+/g, " "));
+    const peekedEntry =
       judge.peekPromptEntry(u, depth, restsOn, preStats.depthExposures, reqModality, bundledIds) ??
-      judge.peekPromptEntry(u, depth, restsOn, preStats.depthExposures);
+      (reqModality === "direct" && bundledIds.length === 0
+        ? judge.peekPromptEntry(u, depth, restsOn, preStats.depthExposures)
+        : null);
+    const requestedCheckPrompt = body.prompt?.trim() || stage2Prod?.prompt || "";
+    const cachedPromptEntry =
+      peekedEntry && (!requestedCheckPrompt || samePrompt(peekedEntry.prompt, requestedCheckPrompt))
+        ? peekedEntry
+        : null;
     const prompt =
       savedExercise?.prompt ||
       (boundExercise ? renderExercisePrompt(boundExercise) : "") ||
-      body.prompt?.trim() ||
-      stage2Prod?.prompt ||
+      requestedCheckPrompt ||
       cachedPromptEntry?.prompt ||
       (await judge.promptFor(u, restsOn, depth));
     const checkExerciseV2: ExerciseV2 =
@@ -3605,7 +3650,7 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
         modality: reqModality,
         prompt,
         expectedCrux: savedExercise?.expected_crux || stage2Prod?.expected_crux || cachedPromptEntry?.crux || null,
-        starter: savedExercise?.starter ?? cachedPromptEntry?.starter ?? null,
+        starter: savedExercise?.starter ?? stage2Prod?.starter ?? cachedPromptEntry?.starter ?? null,
         bundledUnitIds: bundledIds,
       });
     const expectedCrux =
@@ -3614,7 +3659,8 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
       stage2Prod?.expected_crux ||
       cachedPromptEntry?.crux ||
       summarizeExerciseCrux(checkExerciseV2);
-    const activeStarter = savedExercise?.starter ?? boundExercise?.public.starter ?? cachedPromptEntry?.starter ?? null;
+    const activeStarter =
+      savedExercise?.starter ?? boundExercise?.public.starter ?? stage2Prod?.starter ?? cachedPromptEntry?.starter ?? null;
     const exerciseSnapshot: StoredDrillExercise = savedExercise ?? {
       id: checkExerciseV2.id,
       prompt,
@@ -4132,20 +4178,30 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
     if (existingAttempt?.status === "passed" && existingAttempt.result) {
       return c.json(existingAttempt.result);
     }
-    const savedFollowupExercise = existingAttempt?.exercise ?? null;
+    const savedFollowupExercise = existingAttempt?.exercise ?? existingAttempt?.mcq?.production?.exercise ?? null;
     const boundFollowupExercise =
       savedFollowupExercise?.v2 ??
       (typeof body.exercise_id === "string" && body.exercise_id.trim()
         ? store.getExercise(body.exercise_id.trim())
         : null);
-    const peekedFollowupEntry =
+    const sameFollowupPrompt = (a: string | null | undefined, b: string | null | undefined) =>
+      Boolean(a && b && a.trim().replace(/\s+/g, " ") === b.trim().replace(/\s+/g, " "));
+    const rawPeekedFollowupEntry =
       judge.peekPromptEntry(u, depth, restsOn, preStats.depthExposures, reqModality, bundledIds) ??
-      judge.peekPromptEntry(u, depth, restsOn, preStats.depthExposures);
+      (reqModality === "direct" && bundledIds.length === 0
+        ? judge.peekPromptEntry(u, depth, restsOn, preStats.depthExposures)
+        : null);
+    const requestedFollowupPrompt = body.prompt || existingAttempt?.prompt || "";
+    const peekedFollowupEntry =
+      rawPeekedFollowupEntry &&
+      (!requestedFollowupPrompt || sameFollowupPrompt(rawPeekedFollowupEntry.prompt, requestedFollowupPrompt))
+        ? rawPeekedFollowupEntry
+        : null;
     const followupPrompt =
       savedFollowupExercise?.prompt ||
       (boundFollowupExercise ? renderExercisePrompt(boundFollowupExercise) : "") ||
-      body.prompt ||
-      existingAttempt?.prompt ||
+      requestedFollowupPrompt ||
+      peekedFollowupEntry?.prompt ||
       "";
     const followupExerciseV2: ExerciseV2 =
       boundFollowupExercise ??
@@ -5029,6 +5085,11 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
       Boolean(body.reveal) ||
       (body.intent === "reveal" && Boolean(existing?.mcq && existing.mcq.phase !== "production"));
 
+    const forwardedExerciseId =
+      existing?.exercise?.id ??
+      existing?.mcq?.production?.exercise?.id ??
+      (typeof body.exercise_id === "string" && body.exercise_id.trim() ? body.exercise_id.trim() : undefined);
+
     if (body.choice_id || body.idk || body.continue_to_production || isMcqGateReveal) {
       targetPath = "/api/drill/check";
       targetBody = {
@@ -5064,7 +5125,7 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
       targetPath = `/api/drill/followup${streamQuery}`;
       targetBody = {
         attempt_id: attemptId,
-        ...(existing?.exercise?.id ? { exercise_id: existing.exercise.id } : {}),
+        ...(forwardedExerciseId ? { exercise_id: forwardedExerciseId } : {}),
         ...(expectedRevisionForward !== undefined ? { expected_revision: expectedRevisionForward } : {}),
         unit_id: unitId,
         depth: (existing?.depth as Depth | undefined) ?? body.depth,
@@ -5088,7 +5149,7 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
         targetPath = `/api/drill/followup${streamQuery}`;
         targetBody = {
           attempt_id: attemptId,
-          ...(existing?.exercise?.id ? { exercise_id: existing.exercise.id } : {}),
+          ...(forwardedExerciseId ? { exercise_id: forwardedExerciseId } : {}),
           ...(expectedRevisionForward !== undefined ? { expected_revision: expectedRevisionForward } : {}),
           unit_id: unitId,
           depth: (existing?.depth as Depth | undefined) ?? body.depth,
@@ -5110,11 +5171,7 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
         targetPath = `/api/drill/check${streamQuery}`;
         targetBody = {
           attempt_id: attemptId,
-          ...(existing?.exercise?.id
-            ? { exercise_id: existing.exercise.id }
-            : typeof body.exercise_id === "string" && body.exercise_id.trim()
-              ? { exercise_id: body.exercise_id.trim() }
-              : {}),
+          ...(forwardedExerciseId ? { exercise_id: forwardedExerciseId } : {}),
           ...(expectedRevisionForward !== undefined ? { expected_revision: expectedRevisionForward } : {}),
           unit_id: unitId,
           depth: (existing?.depth as Depth | undefined) ?? body.depth,

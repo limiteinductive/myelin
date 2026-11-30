@@ -23,7 +23,9 @@ import {
   buildCanonicalTurnPacket,
   chooseDeliverable,
   decideAttemptTurn,
+  exerciseCardinalityLimits,
   normalizeAttemptState,
+  parseStoredExerciseV2,
   renderExercisePrompt,
   summarizeExerciseCrux,
   synthesizeLegacyExerciseV2,
@@ -31,6 +33,7 @@ import {
   type AttemptState,
   type ExerciseV2,
   type ServerTurnDecision,
+  type TurnCriterionObservation,
 } from "./learning/exercise-contract.js";
 import type { InternalMcpServer } from "./mcp/server.js";
 import { PerfLog, type PerfOp, type PerfRecord, type PerfWorker } from "./perf.js";
@@ -456,7 +459,33 @@ const CHAT_URL = "https://openrouter.ai/api/v1/chat/completions";
 
 const DEFAULT_LLM = "google/gemini-4-neon";
 const DEFAULT_EFFORT = "medium";
-export const PROMPT_POLICY_VERSION = "v9";
+export const PROMPT_POLICY_VERSION = "v10";
+
+function parseJsonCriterionObservations(raw: unknown): TurnCriterionObservation[] {
+  if (!Array.isArray(raw)) return [];
+  const out: TurnCriterionObservation[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== "object") continue;
+    const rec = item as Record<string, unknown>;
+    const criterion_id = typeof rec.criterion_id === "string" ? rec.criterion_id.trim() : "";
+    const judgment =
+      rec.judgment === "met" || rec.judgment === "contradicted" || rec.judgment === "open"
+        ? rec.judgment
+        : null;
+    if (!criterion_id || !judgment) continue;
+    const quote = typeof rec.quote === "string" && rec.quote.trim() ? rec.quote.trim().slice(0, 220) : undefined;
+    const observation =
+      typeof rec.observation === "string" && rec.observation.trim() ? rec.observation.trim().slice(0, 220) : undefined;
+    out.push({
+      criterion_id,
+      judgment,
+      ...(quote ? { quote } : {}),
+      ...(observation ? { observation } : {}),
+      ...(rec.equivalent_proof === true ? { equivalent_proof: true } : {}),
+    });
+  }
+  return out;
+}
 
 function isAgySpec(spec: string): boolean {
   return spec === "agy" || spec.startsWith("agy/");
@@ -1128,9 +1157,11 @@ Read the mode on <attempt_state mode="CLARIFY | CHECK | HINT | REVEAL | POST_REP
   - Repeated impasse on the same step or explicit request for the full derivation -> walk through the complete derivation clearly from start to finish (help_given="solution").
 
 - Mode CHECK:
-  Evaluate strictly against expected_crux for this prompt—never require unasked clauses from the reference unit, and accept shorthand, typos, casual trailing "?", or any valid mathematical/code equivalent.
+  Evaluate strictly against <private_criteria> for the public <request>—never require unasked clauses or secondary examples, and accept shorthand, typos, casual trailing "?", or any valid mathematical/code equivalent.
+  - Report per-criterion "observations" using exact criterion_id values from <exercise_contract> ("met"|"contradicted"|"open", with short verbatim quote from <learner_input>; set equivalent_proof=true when a valid alternative proof/counterexample settles the entire linked request).
+  - If the served prompt itself is ambiguous/defective and prevents fair grading, set "ambiguous_request" to a short reason.
   - If the learner is actually asking a setup question or checking one intermediate sub-step, answer it cleanly and keep closed=false, demonstrated=false (with honest help_given).
-  - If they landed the crux: confirm concisely (1-2 sentences; connect to a recent card if illuminating) and set closed=true, demonstrated=true, with quality="fluent"|"solid"|"hesitant".
+  - If all required criteria are met: confirm concisely (<=2 sentences; do not ask another question) and set closed=true, demonstrated=true, with quality="fluent"|"solid"|"hesitant".
   - If a substantive attempt has a gap: pinpoint the first consequential slip without giving away the fix (closed=false, demonstrated=false, help_given="nudge"). On a repeated miss at the same crux or explicit give-up ("idk, show me"), explain the clean solution clearly and close (closed=true, demonstrated=false, help_given="solution").
 
 - Mode REVEAL:
@@ -1144,7 +1175,7 @@ Contracts:
 - annotations: optional 0-2 pins with quote copied verbatim from the learner's latest turn (kind="slip"|"question"|"move"). Do not repeat annotation notes inside message.
 - Most turns need ZERO tool calls because the exercise and recent exchange are already loaded. Call Myelin's read-only memory tools (search_memory, get_unit_graph, read_thread, get_learning_snapshot) ONLY when the learner explicitly references earlier work, another concept, or a past thread not already shown. Never emit prose before a tool call.
 - Return ONLY valid JSON with "message" FIRST so prose streams cleanly:
-{"message": string, "closed": boolean, "demonstrated": boolean, "help_given": "none"|"nudge"|"step"|"solution", "quality": "fluent"|"solid"|"hesitant"|null, "annotations": [{"quote": string, "note": string, "kind": "slip"|"question"|"move"}], "habit_observed": string|null, "rep_fix": {"reworded_unit": string|null, "improved_prompt": string|null, "recommended_grade": "again"|"hard"|"good"|"easy"|null}|null}`;
+{"message": string, "closed": boolean, "demonstrated": boolean, "observations": [{"criterion_id": string, "judgment": "met"|"contradicted"|"open", "quote": string|null, "equivalent_proof": boolean|null}], "ambiguous_request": string|null, "help_given": "none"|"nudge"|"step"|"solution", "quality": "fluent"|"solid"|"hesitant"|null, "annotations": [{"quote": string, "note": string, "kind": "slip"|"question"|"move"}], "habit_observed": string|null, "rep_fix": {"reworded_unit": string|null, "improved_prompt": string|null, "recommended_grade": "again"|"hard"|"good"|"easy"|null}|null}`;
 
 const EXPLORE_HOT_SYSTEM = `You are the learner's peer-level research and learning partner in Myelin.
 Ground your explanations, notation, and abstractions in the Learner Profile and Recent Context provided.
@@ -1332,10 +1363,13 @@ export class FastJudge {
     try {
       const data = JSON.parse(readFileSync(this.cachePath, "utf8")) as Record<
         string,
-        string | { prompt?: string; crux?: string; modality?: RepModality; starter?: string; mcq?: unknown }
+        string | { prompt?: string; crux?: string; modality?: RepModality; starter?: string; mcq?: unknown; exercise?: unknown }
       >;
+      const currentPrefix = `${PROMPT_POLICY_VERSION}:`;
       for (const [k, v] of Object.entries(data)) {
         if (typeof v === "string" && v.trim()) {
+          // Current-policy production prompts MUST carry a structured ExerciseV2 contract.
+          if (k.startsWith(currentPrefix)) continue;
           this.promptCache.set(k, { prompt: v.trim() });
         } else if (v && typeof v === "object" && typeof v.prompt === "string" && v.prompt.trim()) {
           const crux = typeof v.crux === "string" && v.crux.trim() ? v.crux.trim() : undefined;
@@ -1368,11 +1402,18 @@ export class FastJudge {
           ) {
             continue;
           }
+          const exercise = parseStoredExerciseV2(v.exercise) ?? undefined;
+          // Treat flattened or malformed current-policy production entries as cache misses so they regenerate cleanly.
+          if (k.startsWith(currentPrefix) && !exercise) {
+            continue;
+          }
+          const restoredStarter = exercise?.public.starter ?? starter;
           this.promptCache.set(k, {
-            prompt: v.prompt.trim(),
-            ...(crux ? { crux } : {}),
-            ...(modality ? { modality } : {}),
-            ...(starter ? { starter } : {}),
+            prompt: exercise ? renderExercisePrompt(exercise) : v.prompt.trim(),
+            ...(exercise ? { crux: summarizeExerciseCrux(exercise) } : crux ? { crux } : {}),
+            ...(exercise ? { modality: exercise.modality } : modality ? { modality } : {}),
+            ...(restoredStarter ? { starter: restoredStarter } : {}),
+            ...(exercise ? { exercise } : {}),
           });
         }
       }
@@ -1387,7 +1428,7 @@ export class FastJudge {
       mkdirSync(dirname(this.cachePath), { recursive: true });
       const obj: Record<string, string | PromptCacheEntry> = {};
       for (const [k, v] of this.promptCache) {
-        obj[k] = v.crux || v.starter || (v.modality && v.modality !== "direct") ? v : v.prompt;
+        obj[k] = v.exercise || v.crux || v.starter || (v.modality && v.modality !== "direct") ? v : v.prompt;
       }
       writeFileSync(this.cachePath, JSON.stringify(obj, null, 2), "utf8");
     } catch {
@@ -2346,6 +2387,8 @@ Call record_turn_assessment ONCE right now for mode="${params.agentContext.mode}
       const parsed = parseJudgeJson<{
         closed?: boolean;
         demonstrated?: boolean;
+        observations?: unknown;
+        ambiguous_request?: string | null;
         quality?: "fluent" | "solid" | "hesitant" | null;
         ok?: boolean;
         grade?: Grade;
@@ -2392,12 +2435,19 @@ Call record_turn_assessment ONCE right now for mode="${params.agentContext.mode}
         : "again";
       const missingPrereqs = this.parsePrereqs(parsed.missing_prereqs);
       const annotations = this.parseAnnotations(parsed.annotations, input.attempt);
+      const observations = parseJsonCriterionObservations(parsed.observations);
+      const ambiguousRequest =
+        typeof parsed.ambiguous_request === "string" && parsed.ambiguous_request.trim()
+          ? parsed.ambiguous_request.trim()
+          : null;
       const jsonDecision = decideAttemptTurn({
         mode: turnMode,
         exercise: exerciseV2,
         prevState: currentAttemptState,
         turnId,
         learnerText: input.attempt,
+        ...(observations.length > 0 ? { observations } : {}),
+        ...(ambiguousRequest ? { ambiguousRequest } : {}),
         legacyClosed: finalOk,
         legacyDemonstrated: demonstrated,
         quality: parsed.quality ?? (grade === "easy" ? "fluent" : grade === "hard" ? "hesitant" : "solid"),
@@ -2751,6 +2801,8 @@ Call record_turn_assessment ONCE right now for mode="${params.agentContext.mode}
       const parsed = parseJudgeJson<{
         closed?: boolean;
         demonstrated?: boolean;
+        observations?: unknown;
+        ambiguous_request?: string | null;
         quality?: "fluent" | "solid" | "hesitant" | null;
         ok?: boolean;
         grade?: Grade;
@@ -2788,12 +2840,19 @@ Call record_turn_assessment ONCE right now for mode="${params.agentContext.mode}
                 : "hard")
           : "again";
         const annotations = this.parseAnnotations(parsed.annotations, input.reply);
+        const observations = parseJsonCriterionObservations(parsed.observations);
+        const ambiguousRequest =
+          typeof parsed.ambiguous_request === "string" && parsed.ambiguous_request.trim()
+            ? parsed.ambiguous_request.trim()
+            : null;
         const jsonDecision = decideAttemptTurn({
           mode: turnMode,
           exercise: exerciseV2,
           prevState: currentAttemptState,
           turnId,
           learnerText: input.reply,
+          ...(observations.length > 0 ? { observations } : {}),
+          ...(ambiguousRequest ? { ambiguousRequest } : {}),
           legacyClosed: finalOk,
           legacyDemonstrated: demonstrated,
           quality: parsed.quality ?? (grade === "easy" ? "fluent" : grade === "hard" ? "hesitant" : "solid"),
@@ -4031,24 +4090,28 @@ STRICT RULES:
     if (!clean) return;
     const key = this.promptKey(unit, depth, restsOn, variant);
     const prev = this.promptCache.get(key);
-    const resolvedCrux = crux?.trim() || prev?.crux;
+    const samePrompt = prev?.prompt.trim() === clean;
+    const resolvedCrux = crux?.trim() || (samePrompt ? prev?.crux : undefined);
     const resolvedModality = prev?.modality ?? "direct";
-    const v2 = synthesizeLegacyExerciseV2({
-      id: uuidv7(),
-      unitId: unit.id,
-      unitText: unit.text,
-      unitKind: unit.kind ?? "concept",
-      depth,
-      modality: resolvedModality,
-      prompt: clean,
-      expectedCrux: resolvedCrux ?? null,
-      starter: prev?.starter ?? null,
-    });
+    const v2 =
+      samePrompt && prev?.exercise && !crux?.trim()
+        ? prev.exercise
+        : synthesizeLegacyExerciseV2({
+            id: uuidv7(),
+            unitId: unit.id,
+            unitText: unit.text,
+            unitKind: unit.kind ?? "concept",
+            depth,
+            modality: resolvedModality,
+            prompt: clean,
+            expectedCrux: resolvedCrux ?? null,
+            starter: samePrompt ? (prev?.starter ?? null) : null,
+          });
     this.promptCache.set(key, {
       prompt: clean,
       crux: summarizeExerciseCrux(v2),
       modality: resolvedModality,
-      ...(prev?.starter ? { starter: prev.starter } : {}),
+      ...(v2.public.starter ? { starter: v2.public.starter } : {}),
       exercise: v2,
     });
     this.savePromptCache();
@@ -4425,6 +4488,10 @@ Return ONLY valid JSON:
       modality,
     });
     const isSynthesis = modality === "synthesis" || bundled.length > 0;
+    const { maxRequests, maxCriteria } = exerciseCardinalityLimits({
+      isSynthesis,
+      deliverable: targetDeliverable,
+    });
 
     const deliverableGuide: Record<typeof targetDeliverable, string> = {
       causal_explanation:
@@ -4439,18 +4506,25 @@ Return ONLY valid JSON:
         "Target deliverable: code. Ask for a compact 1-5 line code/tensor implementation or bug fix.",
     };
 
+    const targetRule =
+      maxCriteria === 1
+        ? `- Select ONE graded target claim first (CRITICAL): if the unit mentions multiple facts, examples, or elaborations (e.g. a mechanism plus example regulatory elements), pick the ONE core claim for THIS exposure (other facets can be tested on later variants). Do NOT promote secondary examples into a second question or rubric clause.
+- Single atomic question: "requests" MUST contain EXACTLY 1 concise single-focus question (max 22 words) with id (e.g. "main"), text, and deliverable="${targetDeliverable}". NEVER stack two independent questions ("Why X, and what Y?" or two "?" marks).
+- Single checkable criterion: "required" MUST contain EXACTLY 1 atomic criterion with short snake_case id, requestId matching the request id, unitId ("${unit.id}"), and "accepts" stating ONLY what settles that one question (accepting shorthand and valid mathematical equivalents; NEVER join two separate obligations with " AND ").`
+        : `- Keep it punchy and minimal:
+  - "requests": ${maxRequests === 1 ? "EXACTLY 1" : `1-${maxRequests}`} concise question(s) (max 22 words each) with id (e.g. "main"), text, and deliverable="${targetDeliverable}".
+  - "required": ${isSynthesis ? "2-3" : "1-2"} atomic checkable criteria, each with short snake_case id (e.g. "dependency", "scope"), requestId matching a request id, unitId ("${unit.id}"${bundledIds.length ? ` or one of ${bundledIds.map((id) => `"${id}"`).join(", ")}` : ""}), and "accepts" stating the exact semantic claim/behavior required (accepting valid mathematical equivalents; use structural "can" when particular terms may vanish).`;
+
     const promptSys = `Design ONE crisp, self-contained active-retrieval exercise contract (ExerciseV2) and optional code "starter" matching the requested Modality and Deliverable.
 Rules:
 - Direct problem framing: state the mathematical, systems, or code setup plainly in "setup" (max 30 words)—no disembodied textbook commands and no forced roleplay. Follow notation preferences in Learner Profile.
 - Public-private alignment (CRITICAL): every private criterion in "required" MUST be explicitly asked for by its linked public request in "requests". Never hide an unasked symbolic derivation behind a qualitative "why" question!
-- Keep it punchy and minimal:
-  - "requests": ${isSynthesis ? "1-2" : "EXACTLY 1"} concise question(s) (max 22 words each) with id (e.g. "main"), text, and deliverable="${targetDeliverable}".
-  - "required": ${isSynthesis ? "2-3" : "1-2"} atomic checkable criteria, each with short snake_case id (e.g. "dependency", "scope"), requestId matching a request id, unitId ("${unit.id}"${bundledIds.length ? ` or one of ${bundledIds.map((id) => `"${id}"`).join(", ")}` : ""}), and "accepts" stating the exact semantic claim/behavior required (accepting valid mathematical equivalents; use structural "can" when particular terms may vanish).
+${targetRule}
 - Self-contained & unambiguous: define every variable, shape, and assumption cold. Hide ONLY the target crux; never turn the setup into a guessing game.
 - Format math/shapes in KaTeX ($...$) and reserve backticks strictly for literal code identifiers.
 - ${deliverableGuide[targetDeliverable]}
 - ${modalityGuide[modality]}
-- Return ONLY valid JSON: {"setup": string, "requests": [{"id": string, "text": string, "deliverable": "${targetDeliverable}"}], "required": [{"id": string, "requestId": string, "unitId": string, "accepts": string}], "starter": string|null}`;
+- Return ONLY valid JSON: {"target_claim": string, "setup": string, "requests": [{"id": string, "text": string, "deliverable": "${targetDeliverable}"}], "required": [{"id": string, "requestId": string, "unitId": string, "accepts": string}], "starter": string|null}`;
     const prior = (opts.priorPrompts ?? []).filter(Boolean).slice(-3);
     const mem = trimLearnerMemory(opts.learnerMemory);
     const REGISTER_ROTATION = [
@@ -4506,22 +4580,22 @@ Rules:
           : "agy"
         : "openrouter";
       try {
-        let raw: string | undefined;
-        if (fallbackWorkerForCall) {
-          const res = await this.askAgy({
-            fallbackWorker: fallbackWorkerForCall,
-            fallbackWorkerName: "prompt",
-            modelId: slugForCall,
-            systemPrompt: `${promptSys}\nAnswer directly with ZERO tool calls.`,
-            userPrompt: promptUser,
-            timeoutMs,
-            onTrace: (t) => {
-              agyTrace = t;
-            },
-          });
-          workerKind = res.worker;
-          raw = res.raw.trim();
-        } else {
+        const fetchRawPrompt = async (userMessage: string): Promise<string | undefined> => {
+          if (fallbackWorkerForCall) {
+            const res = await this.askAgy({
+              fallbackWorker: fallbackWorkerForCall,
+              fallbackWorkerName: "prompt",
+              modelId: slugForCall,
+              systemPrompt: `${promptSys}\nAnswer directly with ZERO tool calls.`,
+              userPrompt: userMessage,
+              timeoutMs,
+              onTrace: (t) => {
+                agyTrace = t;
+              },
+            });
+            workerKind = res.worker;
+            return res.raw.trim();
+          }
           const res = await this.fetchFn(CHAT_URL, {
             method: "POST",
             headers: {
@@ -4536,17 +4610,21 @@ Rules:
               response_format: { type: "json_object" },
               messages: [
                 { role: "system", content: promptSys },
-                { role: "user", content: promptUser },
+                { role: "user", content: userMessage },
               ],
             }),
           });
           if (res.ok) {
             const data = (await res.json()) as { choices?: { message?: { content?: string } }[] };
-            raw = data.choices?.[0]?.message?.content?.trim();
+            return data.choices?.[0]?.message?.content?.trim();
           }
-        }
-        if (raw) {
-          const parsed = parseJudgeJson<Record<string, unknown>>(raw);
+          return undefined;
+        };
+
+        const parseCandidate = (
+          rawText: string,
+        ): { v2: ExerciseV2 | null; parsed: Record<string, unknown> | null; starterText: string | undefined } => {
+          const parsed = parseJudgeJson<Record<string, unknown>>(rawText);
           const rawStarter =
             typeof parsed?.starter === "string"
               ? parsed.starter.trim()
@@ -4562,9 +4640,7 @@ Rules:
               ((modality === "faded_skeleton" || modality === "synthesis") && isCodeSkeletonStarter(cleanedStarter)))
               ? cleanedStarter
               : undefined;
-
-          // Primary path: validate structured ExerciseV2 contract directly.
-          let v2 = validateExerciseV2(parsed, {
+          const v2 = validateExerciseV2(parsed, {
             depth,
             modality,
             primaryUnitId: unit.id,
@@ -4572,6 +4648,23 @@ Rules:
             defaultDeliverable: targetDeliverable,
             starterOverride: starterText ?? null,
           });
+          return { v2, parsed, starterText };
+        };
+
+        let raw = await fetchRawPrompt(promptUser);
+        if (raw) {
+          let { v2, parsed, starterText } = parseCandidate(raw);
+
+          // Reject-and-regenerate once if a structured ExerciseV2 candidate violated cardinality
+          // or double-barreled question constraints (never silently truncate a multi-part rubric).
+          if (!v2 && parsed && (Array.isArray(parsed.requests) || Array.isArray(parsed.required))) {
+            const repairPrompt = `${promptUser}\n\nIMPORTANT REPAIR: Your previous JSON was rejected because it exceeded the allowed ${maxRequests} request / ${maxCriteria} criterion limit or stacked two independent questions ("Why X, and what Y?"). Pick ONE core target claim from the unit and return EXACTLY ${maxRequests} single-focus question and ${maxCriteria === 1 ? "1" : `at most ${maxCriteria}`} criterion.`;
+            const retryRaw = await fetchRawPrompt(repairPrompt);
+            if (retryRaw) {
+              raw = retryRaw;
+              ({ v2, parsed, starterText } = parseCandidate(retryRaw));
+            }
+          }
 
           // Legacy fallback: wrap `{ prompt, expected_crux }` into ExerciseV2 if model emitted legacy shape.
           if (!v2 && parsed) {
