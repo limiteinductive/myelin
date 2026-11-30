@@ -352,8 +352,6 @@ export function DrillView() {
   const [busy, setBusy] = createSignal(false);
   const [postBusy, setPostBusy] = createSignal(false);
   const [exiting, setExiting] = createSignal(false);
-  const [sketchOpen, setSketchOpen] = createSignal(false);
-  const [hasInk, setHasInk] = createSignal(false);
   const [removingId, setRemovingId] = createSignal<string | null>(null);
   const [overriding, setOverriding] = createSignal(false);
   const [bumpOpen, setBumpOpen] = createSignal(false);
@@ -455,7 +453,7 @@ export function DrillView() {
     else practice.updateUnitSession(key, (d) => fn(d.citations));
   };
 
-  // Request & active-effort timer ownership (measures typing/sketching effort, not reading or coach waits).
+  // Request & active-effort timer ownership (measures typing effort, not reading or coach waits).
   const IDLE_CUTOFF_MS = 15_000;
   const [crystallizing, setCrystallizing] = createSignal(false);
   const [branchingExplore, setBranchingExplore] = createSignal(false);
@@ -504,7 +502,7 @@ export function DrillView() {
     return id;
   };
 
-  // DOM refs & canvas strokes
+  // DOM refs
   let stageEl!: HTMLDivElement;
   let textarea!: HTMLTextAreaElement;
   let editTextarea!: HTMLTextAreaElement;
@@ -516,12 +514,6 @@ export function DrillView() {
   let blankEls: (HTMLSpanElement | undefined)[] = [];
   let citeTextarea!: HTMLTextAreaElement;
   let padEl!: HTMLDivElement;
-  let canvas: HTMLCanvasElement | undefined;
-  let canvasResizeObs: ResizeObserver | null = null;
-  let strokes: { x: number; y: number }[][] = [];
-  let curStroke: { x: number; y: number }[] | null = null;
-  let drawing = false;
-
   const autoGrow = () => {
     if (!textarea) return;
     const minH = beats().length > 0 ? 36 : isExploreMode() ? 72 : 120;
@@ -534,70 +526,6 @@ export function DrillView() {
       padEl?.scrollIntoView({ block: "nearest", behavior: "smooth" });
       textarea?.focus();
     });
-  };
-
-  const redraw = () => {
-    if (!canvas) return;
-    const ctx = canvas.getContext("2d");
-    if (!ctx) return;
-    ctx.clearRect(0, 0, canvas.width, canvas.height);
-    ctx.strokeStyle = getComputedStyle(canvas).color || "#e5e5e5";
-    ctx.lineCap = "round";
-    ctx.lineJoin = "round";
-    ctx.lineWidth = 2;
-    for (const pts of strokes) {
-      if (pts.length < 2) continue;
-      ctx.beginPath();
-      ctx.moveTo(pts[0]!.x, pts[0]!.y);
-      for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i]!.x, pts[i]!.y);
-      ctx.stroke();
-    }
-  };
-
-  const resizeCanvas = () => {
-    if (!canvas) return;
-    const r = canvas.getBoundingClientRect();
-    if (!r.width || !r.height) return;
-    const dpr = window.devicePixelRatio || 1;
-    const nextW = Math.round(r.width * dpr);
-    const nextH = Math.round(r.height * dpr);
-    if (canvas.width === nextW && canvas.height === nextH) return;
-    canvas.width = nextW;
-    canvas.height = nextH;
-    const ctx = canvas.getContext("2d");
-    if (!ctx) return;
-    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    redraw();
-  };
-
-  const bindCanvas = (el: HTMLCanvasElement | undefined) => {
-    canvasResizeObs?.disconnect();
-    canvasResizeObs = null;
-    canvas = el;
-    if (el && typeof ResizeObserver !== "undefined") {
-      canvasResizeObs = new ResizeObserver(() => resizeCanvas());
-      canvasResizeObs.observe(el);
-      requestAnimationFrame(resizeCanvas);
-    }
-  };
-
-  const clearSketch = () => {
-    strokes = [];
-    setHasInk(false);
-    redraw();
-  };
-
-  const exportSketch = (): string | null => {
-    if (!sketchOpen() || !hasInk() || !canvas) return null;
-    const tmp = document.createElement("canvas");
-    tmp.width = canvas.width;
-    tmp.height = canvas.height;
-    const ctx = tmp.getContext("2d");
-    if (!ctx) return null;
-    ctx.fillStyle = getComputedStyle(document.documentElement).getPropertyValue("--v2-surface").trim() || "#14161a";
-    ctx.fillRect(0, 0, tmp.width, tmp.height);
-    ctx.drawImage(canvas, 0, 0);
-    return tmp.toDataURL("image/png");
   };
 
   const clearAdvanceTimer = () => {
@@ -660,7 +588,6 @@ export function DrillView() {
     setGateAnnouncement("");
     mcqPointerDown = null;
     mcqOptionEls = [];
-    clearSketch();
   };
 
   const transitionToNext = () => {
@@ -724,7 +651,6 @@ export function DrillView() {
           unitId,
           sittingId: practice.state.sittingId,
           sittingSize: practice.state.sittingIds.length,
-          directDone: practice.sittingDirectDoneCount(),
           compact: isCompactViewport,
           manual: practice.isManualPractice(unitId),
           retry: practice.isRetryUnit(unitId),
@@ -790,14 +716,6 @@ export function DrillView() {
         return;
       }
       void loadUnit(key);
-    },
-  );
-
-  // Re-sync canvas DPR whenever Sketch opens.
-  createEffect(
-    () => [sketchOpen(), loading(), Boolean(passedVerdict()?.ok)] as const,
-    ([open]) => {
-      if (open) requestAnimationFrame(resizeCanvas);
     },
   );
 
@@ -983,7 +901,6 @@ export function DrillView() {
 
   onSettled(() => {
     const onResize = () => {
-      if (sketchOpen()) resizeCanvas();
       setCitePill(null);
     };
     const onScroll = () => {
@@ -1054,7 +971,6 @@ export function DrillView() {
         clearTimeout(gateHoldTimer);
         gateHoldTimer = null;
       }
-      canvasResizeObs?.disconnect();
       window.removeEventListener("resize", onResize);
       window.removeEventListener("scroll", onScroll, true);
       document.removeEventListener("mouseup", onMouseUp);
@@ -1068,7 +984,7 @@ export function DrillView() {
   const canSubmit = () => {
     if (busy()) return false;
     if (!isNonUnit() && passedVerdict()?.ok) return false;
-    return draft().trim().length > 0 || citations().length > 0 || (sketchOpen() && hasInk());
+    return draft().trim().length > 0 || citations().length > 0;
   };
 
   const hasSubmittedBlanks = createMemo(() => {
@@ -1157,7 +1073,6 @@ export function DrillView() {
       d.passedVerdict = res;
       d.overridden = false;
     });
-    clearSketch();
     practice.markUnitCompleted(ownerKey, res.credited_unit_ids);
   };
 
@@ -1775,7 +1690,6 @@ export function DrillView() {
     const rawCitations = snapshot(citations());
     const pendingCitations: Citation[] = rawCitations;
     const payloadText = formatCitedMessage(pendingCitations, text);
-    const sketch = clarify ? null : exportSketch();
     const priorBeats = snapshot(beats());
     const latencyMs = !modeExplore && !frontier ? currentActiveLatencyMs() : null;
     const attemptId = !modeExplore && !frontier && unitRep ? ensureAttemptId(ownerKey) : undefined;
@@ -1793,7 +1707,6 @@ export function DrillView() {
       user: text,
       ...(beatKind ? { kind: beatKind } : {}),
       ...(pendingCitations.length > 0 ? { citations: pendingCitations } : {}),
-      sketch,
       coach: "",
       pending: true,
       pendingId,
@@ -1812,7 +1725,6 @@ export function DrillView() {
         d.citations = [];
       });
     }
-    if (!clarify) clearSketch();
     requestAnimationFrame(() => {
       autoGrow();
       scrollPadIntoView();
@@ -1846,7 +1758,7 @@ export function DrillView() {
         latencyMs,
         priorBeats,
         payloadText,
-        sketch,
+        sketch: null,
         showPivot,
         clarify,
         submittedStarter,
@@ -1879,7 +1791,7 @@ export function DrillView() {
       if (out.kind === "drill" && out.res.ok) {
         const curBeats = snapshot(practice.state.sessions[ownerKey]?.beats ?? []);
         const idx = curBeats.findIndex((b) => b.pending && b.pendingId === pendingId);
-        triggerComplete(ownerKey, out.res, text, pendingCitations, sketch, idx >= 0 ? idx : undefined, beatKind);
+        triggerComplete(ownerKey, out.res, text, pendingCitations, null, idx >= 0 ? idx : undefined, beatKind);
         return;
       }
 
@@ -1893,7 +1805,6 @@ export function DrillView() {
         user: text,
         ...(beatKind ? { kind: beatKind } : {}),
         ...(pendingCitations.length > 0 ? { citations: pendingCitations } : {}),
-        sketch,
         coach: message,
         ...(question ? { question } : {}),
         ...(annotations && annotations.length > 0 ? { annotations } : {}),
@@ -1953,7 +1864,6 @@ export function DrillView() {
         user: text,
         ...(beatKind ? { kind: beatKind } : {}),
         ...(pendingCitations.length > 0 ? { citations: pendingCitations } : {}),
-        sketch,
         coach: e instanceof Error ? e.message : "Could not check that reply just now.",
         failed: true,
       };
@@ -2893,12 +2803,6 @@ export function DrillView() {
     if (p === 0) return r > 0 ? rescheduled(false) : "";
     const practiced = `You practiced ${p} ${p === 1 ? "unit" : "units"}.`;
     return r > 0 ? `${practiced} ${rescheduled(true)}` : practiced;
-  };
-
-  const posOf = (e: PointerEvent) => {
-    if (!canvas) return { x: 0, y: 0 };
-    const r = canvas.getBoundingClientRect();
-    return { x: e.clientX - r.left, y: e.clientY - r.top };
   };
 
   /** Schedule line with the Bring back slider, plus Next (and optional secondary action). Shared by written & MCQ verdicts. */
@@ -4064,7 +3968,7 @@ export function DrillView() {
                 style={gateJustOpened() ? { "--v2-enter-i": "1" } : undefined}
               >
                 <ComposerCitationChips />
-                <div class={{ "v2-pad-body": true, "with-sketch": sketchOpen() }}>
+                <div class="v2-pad-body">
                   <textarea
                     ref={textarea}
                     class="v2-pad-input"
@@ -4109,56 +4013,6 @@ export function DrillView() {
                       }
                     }}
                   />
-
-                  <div class={{ "v2-sketch-pane": true, "has-ink": hasInk() }}>
-                    <canvas
-                      ref={(el) => bindCanvas(el)}
-                      class="v2-sketch-canvas"
-                      onPointerDown={(e) => {
-                        if (!canvas) return;
-                        e.preventDefault();
-                        recordActivity();
-                        canvas.setPointerCapture(e.pointerId);
-                        drawing = true;
-                        const p = posOf(e);
-                        curStroke = [p];
-                        strokes.push(curStroke);
-                        const ctx = canvas.getContext("2d");
-                        if (ctx) {
-                          ctx.strokeStyle = getComputedStyle(canvas).color || "#e5e5e5";
-                          ctx.lineCap = "round";
-                          ctx.lineJoin = "round";
-                          ctx.lineWidth = 2;
-                          ctx.beginPath();
-                          ctx.moveTo(p.x, p.y);
-                        }
-                      }}
-                      onPointerMove={(e) => {
-                        if (!drawing || !curStroke || !canvas) return;
-                        recordActivity();
-                        const p = posOf(e);
-                        curStroke.push(p);
-                        const ctx = canvas.getContext("2d");
-                        if (ctx) {
-                          ctx.lineTo(p.x, p.y);
-                          ctx.stroke();
-                        }
-                        if (!hasInk()) setHasInk(true);
-                      }}
-                      onPointerUp={() => {
-                        drawing = false;
-                        curStroke = null;
-                      }}
-                      onPointerCancel={() => {
-                        drawing = false;
-                        curStroke = null;
-                      }}
-                    />
-                    <span class="v2-sketch-hint">Sketch beside your notes</span>
-                    <button type="button" class="v2-sketch-clear" onClick={clearSketch}>
-                      Clear
-                    </button>
-                  </div>
                 </div>
 
                 <div class="v2-pad-foot">

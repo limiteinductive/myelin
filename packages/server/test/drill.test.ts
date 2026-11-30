@@ -2,10 +2,10 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { makeEvent, uuidv7 } from "@myelin/core";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   buildRelatedEvidenceContext,
-  buildSituationalContextPacket,
+  buildMcqClarifyContext,
   createApp,
   resolveEffectiveGrade,
 } from "../src/app.js";
@@ -491,13 +491,24 @@ describe("v2 drill and map API", () => {
     });
     const { unit_id } = (await uRes.json()) as { unit_id: string };
 
+    // A cached v1 client can still send its draft with a hint request.
+    const retiredHint = await app.request("/api/drill/check", {
+      method: "POST",
+      headers: authed({ "content-type": "application/json" }),
+      body: JSON.stringify({ unit_id, attempt_id: "old-hint", hint_only: true, attempt: "partial answer" }),
+    });
+    expect(retiredHint.status).toBe(410);
+    expect(stores.get(user.id).getAttempt("old-hint")).toBeNull();
+
     // 1. Two "again" misses must NOT promote depth out of "recall"
     for (let i = 0; i < 2; i++) {
-      await app.request("/api/drill/miss", {
+      const reveal = await app.request("/api/drill/check", {
         method: "POST",
         headers: authed({ "content-type": "application/json" }),
-        body: JSON.stringify({ unit_id, depth: "recall", prompt: "Decompose?", latency_ms: 4000, hints_used: 0 }),
+        body: JSON.stringify({ unit_id, depth: "recall", prompt: "Decompose?", show_pivot: true, latency_ms: 4000, hints_used: 0 }),
       });
+      expect(reveal.status).toBe(200);
+      expect(await reveal.json()).toMatchObject({ ok: true, grade: "again" });
     }
     const qAfterMisses = (await (await app.request("/api/drill/queue", { headers: authed() })).json()) as {
       active_ids: string[];
@@ -1308,7 +1319,7 @@ describe("v2 drill and map API", () => {
     expect(related[0]).toContain("worked through with 1 hint");
     expect(related[0]).toContain("RMSNorm backward pass");
 
-    // 3. Clarify with help_level="solution" records assistance=2, preserves immutable exercise, and passes relatedEvidence.
+    // 3. Clarify with help_level="solution" records assistance=2, preserves immutable exercise, and sends the canonical exercise.
     const attemptId = "01a22000-0000-7000-8000-000000000042";
     const clRes = await app.request("/api/drill/check", {
       method: "POST",
@@ -1399,7 +1410,7 @@ describe("v2 drill and map API", () => {
           { status: 200, headers: { "content-type": "application/json" } },
         );
       }
-      if ((bodyStr.includes("ExerciseV2") || bodyStr.includes("expected_crux")) && !bodyStr.includes("<turn ")) {
+      if (bodyStr.includes("active-retrieval exercise contract (ExerciseV2)")) {
         return new Response(
           JSON.stringify({
             choices: [
@@ -1530,25 +1541,28 @@ describe("v2 drill and map API", () => {
     });
     store.catchUp();
 
-    // 1. Situational Context Packet includes profile, origin exploration, 3h sitting trajectory, AND both RMSNorm + failed sibling (outscoring einsum)
+    // MCQ clarification includes recent work and related concepts without exposing the target.
     const lnUnit = store.state.units[uLn]!;
-    const packet = buildSituationalContextPacket({
+    const packet = buildMcqClarifyContext({
       state: store.state,
       store,
       unit: lnUnit,
       now,
-      depth: "recall",
       prompt: "Why divide by D?",
       learnerMemory: store.getAgentMemory("learner")?.content,
     });
     expect(packet).toContain("<learner_profile>");
     expect(packet).toContain("explicit index notation");
-    expect(packet).toContain('Source exploration "Broadcasting in forward pass"');
+    expect(packet).not.toContain(lnUnit.text);
+    expect(packet).not.toContain("<reference_target");
     expect(packet).toContain("<sitting_trajectory window=\"last_3h\">");
     expect(packet).toContain("LayerNorm backward splits grad_x_hat");
     expect(packet).toContain("struggled");
     expect(packet).toContain("RMSNorm backward pass");
     expect(packet).not.toContain("torch.einsum");
+
+    const previousAttempts = vi.spyOn(store, "listUnitAttempts");
+    const recentAttempts = vi.spyOn(store, "listRecentAttempts");
 
     // 2. Cached production prompt serves immediately in /api/drill/next without blocking synchronously on a cold MCQ!
     await judge.promptEntryFor(lnUnit, [], "recall", { variant: 0, modality: "contrast" });
@@ -1603,6 +1617,8 @@ describe("v2 drill and map API", () => {
     const postData = (await postRes.json()) as { rep_fix_applied?: { grade?: string; reworded_unit?: string } };
     expect(capturedPostRepBody).toContain('mode=\\"POST_REP\\"');
     expect(capturedPostRepBody).toContain("<exercise_contract");
+    expect(previousAttempts).not.toHaveBeenCalled();
+    expect(recentAttempts).not.toHaveBeenCalled();
     expect(capturedPostRepBody).toContain('status=\\"met\\"');
     expect(postData.rep_fix_applied?.grade).toBe("good");
     expect(postData.rep_fix_applied?.reworded_unit).toContain("projects grad_x_hat");

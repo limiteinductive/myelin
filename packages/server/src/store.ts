@@ -1087,21 +1087,6 @@ export class EventStore {
       .run(now, attemptId, turnId);
   }
 
-  /** Returns the latest MCQ issued for a given sitting (if any). */
-  getMcqIssuance(sittingId: string): { sitting_id: string; unit_id: string; attempt_id: string; role: McqRole; created_at: number } | null {
-    const r = this.db
-      .prepare("SELECT sitting_id, unit_id, attempt_id, role, created_at FROM mcq_issuances WHERE sitting_id = ? ORDER BY created_at DESC LIMIT 1")
-      .get(sittingId) as Record<string, unknown> | undefined;
-    if (!r) return null;
-    return {
-      sitting_id: String(r.sitting_id),
-      unit_id: String(r.unit_id),
-      attempt_id: String(r.attempt_id),
-      role: r.role === "preliminary" ? "preliminary" : "standalone",
-      created_at: Number(r.created_at ?? 0),
-    };
-  }
-
   /** Counts MCQs issued in a sitting, optionally filtered by role. */
   countMcqIssuances(sittingId: string, role?: McqRole): number {
     const r = role
@@ -1115,12 +1100,6 @@ export class EventStore {
     const r = this.db
       .prepare("SELECT 1 FROM mcq_issuances WHERE sitting_id = ? AND unit_id = ? LIMIT 1")
       .get(sittingId, unitId);
-    return Boolean(r);
-  }
-
-  /** True if this unit has ever been issued an MCQ (kept for legacy callers/tests). */
-  hasUnitMcqIssuance(unitId: string): boolean {
-    const r = this.db.prepare("SELECT 1 FROM mcq_issuances WHERE unit_id = ? LIMIT 1").get(unitId);
     return Boolean(r);
   }
 

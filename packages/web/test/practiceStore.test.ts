@@ -716,13 +716,13 @@ describe("PracticeStore (Solid 2.0)", () => {
       expect(store.state.sessions["u3"]?.rep?.modality).toBe("mcq");
       expect(store.state.sessions["u3"]?.rep?.mcq?.choices).toHaveLength(4);
 
-      // Complete 2 direct production cards -> directDone becomes 2
+      // Complete 2 direct production cards -> sittingDirectCompletions becomes 2
       store.markUnitCompleted("u1");
       store.advanceFromUnit("u1");
       store.markUnitCompleted("u2");
       store.advanceFromUnit("u2");
       flush();
-      expect(store.sittingDirectDoneCount()).toBe(2);
+      expect(store.state.sittingDirectCompletions).toBe(2);
       expect(store.state.stage).toEqual({ kind: "unit", unitId: "u3" });
 
       // Miss the MCQ on u3 while u4 and u5 remain (2 other cards left -> tail retry queued with minCompletions=4)
@@ -752,7 +752,7 @@ describe("PracticeStore (Solid 2.0)", () => {
       expect(store.state.sittingRetryIds["u3"]).toBe(true);
       expect(store.state.sittingRetryMinCompletions["u3"]).toBe(4);
       // MCQ completion itself does NOT increment direct production count
-      expect(store.sittingDirectDoneCount()).toBe(2);
+      expect(store.state.sittingDirectCompletions).toBe(2);
 
       // Advance to u4; suppose u4 also indirectly reschedules u5 -> separation is LOST (only 1 intervening card)!
       store.advanceFromUnit("u3");

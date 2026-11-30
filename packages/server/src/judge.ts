@@ -23,7 +23,6 @@ import {
   buildCanonicalTurnPacket,
   chooseDeliverable,
   decideAttemptTurn,
-  initAttemptState,
   normalizeAttemptState,
   renderExercisePrompt,
   summarizeExerciseCrux,
@@ -218,20 +217,15 @@ export interface JudgeInput {
   firstContact?: boolean | undefined;
   /** True when the learner clicked "Show pivot" to reveal the key move directly and close the rep. */
   showPivot?: boolean | undefined;
-  /** Optional companion unit texts covered jointly in a multi-unit synthesis rep. */
-  bundledUnits?: string[] | undefined;
   unitId?: string | undefined;
   unitText: string;
   unitKind: string;
   depth: Depth;
-  restsOn: string[];
   attempt: string;
   /** Optional base64 data URL (PNG/JPEG) of a hand-drawn sketch or paper photo alongside the shorthand. */
   sketchDataUrl?: string | null | undefined;
   /** Prior failed attempts and feedback on this exact rep so System 2 responds to edits instead of repeating itself. */
   history?: JudgeHistoryItem[] | undefined;
-  /** Active personal Thinking Moves (meta-cognitive habits) being trained by this learner. */
-  activeHabits?: string[];
   /** Active habits with IDs for canonical turn packets and `note_habit`. */
   activeHabitItems?: { id: string; text: string }[] | undefined;
   /** Immutable ExerciseV2 contract for this attempt. */
@@ -240,14 +234,8 @@ export interface JudgeInput {
   attemptState?: AttemptState | undefined;
   /** Stable turn ID for evidence references. */
   turnId?: string | undefined;
-  /** Existing active units in the learner's Map (used for server-side dedup, not dumped into drill prompts). */
-  existingUnits?: string[];
   /** Lean always-loaded learner memory profile (learner.md) built by offline Dreaming. */
   learnerMemory?: string | null | undefined;
-  /** Compact evidence-grounded related concepts (prerequisites, recent demonstrations) to bridge from naturally. */
-  relatedEvidence?: string[] | undefined;
-  /** Pre-assembled XML Situational Context Packet (profile, exercise, unit dossier, sitting trajectory, neighborhood). */
-  situationalContext?: string | undefined;
   /** Optional explicit expectedPriorTurns cursor for unified attempt session KV reuse. */
   expectedPriorTurns?: number | undefined;
   /** Optional scoped agent context enabling read-only MyelinMcp tools for this turn. */
@@ -318,19 +306,6 @@ export interface ExploreResult {
   /** Optional Thinking Move observed via `note_habit` tool. */
   habit_observed?: string | null | undefined;
   failed?: boolean | undefined;
-}
-
-export interface HintResult {
-  hint: string;
-  rung: number;
-}
-
-export interface AuditRepResult {
-  analysis: string;
-  improved_prompt?: string | null | undefined;
-  reworded_unit?: string | null | undefined;
-  recommended_grade?: Grade | null | undefined;
-  missing_prereqs: ExploreUnitSuggestion[];
 }
 
 export interface DreamMergeProposal {
@@ -446,11 +421,11 @@ export interface ModelRouting {
 export interface JudgeOptions {
   apiKey?: string | undefined;
   llmModel?: string | undefined;
-  /** Optional explicit model override for Drill checks/follow-ups/hints (also via MYELIN_DRILL_MODEL). Inherits llmModel by default. */
+  /** Optional explicit model override for Drill checks/follow-ups (also via MYELIN_DRILL_MODEL). Inherits llmModel by default. */
   drillModel?: string | undefined;
   /** Optional explicit model override for Drill clarifications (also via MYELIN_CLARIFY_MODEL). Inherits llmModel by default. */
   clarifyModel?: string | undefined;
-  /** Optional explicit model override for Explorations/Briefings/Audits (also via MYELIN_EXPLORE_MODEL). Inherits llmModel by default. */
+  /** Optional explicit model override for Explorations/Briefings (also via MYELIN_EXPLORE_MODEL). Inherits llmModel by default. */
   exploreModel?: string | undefined;
   /** Optional explicit model override for prompt/MCQ/Dream generation (also via MYELIN_PROMPT_MODEL). Inherits llmModel by default. */
   promptModel?: string | undefined;
@@ -1140,26 +1115,10 @@ export function inferGrade(
   return "good";
 }
 
-export function isLikelyNonAttempt(raw: string): boolean {
-  const t = raw.trim().toLowerCase();
-  if (!t) return true;
-  const nonAttemptRe =
-    /^(i\s+(have\s+)?no\s+ideas?|no\s+ideas?|i\s+don'?t\s+know|i\s+dont\s+know|idk|dunno|not\s+sure|lost|confused|help|stuck|blank|skip|pass)[\s.!?]*$/;
-  if (nonAttemptRe.test(t)) return true;
-  const firstLine = t.split(/\r?\n/).map((l) => l.trim()).find(Boolean) ?? "";
-  if (nonAttemptRe.test(firstLine)) return true;
-  // Only treat trailing "?" as a non-attempt when it's actually an interrogative question
-  // (e.g. "what is p here?"), NOT a substantive answer with a casual "?" (e.g. "sigma**2/n?").
-  if (t.endsWith("?") && /^(what|why|how|when|where|which|who|is|are|do|does|did|can|could|should|wait|clarify)\b/.test(firstLine)) {
-    return true;
-  }
-  return false;
-}
-
 const UNIFIED_ATTEMPT_COACH_SYSTEM = `You are the learner's technical thinking partner and evaluator in Myelin.
-Use the Situational Context Packet at the start of this session (learner preferences, unit history, source thread notes, recent sitting trajectory, and related concepts) to meet the learner where they actually are—adopting their preferred notation and derivation style, and bridging naturally from work they just did.
+Use the exercise contract, attempt state, and recent exchanges to judge the requested work. Adapt your notation and derivation style to the supplied learner profile.
 
-Each user turn arrives as <turn mode="CLARIFY | CHECK | HINT | REVEAL | POST_REP">:
+Read the mode on <attempt_state mode="CLARIFY | CHECK | HINT | REVEAL | POST_REP">:
 
 - Mode CLARIFY or HINT:
   Keep closed=false, demonstrated=false. Answer the learner's exact question or impasse directly:
@@ -1183,7 +1142,7 @@ Each user turn arrives as <turn mode="CLARIFY | CHECK | HINT | REVEAL | POST_REP
 Contracts:
 - Speak directly in second person ("You..."). Put math/shapes in $...$ (double-escaped in JSON like \\\\frac, \\\\nabla) and reserve backticks strictly for code identifiers.
 - annotations: optional 0-2 pins with quote copied verbatim from the learner's latest turn (kind="slip"|"question"|"move"). Do not repeat annotation notes inside message.
-- Most turns need ZERO tool calls because the situational context packet is already loaded. Call Myelin's read-only memory tools (search_memory, get_unit_graph, read_thread, get_learning_snapshot) ONLY when the learner explicitly references earlier work, another concept, or a past thread not already shown. Never emit prose before a tool call.
+- Most turns need ZERO tool calls because the exercise and recent exchange are already loaded. Call Myelin's read-only memory tools (search_memory, get_unit_graph, read_thread, get_learning_snapshot) ONLY when the learner explicitly references earlier work, another concept, or a past thread not already shown. Never emit prose before a tool call.
 - Return ONLY valid JSON with "message" FIRST so prose streams cleanly:
 {"message": string, "closed": boolean, "demonstrated": boolean, "help_given": "none"|"nudge"|"step"|"solution", "quality": "fluent"|"solid"|"hesitant"|null, "annotations": [{"quote": string, "note": string, "kind": "slip"|"question"|"move"}], "habit_observed": string|null, "rep_fix": {"reworded_unit": string|null, "improved_prompt": string|null, "recommended_grade": "again"|"hard"|"good"|"easy"|null}|null}`;
 
@@ -1249,7 +1208,6 @@ function unwrapPossibleJsonMarkdown(raw: string): string {
 export class FastJudge {
   private readonly apiKey: string | undefined;
   readonly routing: ModelRouting;
-  private readonly llmModel: string;
   private readonly isAgy: boolean;
   private readonly drillModel: string;
   private readonly clarifyModel: string;
@@ -1284,7 +1242,6 @@ export class FastJudge {
   constructor(opts: JudgeOptions = {}) {
     this.apiKey = opts.apiKey ?? process.env.OPENROUTER_API_KEY;
     this.routing = resolveModelRouting(opts, process.env);
-    this.llmModel = this.routing.base.model;
     this.llmEffort = this.routing.base.effort;
 
     const roles: ResolvedRoleModel[] = [
@@ -1356,10 +1313,6 @@ export class FastJudge {
   /** Advances the durable ACP session cursor AFTER application DB commit succeeds. */
   acknowledgeSession(sessionKey: string, cursor: { turns?: number; revision?: number }): void {
     this.acpClient?.acknowledgeSession(sessionKey, cursor);
-  }
-
-  getModelRouting(): ModelRouting {
-    return this.routing;
   }
 
   formatModelRouting(): string {
@@ -2518,21 +2471,15 @@ Call record_turn_assessment ONCE right now for mode="${params.agentContext.mode}
       expectedCrux?: string | undefined;
       firstContact?: boolean | undefined;
       showPivot?: boolean | undefined;
-      bundledUnits?: string[] | undefined;
       unitId?: string | undefined;
       unitText: string;
       unitKind: string;
       depth: Depth;
-      restsOn: string[];
-      existingUnits?: string[];
-      activeHabits?: string[];
       activeHabitItems?: { id: string; text: string }[] | undefined;
       exercise?: ExerciseV2 | undefined;
       attemptState?: AttemptState | undefined;
       turnId?: string | undefined;
       learnerMemory?: string | null | undefined;
-      relatedEvidence?: string[] | undefined;
-      situationalContext?: string | undefined;
       expectedPriorTurns?: number | undefined;
       agentContext?: JudgeAgentContext | undefined;
       attempt: string;
@@ -2920,10 +2867,7 @@ Call record_turn_assessment ONCE right now for mode="${params.agentContext.mode}
       turnId?: string | undefined;
       question: string;
       turns: { role: "user" | "assistant"; text: string }[];
-      priorClarifyCount?: number | undefined;
       learnerMemory?: string | null | undefined;
-      relatedEvidence?: string[] | undefined;
-      situationalContext?: string | undefined;
     },
     onText?: (partialMessage: string) => void,
     onPerf?: (rec: PerfRecord) => void,
@@ -3242,12 +3186,10 @@ Call record_turn_assessment ONCE right now for mode="${params.agentContext.mode}
       sessionKey: string;
       expectedPriorTurns?: number | undefined;
       agentContext?: JudgeAgentContext | undefined;
-      situationalContext: string;
-      priorExchange: string;
       reply: string;
       grade: Grade;
       sketchDataUrl?: string | null | undefined;
-      exercise?: ExerciseV2 | undefined;
+      exercise: ExerciseV2;
       attemptState?: AttemptState | undefined;
       unitId?: string | undefined;
       unitText?: string | undefined;
@@ -3270,39 +3212,24 @@ Call record_turn_assessment ONCE right now for mode="${params.agentContext.mode}
       };
     }
 
-    let deltaMsg: string;
-    let fullMsg: string;
-    if (input.exercise) {
-      const stateForPost = normalizeAttemptState(
-        input.attemptState,
-        input.exercise,
-        input.agentContext?.expectedRevision ?? 0,
-      );
-      const packet = buildCanonicalTurnPacket({
-        exercise: input.exercise,
-        attemptState: stateForPost,
-        mode: "POST_REP",
-        unitId: input.unitId ?? input.exercise.unitIds[0] ?? "u",
-        unitText: input.unitText ?? "",
-        unitKind: input.unitKind ?? "concept",
-        learnerInput: input.reply.trim() || "(see attached sketch)",
-        learnerMemory: input.learnerMemory,
-        activeHabits: input.activeHabitItems,
-        recentTurns: input.recentTurns,
-        settledGrade: input.grade,
-      });
-      deltaMsg = packet.turnDelta;
-      fullMsg = packet.fullPrompt;
-    } else {
-      deltaMsg = `<turn mode="POST_REP" closed_grade="${input.grade}">\n${input.reply.trim() || "(see attached sketch)"}\n</turn>`;
-      fullMsg = [
-        input.situationalContext,
-        input.priorExchange ? `<prior_exchange>\n${input.priorExchange}\n</prior_exchange>` : "",
-        deltaMsg,
-      ]
-        .filter(Boolean)
-        .join("\n\n");
-    }
+    const stateForPost = normalizeAttemptState(
+      input.attemptState,
+      input.exercise,
+      input.agentContext?.expectedRevision ?? 0,
+    );
+    const { turnDelta: deltaMsg, fullPrompt: fullMsg } = buildCanonicalTurnPacket({
+      exercise: input.exercise,
+      attemptState: stateForPost,
+      mode: "POST_REP",
+      unitId: input.unitId ?? input.exercise.unitIds[0] ?? "u",
+      unitText: input.unitText ?? "",
+      unitKind: input.unitKind ?? "concept",
+      learnerInput: input.reply.trim() || "(see attached sketch)",
+      learnerMemory: input.learnerMemory,
+      activeHabits: input.activeHabitItems,
+      recentTurns: input.recentTurns,
+      settledGrade: input.grade,
+    });
 
     let agyTrace: AgyTurnTrace | undefined;
     let ttftProseMs: number | undefined;
@@ -3512,21 +3439,15 @@ Call record_turn_assessment ONCE right now for mode="${params.agentContext.mode}
   /**
    * Ephemeral blank-drill ("+") exploration coach: helps the learner actively work through a new
    * idea or problem in place on a strong reasoning model (`exploreModel`, e.g. gemini-4-neon-low).
-   * For standalone explorations (`decoupleMeta: true`), keeps the hot path laser-focused on
-   * streaming `"message"` + `"question"` with stateful KV-cached sessions (Turns 2+ send only the
-   * learner's new reply), while `extractExploreMeta()` crystallizes units & titles asynchronously.
    */
   async explore(
     input: {
       sessionKey?: string | undefined;
       agentContext?: JudgeAgentContext | undefined;
-      /** When true (and no repContext), omits unit-crystallization & title rules from the hot path. */
-      decoupleMeta?: boolean | undefined;
       initial: string;
       sketchDataUrl?: string | null | undefined;
       turns: { role: "user" | "assistant"; text: string }[];
       reply?: string | undefined;
-      existingUnits: string[];
       activeHabits: string[];
       learnerMemory?: string | null | undefined;
       repContext?: { unitText: string; depth: Depth; prompt: string; grade: Grade } | undefined;
@@ -3788,17 +3709,12 @@ Call record_turn_assessment ONCE right now for mode="${params.agentContext.mode}
    * streamed so the sidebar gets a crisp 2-5 word title without adding latency or spamming units.
    * Durable knowledge crystallization happens once the exploration settles via `crystallizeExploration`.
    */
-  async extractExploreMeta(input: {
+  async generateExploreTitle(input: {
     userText: string;
     coachMessage: string;
-    coachQuestion?: string | undefined;
-    priorTurns: { role: "user" | "assistant"; text: string }[];
-    existingUnits: string[];
-    activeHabits: string[];
-    needsTitle: boolean;
-  }): Promise<ExploreSidecarResult> {
+  }): Promise<string | undefined> {
     const t0 = Date.now();
-    if ((!this.apiKey && !this.isAgy) || !input.needsTitle) return { suggested_units: [] };
+    if (!this.apiKey && !this.isAgy) return undefined;
 
     const sys = `Generate a crisp 2-5 word title for this learning exploration (e.g. "LayerNorm backward geometry", "Linear attention & KDA", "Poisson limit derivation").
 Answer directly with ZERO tool calls. Return ONLY valid JSON: {"title": string}`;
@@ -3856,7 +3772,7 @@ Answer directly with ZERO tool calls. Return ONLY valid JSON: {"title": string}`
           promptChars: user.length,
         }),
       );
-      return { ...(title ? { title } : {}), suggested_units: [] };
+      return title;
     } catch (err) {
       this.perf?.record(
         this.buildPerf(t0, "sidecar", this.sidecarModel, workerKind, false, {
@@ -3865,7 +3781,7 @@ Answer directly with ZERO tool calls. Return ONLY valid JSON: {"title": string}`
           error: err instanceof Error ? err.message : String(err),
         }),
       );
-      return { suggested_units: [] };
+      return undefined;
     }
   }
 
@@ -3877,8 +3793,7 @@ Answer directly with ZERO tool calls. Return ONLY valid JSON: {"title": string}`
   async crystallizeExploration(input: {
     title: string;
     turns: { user: string; coach: string }[];
-    existingUnits: string[];
-    existingUnitsWithIds?: { id: string; text: string }[] | undefined;
+    existingUnits: { id: string; text: string }[];
     alreadyCrystallized: string[];
     activeHabits: string[];
     learnerMemory?: string | null | undefined;
@@ -3905,8 +3820,7 @@ Rules:
       .slice(-36)
       .map((t, i) => `Turn ${i + 1}:\nLearner: ${t.user.slice(0, 700)}\nCoach: ${t.coach.slice(0, 900)}`)
       .join("\n\n");
-    const existingWithIds = (input.existingUnitsWithIds ?? []).slice(-60);
-    const recentExisting = input.existingUnits.slice(-60);
+    const existingUnits = input.existingUnits.slice(-60);
     const mem = trimLearnerMemory(input.learnerMemory);
     const user = [
       `Exploration title: ${input.title}`,
@@ -3914,11 +3828,9 @@ Rules:
       input.alreadyCrystallized.length > 0
         ? `Already crystallized from this thread (DO NOT duplicate or re-slice):\n- ${input.alreadyCrystallized.join("\n- ")}`
         : "",
-      existingWithIds.length > 0
-        ? `Existing units in Map (DO NOT duplicate; reference exact [id] in rests_on ONLY when genuinely prerequisite):\n${existingWithIds.map((u) => `- [${u.id}] ${u.text}`).join("\n")}`
-        : recentExisting.length > 0
-          ? `Existing units in Map (DO NOT duplicate):\n- ${recentExisting.join("\n- ")}`
-          : "",
+      existingUnits.length > 0
+        ? `Existing units in Map (DO NOT duplicate; reference exact [id] in rests_on ONLY when genuinely prerequisite):\n${existingUnits.map((u) => `- [${u.id}] ${u.text}`).join("\n")}`
+        : "",
       input.activeHabits.length > 0 ? `Active thinking moves:\n- ${input.activeHabits.slice(0, 8).join("\n- ")}` : "",
       `Full exploration transcript:\n${transcript}`,
     ]
@@ -3973,7 +3885,7 @@ Rules:
       if (!parsed || !Array.isArray(parsed.suggested_units)) {
         throw new Error(`invalid crystallization JSON (raw=${raw.slice(0, 120)})`);
       }
-      const validIds = new Set((input.existingUnitsWithIds ?? []).map((u) => u.id));
+      const validIds = new Set(existingUnits.map((u) => u.id));
       const suggested = parsed.suggested_units
         .filter(
           (u): u is { text: string; kind?: string; observe_only?: boolean; told?: boolean; rests_on?: unknown } =>
@@ -4015,96 +3927,6 @@ Rules:
       );
       return { suggested_units: [], failed: true };
     }
-  }
-
-  /** One escalating hint rung without spoiling the answer. */
-  async hint(
-    input: { prompt: string; unitText: string; restsOn: string[]; attempt: string; rung: number },
-    onPerf?: (rec: PerfRecord) => void,
-  ): Promise<HintResult> {
-    const t0 = Date.now();
-    const rung = Math.max(1, Math.min(3, input.rung));
-    if (!this.apiKey && !this.isAgy) {
-      const seed = input.restsOn[0];
-      return {
-        rung,
-        hint: seed ? `Start from what this rests on: ${seed}.` : "Try writing down the definition or first step in rough shorthand.",
-      };
-    }
-    const rungInstruction =
-      rung === 1
-        ? "Give the smallest nudge: point at what to look at or which starting perspective to take (max 20 words). Do not state the answer."
-        : rung === 2
-          ? "Ask one narrower guiding question that points directly at the key move (max 24 words). Do not state the full answer."
-          : "Give only the first partial step so the learner still completes the rest (max 28 words).";
-
-    const hintSys = `You give brief Socratic nudges in plain sentence case. No exclamation marks, no praise. Answer directly with ZERO tool calls. ${rungInstruction}`;
-    const hintUser = `Prompt: ${input.prompt}\nTarget unit: ${input.unitText}\nRests on: ${input.restsOn.join("; ") || "nothing"}\nLearner so far: ${input.attempt.trim() || "(empty)"}`;
-
-    let agyTrace: AgyTurnTrace | undefined;
-    let workerKind: PerfWorker = this.drillWorker ? (this.acpClient && !this.acpClient.isUnsupported ? "acp" : "agy") : "openrouter";
-    try {
-      let text: string | undefined;
-      if (this.drillWorker) {
-        const res = await this.askAgy({
-          fallbackWorker: this.drillWorker,
-          fallbackWorkerName: "agy",
-          modelId: this.drillSlug,
-          systemPrompt: hintSys,
-          userPrompt: hintUser,
-          onTrace: (t) => {
-            agyTrace = t;
-          },
-        });
-        text = res.raw.trim();
-        workerKind = res.worker;
-      } else {
-        const res = await this.fetchFn(CHAT_URL, {
-          method: "POST",
-          headers: {
-            Authorization: `Bearer ${this.apiKey}`,
-            "Content-Type": "application/json",
-          },
-          body: JSON.stringify({
-            model: this.drillModel,
-            reasoning: { effort: "low" },
-            temperature: 0.2,
-            max_tokens: 1200,
-            messages: [
-              { role: "system", content: hintSys },
-              { role: "user", content: hintUser },
-            ],
-          }),
-        });
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        const data = (await res.json()) as { choices?: { message?: { content?: string } }[] };
-        text = data.choices?.[0]?.message?.content?.trim();
-      }
-      if (text) {
-        this.emitPerf(
-          this.buildPerf(t0, "hint", this.drillModel, workerKind, true, {
-            trace: agyTrace,
-            outputChars: text.length,
-            promptChars: hintUser.length,
-          }),
-          onPerf,
-        );
-        return { rung, hint: text };
-      }
-    } catch (err) {
-      this.emitPerf(
-        this.buildPerf(t0, "hint", this.drillModel, workerKind, false, {
-          trace: agyTrace,
-          error: err instanceof Error ? err.message : String(err),
-        }),
-        onPerf,
-      );
-    }
-    const seed = input.restsOn[0];
-    return {
-      rung,
-      hint: seed ? `Anchor on: ${seed}.` : "Start from the simplest case or definition.",
-    };
   }
 
   /**
@@ -4194,138 +4016,6 @@ STRICT RULES:
       onPerf,
     );
     return { text: out, changed: out !== raw };
-  }
-
-  /**
-   * Neutral post-rep auditor: inspects a completed drill transcript to spot vague prompts,
-   * poorly phrased map units, unfair grades, or missing prereqs, and returns concrete fixes
-   * plus a concise learner-facing analysis.
-   */
-  async auditRep(
-    input: {
-      unitText: string;
-      unitKind: string;
-      depth: Depth;
-      prompt: string;
-      grade: Grade;
-      beats: { user: string; coach: string }[];
-      existingUnits: string[];
-      learnerMemory?: string | null | undefined;
-    },
-    onPerf?: (rec: PerfRecord) => void,
-  ): Promise<AuditRepResult> {
-    const t0 = Date.now();
-    if (!this.apiKey && !this.isAgy) {
-      throw new Error("Configure OPENROUTER_API_KEY or MYELIN_JUDGE_MODEL to audit reps.");
-    }
-    const sys = `You are Myelin's neutral session auditor. The learner just completed a drill rep and asked you to review whether the prompt, map unit, and grade were fair and high-signal.
-
-Be candid, concise, and surgical (zero fluff, zero defensive excuses):
-1. Prompt check: Was the prompt vague/over-riddled, a spoiler, or mismatched with the unit? If clearly flawed, provide a crisp "improved_prompt" (1-2 sentences, names the concrete setup clearly, hides only the solution/trick). Otherwise null.
-2. Map unit check: Is the stored unit text unclear, too broad, or awkward? If clearly worth sharpening, provide "reworded_unit" (one clean, self-contained statement). Otherwise null.
-3. Grade check: Was the assigned grade ("again"|"hard"|"good"|"easy") clearly unfair (e.g. passed a lucky "?" guess or heavily hinted rep as "hard"/"good", OR penalized a genuinely solid answer)? If clearly off, set "recommended_grade". Otherwise null.
-4. Missing prereqs: ONLY if this exchange exposed a genuinely missing reusable prerequisite, include at most 1 item in "missing_prereqs"; otherwise [].
-5. Analysis: Write 2-4 crisp sentences or short bullets summarizing what worked, what felt off (if anything), and why you made (or skipped) each adjustment.
-Answer directly with ZERO tool calls.
-
-Return ONLY valid JSON:
-{"analysis": string, "improved_prompt": string|null, "reworded_unit": string|null, "recommended_grade": "again"|"hard"|"good"|"easy"|null, "missing_prereqs": [{"text": string, "kind": string}]}`;
-
-    const transcript = input.beats
-      .slice(-10)
-      .map((b, i) => `Turn ${i + 1}\nLearner: ${b.user}\nCoach: ${b.coach}`)
-      .join("\n\n");
-    const mem = trimLearnerMemory(input.learnerMemory);
-    const user = [
-      mem ? `Learner memory:\n${mem}` : "",
-      `Stored map unit (${input.unitKind}, depth ${input.depth}): ${input.unitText}`,
-      `Prompt shown: ${input.prompt}`,
-      `Assigned grade: ${input.grade}`,
-      `Transcript:\n${transcript}`,
-    ]
-      .filter(Boolean)
-      .join("\n\n");
-
-    let agyTrace: AgyTurnTrace | undefined;
-    let workerKind: PerfWorker = this.agyWorker ? (this.acpClient && !this.acpClient.isUnsupported ? "acp" : "agy") : "openrouter";
-    let raw = "";
-    try {
-      if (this.agyWorker) {
-        const res = await this.askAgy({
-          fallbackWorker: this.agyWorker,
-          fallbackWorkerName: "agy",
-          modelId: this.exploreSlug,
-          systemPrompt: sys,
-          userPrompt: user,
-          onTrace: (t) => {
-            agyTrace = t;
-          },
-        });
-        raw = res.raw;
-        workerKind = res.worker;
-      } else {
-        const res = await this.fetchFn(CHAT_URL, {
-          method: "POST",
-          headers: {
-            Authorization: `Bearer ${this.apiKey}`,
-            "Content-Type": "application/json",
-          },
-          body: JSON.stringify({
-            model: this.exploreModel,
-            reasoning: { effort: this.llmEffort },
-            temperature: 0.1,
-            max_tokens: 1400,
-            response_format: { type: "json_object" },
-            messages: [
-              { role: "system", content: sys },
-              { role: "user", content: user },
-            ],
-          }),
-        });
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        const data = (await res.json()) as { choices?: { message?: { content?: string } }[] };
-        raw = data.choices?.[0]?.message?.content ?? "";
-      }
-
-      const parsed = parseJudgeJson<{
-        analysis?: string;
-        improved_prompt?: string | null;
-        reworded_unit?: string | null;
-        recommended_grade?: string | null;
-        missing_prereqs?: unknown;
-      }>(raw);
-      if (!parsed || typeof parsed.analysis !== "string" || !parsed.analysis.trim()) {
-        throw new Error("Could not parse rep audit.");
-      }
-      const recGrade =
-        parsed.recommended_grade && ["again", "hard", "good", "easy"].includes(parsed.recommended_grade)
-          ? (parsed.recommended_grade as Grade)
-          : null;
-      this.emitPerf(
-        this.buildPerf(t0, "audit", this.exploreModel, workerKind, true, {
-          trace: agyTrace,
-          outputChars: raw.length,
-          promptChars: user.length,
-        }),
-        onPerf,
-      );
-      return {
-        analysis: parsed.analysis.trim(),
-        improved_prompt: typeof parsed.improved_prompt === "string" && parsed.improved_prompt.trim().length > 8 ? parsed.improved_prompt.trim() : null,
-        reworded_unit: typeof parsed.reworded_unit === "string" && parsed.reworded_unit.trim().length > 8 ? parsed.reworded_unit.trim() : null,
-        recommended_grade: recGrade,
-        missing_prereqs: this.parsePrereqs(parsed.missing_prereqs).slice(0, 1),
-      };
-    } catch (err) {
-      this.emitPerf(
-        this.buildPerf(t0, "audit", this.exploreModel, workerKind, false, {
-          trace: agyTrace,
-          error: err instanceof Error ? err.message : String(err),
-        }),
-        onPerf,
-      );
-      throw err;
-    }
   }
 
   /** Overrides a cached prompt for a specific unit/depth/variant and persists a complete ExerciseV2 version. */
@@ -5208,11 +4898,9 @@ Return ONLY valid JSON: {"chosen_id": string | "AMBIGUOUS", "reason": string}`;
   async clarifyMcq(opts: {
     prompt: string;
     choices: { id: string; text: string }[];
-    unitText: string;
     question: string;
     turns: { role: "user" | "assistant"; text: string }[];
-    learnerMemory?: string | null | undefined;
-    situationalContext?: string | undefined;
+    situationalContext: string;
   }): Promise<{ message: string; substantive_help: boolean; revealed_answer: boolean }> {
     if (!this.enabled) {
       return {
@@ -5228,9 +4916,8 @@ Return ONLY valid JSON: {"chosen_id": string | "AMBIGUOUS", "reason": string}`;
 - Set revealed_answer=true ONLY if your reply directly discloses the winning choice.
 - Put math/shapes in $...$ and code identifiers in backticks. Answer directly with ZERO tool calls.
 - Return ONLY valid JSON with "message" FIRST: {"message": string, "substantive_help": boolean, "revealed_answer": boolean}`;
-    const mem = trimLearnerMemory(opts.learnerMemory);
     const userMsg = [
-      opts.situationalContext?.trim() || (mem ? `Learner profile:\n${mem}` : null),
+      opts.situationalContext,
       `Question: ${opts.prompt}`,
       `Options:\n${opts.choices.map((c, i) => `${i + 1}. ${c.text}`).join("\n")}`,
       opts.turns.length
@@ -5480,7 +5167,6 @@ CRITICAL WRITING RULES:
       reply: string;
       testMe?: boolean | undefined;
       sketchDataUrl?: string | null | undefined;
-      existingUnits: string[];
       activeHabits: string[];
       learnerMemory?: string | null | undefined;
     },

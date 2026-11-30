@@ -10,9 +10,7 @@ import {
   computeCalibratedIntervals,
   decideMcqRole,
   hasPendingMcqProductionCheck,
-  isMcqEligible,
   MCQ_CLEAN_DELAY_MS,
-  MCQ_ELIGIBILITY_GAP_MS,
   MCQ_RETRY_OVERNIGHT_CAP_MS,
   MCQ_SHORT_DELAY_MS,
   pickDrillDepth,
@@ -103,7 +101,7 @@ describe("MCQ validation, scheduling isolation, and HTTP lifecycle", () => {
     ).toBeNull();
   });
 
-  it("enforces narrow eligibility, isolates FSRS/DAG credit, anchors 4h/20m pending checks, and caps same-day retries at 14h", () => {
+  it("checks recognition eligibility, isolates FSRS/DAG credit, anchors 4h/20m pending checks, and caps same-day retries at 14h", () => {
     const t0 = 1_790_000_000_000;
     const uDist = uuidv7(t0);
     const uMove = uuidv7(t0 + 1);
@@ -193,20 +191,15 @@ describe("MCQ validation, scheduling isolation, and HTTP lifecycle", () => {
 
     const stBeforeGap = replay(baseEvents, fsrsScheduler(), emptyState(fsrsScheduler()));
     const distUnit = stBeforeGap.units[uDist]!;
-    const moveUnit = stBeforeGap.units[uMove]!;
+    const policy = { sittingSize: 8, standaloneUsed: 0, preliminaryUsed: 0, now: t0 + 3_600_000 };
     expect(pickDrillDepth(distUnit, stBeforeGap)).toBe("recall");
     expect(pickRepModality(distUnit, stBeforeGap, "recall", [])).toBe("contrast");
 
-    // Too soon (< 4h gap) -> NOT eligible yet
-    expect(isMcqEligible(distUnit, stBeforeGap, "recall", "contrast", t0 + 10_000 + 3_600_000)).toBe(false);
-    // After >= 4h gap -> eligible for distinction/contrast/recall, rejected for move
-    const tEligible = t0 + 10_000 + MCQ_ELIGIBILITY_GAP_MS + 1000;
-    expect(isMcqEligible(distUnit, stBeforeGap, "recall", "contrast", tEligible)).toBe(true);
-    expect(isMcqEligible(moveUnit, stBeforeGap, "recall", "contrast", tEligible)).toBe(false);
-    expect(isMcqEligible(distUnit, stBeforeGap, "explain", "contrast", tEligible)).toBe(false);
+    expect(decideMcqRole(distUnit, stBeforeGap, "recall", "contrast", policy).role).toBe("standalone");
+    expect(decideMcqRole(stBeforeGap.units[uMove]!, stBeforeGap, "recall", "direct", policy).role).toBe("none");
 
     // Clean MCQ hit anchors a 4h pending production check, never advances depth, and cannot be cleared by DAG credit!
-    const tMcq = tEligible + 5_000;
+    const tMcq = t0 + 5 * 3_600_000;
     const withCleanMcq = replay(
       [
         ...baseEvents,
@@ -258,7 +251,7 @@ describe("MCQ validation, scheduling isolation, and HTTP lifecycle", () => {
     expect(hasPendingMcqProductionCheck(uDistAfterMcq, withCleanMcq)).toBe(true);
     expect(pickDrillDepth(uDistAfterMcq, withCleanMcq)).toBe("recall");
     expect(uDistAfterMcq.memory_reviews).toBe(1); // untouched by MCQ
-    expect(isMcqEligible(uDistAfterMcq, withCleanMcq, "recall", "contrast", tMcq + 86_400_000)).toBe(false); // max 1 lifetime MCQ
+    expect(decideMcqRole(uDistAfterMcq, withCleanMcq, "recall", "contrast", policy).reason).toBe("pending_cold_production");
 
     const calClean = computeCalibratedIntervals(withCleanMcq, tMcq + 10_000).get(uDist)!;
     expect(calClean.next_in_ms).toBeGreaterThanOrEqual(MCQ_CLEAN_DELAY_MS - 15_000);
@@ -438,8 +431,8 @@ describe("MCQ validation, scheduling isolation, and HTTP lifecycle", () => {
     const sittingId = uuidv7();
     // Gate check: manual=1 and retry=1 always stay on open contrast!
     for (const qs of [
-      `unit_id=${u1}&sitting_id=${sittingId}&sitting_size=8&direct_done=2&manual=1`,
-      `unit_id=${u1}&sitting_id=${sittingId}&sitting_size=8&direct_done=2&retry=1`,
+      `unit_id=${u1}&sitting_id=${sittingId}&sitting_size=8&manual=1`,
+      `unit_id=${u1}&sitting_id=${sittingId}&sitting_size=8&retry=1`,
     ]) {
       const r = await app.request(`/api/drill/next?${qs}`, { headers: authed() });
       const d = (await r.json()) as { rep: { modality: string; mcq?: unknown } };
@@ -447,9 +440,9 @@ describe("MCQ validation, scheduling isolation, and HTTP lifecycle", () => {
       expect(d.rep.mcq).toBeUndefined();
     }
 
-    // Eligible request (even in slot 1, direct_done=0!) issues standalone MCQ with opaque IDs and ZERO secret answer fields!
+    // Eligible request (even in slot 1) issues standalone MCQ with opaque IDs and ZERO secret answer fields!
     const mcqRes1 = await app.request(
-      `/api/drill/next?unit_id=${u1}&sitting_id=${sittingId}&sitting_size=8&direct_done=0`,
+      `/api/drill/next?unit_id=${u1}&sitting_id=${sittingId}&sitting_size=8`,
       { headers: authed() },
     );
     expect(mcqRes1.status).toBe(200);
@@ -470,7 +463,7 @@ describe("MCQ validation, scheduling isolation, and HTTP lifecycle", () => {
 
     // Second eligible unit in an 8-slot desktop sitting gets the 2nd standalone slot (budget = 2)!
     const u2Res = await app.request(
-      `/api/drill/next?unit_id=${u2}&sitting_id=${sittingId}&sitting_size=8&direct_done=0`,
+      `/api/drill/next?unit_id=${u2}&sitting_id=${sittingId}&sitting_size=8`,
       { headers: authed() },
     );
     const u2Data = (await u2Res.json()) as { rep: { modality: string; mcq?: { role?: string } } };
@@ -487,7 +480,7 @@ describe("MCQ validation, scheduling isolation, and HTTP lifecycle", () => {
       ),
     ]);
     const u3Res = await app.request(
-      `/api/drill/next?unit_id=${u3}&sitting_id=${sittingId}&sitting_size=8&direct_done=0`,
+      `/api/drill/next?unit_id=${u3}&sitting_id=${sittingId}&sitting_size=8`,
       { headers: authed() },
     );
     const u3Data = (await u3Res.json()) as { rep: { modality: string; mcq?: unknown } };
@@ -497,7 +490,7 @@ describe("MCQ validation, scheduling isolation, and HTTP lifecycle", () => {
     // Reloading u1 returns the EXACT frozen attempt_id and option order with ZERO extra LLM calls!
     const callsBeforeReload = llmCalls;
     const mcqResReload = await app.request(
-      `/api/drill/next?unit_id=${u1}&sitting_id=${sittingId}&sitting_size=8&direct_done=2`,
+      `/api/drill/next?unit_id=${u1}&sitting_id=${sittingId}&sitting_size=8`,
       { headers: authed() },
     );
     const mcqReload = (await mcqResReload.json()) as typeof mcq1;
@@ -843,14 +836,24 @@ describe("MCQ validation, scheduling isolation, and HTTP lifecycle", () => {
     expect(idkRes.mcq_result.worked_step).toContain("dim=-1");
     expect(idkRes.mcq_result.can_continue_production).toBe(true);
 
-    // "Try the full problem anyway" spawns a fresh guided Stage 2 attempt without mutating Stage 1's settled attempt!
-    const contRes = await (
-      await app.request("/api/drill/check", {
-        method: "POST",
-        headers: authed({ "content-type": "application/json" }),
-        body: JSON.stringify({ attempt_id: g2Res.rep.attempt_id, unit_id: uCode2, continue_to_production: true }),
-      })
-    ).json() as { ok: boolean; gate_transition: string; attempt_id: string; next_stage: { attempt_id: string; gate_summary: { continued_after_miss: boolean } } };
+    // "Try the full problem anyway" via /api/drill/turn dispatches to /api/drill/check (never 404s on a missing route)!
+    const contResRaw = await app.request("/api/drill/turn", {
+      method: "POST",
+      headers: authed({ "content-type": "application/json" }),
+      body: JSON.stringify({
+        attempt_id: g2Res.rep.attempt_id,
+        unit_id: uCode2,
+        intent: "check",
+        continue_to_production: true,
+      }),
+    });
+    expect(contResRaw.status).toBe(200);
+    const contRes = (await contResRaw.json()) as {
+      ok: boolean;
+      gate_transition: string;
+      attempt_id: string;
+      next_stage: { attempt_id: string; gate_summary: { continued_after_miss: boolean } };
+    };
     expect(contRes.ok).toBe(true);
     expect(contRes.gate_transition).toBe("production");
     expect(contRes.attempt_id).not.toBe(g2Res.rep.attempt_id);

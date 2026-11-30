@@ -71,17 +71,6 @@ export class FrontierStore {
     return this.byUser.get(userId) ?? [];
   }
 
-  get(userId: string, frontierId: string): Frontier | undefined {
-    return this.list(userId).find((f) => f.id === frontierId);
-  }
-
-  add(userId: string, frontier: Frontier): Frontier {
-    const list = [...this.list(userId), frontier];
-    this.byUser.set(userId, list);
-    this.save();
-    return frontier;
-  }
-
   remove(userId: string, frontierId: string): boolean {
     const list = this.list(userId);
     const next = list.filter((f) => f.id !== frontierId);

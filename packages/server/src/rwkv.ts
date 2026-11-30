@@ -901,7 +901,6 @@ const REPEAT_LAPSE_GUARD_MS = 2 * 60 * 60 * 1000;
 /** Pending production check delays anchored to a terminal recognition-only MCQ event. */
 export const MCQ_CLEAN_DELAY_MS = 4 * 60 * 60 * 1000;
 export const MCQ_SHORT_DELAY_MS = 20 * 60 * 1000;
-export const MCQ_ELIGIBILITY_GAP_MS = 4 * 60 * 60 * 1000;
 export const MCQ_RETRY_OVERNIGHT_CAP_MS = 14 * 60 * 60 * 1000;
 
 export type RepModality = "direct" | "fix_bug" | "faded_skeleton" | "contrast" | "synthesis" | "mcq";
@@ -1037,38 +1036,6 @@ export function decideMcqRole(
   }
 
   return { role: "none", reason: "production_preferred", budgetForRole: 0 };
-}
-
-/**
- * Legacy v1 narrow diagnostic MCQ eligibility helper (retained for compatibility with existing unit checks).
- */
-export function isMcqEligible(
-  u: Unit,
-  state: State,
-  depth: Depth,
-  baseModality: RepModality,
-  now = Date.now(),
-): boolean {
-  if (u.status !== "active" || u.observe_only) return false;
-  const kind = u.kind.trim().toLowerCase();
-  if (kind !== "definition" && kind !== "distinction") return false;
-  if (depth !== "recall" || baseModality !== "contrast") return false;
-
-  const probes = u.evidence
-    .map((id) => state.evidence[id])
-    .filter((ev): ev is NonNullable<typeof ev> => Boolean(ev && ev.source === "probe" && ev.grade !== null));
-
-  if (probes.some((ev) => ev.modality === "mcq")) return false;
-  if (probes.some((ev) => ev.grade !== "again")) return false;
-
-  const directTerminal = probes.filter(
-    (ev) => ev.modality !== "mcq" && ev.slot !== "imported" && ev.slot !== "in_context",
-  );
-  if (directTerminal.length !== 1) return false;
-  const only = directTerminal[0]!;
-  if (only.depth !== "recall" || only.grade !== "again") return false;
-  if (now - only.at < MCQ_ELIGIBILITY_GAP_MS) return false;
-  return true;
 }
 
 export interface UnitDueOverride {
@@ -1395,65 +1362,6 @@ export function computeCalibratedIntervals(
   }
 
   return out;
-}
-
-const STOP_WORDS = new Set([
-  "the", "and", "for", "that", "with", "from", "this", "into", "over", "each", "when", "where",
-  "which", "what", "why", "how", "are", "was", "were", "have", "has", "not", "can", "use", "using",
-  "its", "their", "than", "then", "they", "them", "only", "also", "more", "most", "some", "such",
-  "same", "both", "one", "two", "all", "any", "per", "via",
-]);
-
-function contentTokens(text: string): Set<string> {
-  const words = text
-    .toLowerCase()
-    .replace(/[^a-z0-9\s]+/g, " ")
-    .split(/\s+/)
-    .filter((w) => w.length >= 4 && !STOP_WORDS.has(w));
-  return new Set(words);
-}
-
-/**
- * Picks up to 2 closely related due companion units to bundle with `primary` into a single
- * high-yield multi-unit synthesis rep (clearing 2-3 cards in one ~45s task).
- * Prioritizes direct `rests_on` neighbors, then same-topic / high-lexical-overlap due siblings.
- */
-export function pickSynthesisCluster(
-  primary: Unit,
-  state: State,
-  dueIds: ReadonlySet<string>,
-  maxCompanions = 2,
-): Unit[] {
-  if (maxCompanions <= 0 || !dueIds.has(primary.id)) return [];
-  const primaryTopic = primary.topic?.trim().toLowerCase() || null;
-  const primaryTokens = contentTokens(primary.text);
-  const prereqSet = new Set(primary.rests_on);
-
-  const scored: { unit: Unit; score: number }[] = [];
-  for (const other of Object.values(state.units)) {
-    if (other.id === primary.id || other.status !== "active" || other.observe_only) continue;
-    if (!dueIds.has(other.id)) continue;
-    if (hasPendingMcqProductionCheck(other, state)) continue;
-
-    const isDirectNeighbor = prereqSet.has(other.id) || other.rests_on.includes(primary.id);
-    const otherTopic = other.topic?.trim().toLowerCase() || null;
-    const sameTopic = Boolean(primaryTopic && otherTopic && primaryTopic === otherTopic);
-
-    const otherTokens = contentTokens(other.text);
-    let overlap = 0;
-    for (const tok of primaryTokens) {
-      if (otherTokens.has(tok)) overlap++;
-    }
-
-    if (!isDirectNeighbor && !sameTopic && overlap < 3) continue;
-    if (!isDirectNeighbor && sameTopic && overlap < 1) continue;
-
-    const score = (isDirectNeighbor ? 10 : 0) + (sameTopic ? 4 : 0) + overlap * 1.5;
-    scored.push({ unit: other, score });
-  }
-
-  scored.sort((a, b) => b.score - a.score || a.unit.found_at - b.unit.found_at);
-  return scored.slice(0, maxCompanions).map((x) => x.unit);
 }
 
 const CODE_CUE_RE =

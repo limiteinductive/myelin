@@ -1,22 +1,6 @@
 import { describe, expect, it } from "vitest";
-import type { QueueUnit } from "../src/drillApi.js";
 import { rollOffsetAt, ROLL_HOLD_MS, ROLL_SPEED_PX_S } from "../src/sidebarRoll.js";
-import { formatSidebarDrillLabel, groupQueueByTopic, plainSidebarText, sidebarLayout } from "../src/sidebar.js";
-
-function mkUnit(id: string, topic: string | null): QueueUnit {
-  return {
-    unit_id: id,
-    text: `Unit ${id}`,
-    prompt: `Prompt ${id}`,
-    kind: "concept",
-    topic,
-    depth: "recall",
-    p_imm: 0.4,
-    reviews: 0,
-    next_in_ms: null,
-    due: true,
-  };
-}
+import { formatSidebarDrillLabel, plainSidebarText, sidebarLayout } from "../src/sidebar.js";
 
 describe("sidebar helpers", () => {
   it("converts TeX math and markdown into crisp single-line plain text", () => {
@@ -47,21 +31,6 @@ describe("sidebar helpers", () => {
     expect(formatSidebarDrillLabel("You're right that it diverges here.", "x")).toBe(
       "You're right that it diverges here.",
     );
-  });
-
-  it("groups due items by normalized topic in priority order", () => {
-    const groups = groupQueueByTopic([
-      mkUnit("1", "Borzoi Genomics"),
-      mkUnit("2", "Linear Attention"),
-      mkUnit("3", "borzoi genomics"),
-      mkUnit("4", null),
-      mkUnit("5", "Linear Attention"),
-    ]);
-    expect(groups.map((g) => ({ title: g.title, ids: g.items.map((u) => u.unit_id) }))).toEqual([
-      { title: "Borzoi Genomics", ids: ["1", "3"] },
-      { title: "Linear Attention", ids: ["2", "5"] },
-      { title: "General", ids: ["4"] },
-    ]);
   });
 
   it("keeps Done with Practice and Archived with Explorations", () => {

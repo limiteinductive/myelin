@@ -19,7 +19,6 @@ import {
   abandonDrillAttempt,
   archiveExploration,
   crystallizeExploration,
-  deleteExploration,
   deleteFrontier,
   fetchDrillQueue,
   fetchExplorations,
@@ -152,7 +151,6 @@ export interface PracticeState {
   celebratingId: string | null;
   doneOpen: boolean;
   archivedOpen: boolean;
-  mapOpen: boolean;
   queueLoaded: boolean;
   error: string | null;
 }
@@ -483,7 +481,6 @@ export interface PracticeStore {
   readonly sittingSlots: () => SittingSlot[];
   readonly sittingFinished: () => boolean;
   readonly sittingPracticedCount: () => number;
-  readonly sittingDirectDoneCount: () => number;
   readonly sittingRescheduledCount: () => number;
   readonly sittingReconstructed: () => ReconstructedItem[];
   readonly soonestNextMs: () => number | null;
@@ -496,10 +493,8 @@ export interface PracticeStore {
   isRetryUnit(unitId: string): boolean;
   sidebarLabel(u: QueueUnit): string;
   rememberPrompt(unitId: string, prompt: string): void;
-  setMapOpen(open: boolean | ((prev: boolean) => boolean)): void;
   setDoneOpen(open: boolean | ((prev: boolean) => boolean)): void;
   setArchivedOpen(open: boolean | ((prev: boolean) => boolean)): void;
-  clearError(): void;
 
   selectUnit(unitId: string): void;
   selectFrontier(frontierId: string): void;
@@ -515,12 +510,10 @@ export interface PracticeStore {
   removeFrontierById(id: string): Promise<void>;
   archiveExplorationById(id: string): Promise<void>;
   unarchiveExplorationById(id: string): Promise<void>;
-  removeExplorationById(id: string): Promise<void>;
   crystallizeExplorationById(id: string, opts?: { throwOnError?: boolean }): Promise<AddedUnit[]>;
 
   markUnitCompleted(unitId: string, extraCreditedIds?: string[]): void;
   syncDueOverride(unitId: string, delayMs: number): void;
-  practiceUnitAgain(unitId: string): void;
   advanceFromUnit(fromUnitId: string | null): void;
   startNextSitting(limit?: number): void;
   startTopicSitting(topic: string, limit?: number): void;
@@ -529,10 +522,8 @@ export interface PracticeStore {
   updateUnitSession(key: string, fn: (draft: UnitSession) => void): void;
   updateExplore(fn: (draft: ExploreSession) => void): void;
   resetExplore(): void;
-  clearUnitSession(unitId: string): void;
 
   refreshQueue(opts?: { selectInitial?: boolean; preserveOrder?: boolean }): Promise<void>;
-  refreshFrontiers(): Promise<void>;
   refreshExplorations(): Promise<void>;
 }
 
@@ -583,7 +574,6 @@ export function createPracticeStore(userId: string, opts: { autoLoad?: boolean }
     celebratingId: null,
     doneOpen: saved?.doneOpen ?? false,
     archivedOpen: false,
-    mapOpen: false,
     queueLoaded: false,
     error: null,
   });
@@ -680,7 +670,6 @@ export function createPracticeStore(userId: string, opts: { autoLoad?: boolean }
     if (direct > 0 || Object.keys(state.sittingRescheduledIds).length > 0) return direct;
     return Object.keys(state.sittingCompletedIds).length;
   });
-  const sittingDirectDoneCount = createMemo(() => state.sittingDirectCompletions);
   const sittingRescheduledCount = createMemo(() => Object.keys(state.sittingRescheduledIds).length);
   const sittingReconstructed = createMemo(() => state.sittingReconstructed);
   const sittingDoneCount = createMemo(() => sittingPracticedCount() + sittingRescheduledCount());
@@ -854,14 +843,6 @@ export function createPracticeStore(userId: string, opts: { autoLoad?: boolean }
     }
   };
 
-  const setMapOpen = (open: boolean | ((prev: boolean) => boolean)) => {
-    const next = typeof open === "function" ? open(state.mapOpen) : open;
-    if (next) settleActiveExploration();
-    setState((s) => {
-      s.mapOpen = next;
-    });
-  };
-
   const setDoneOpen = (open: boolean | ((prev: boolean) => boolean)) => {
     setState((s) => {
       s.doneOpen = typeof open === "function" ? open(s.doneOpen) : open;
@@ -875,12 +856,6 @@ export function createPracticeStore(userId: string, opts: { autoLoad?: boolean }
     });
   };
 
-  const clearError = () => {
-    setState((s) => {
-      s.error = null;
-    });
-  };
-
   const selectUnit = (unitId: string) => {
     settleActiveExploration();
     setState((s) => {
@@ -890,7 +865,6 @@ export function createPracticeStore(userId: string, opts: { autoLoad?: boolean }
       if (s.manualPracticeUnitId && s.manualPracticeUnitId !== unitId) {
         s.manualPracticeUnitId = null;
       }
-      s.mapOpen = false;
       s.stage = { kind: "unit", unitId };
     });
     markDirty();
@@ -901,7 +875,6 @@ export function createPracticeStore(userId: string, opts: { autoLoad?: boolean }
     setState((s) => {
       s.justCompletedId = null;
       s.manualPracticeUnitId = null;
-      s.mapOpen = false;
       s.stage = { kind: "frontier", frontierId };
     });
     markDirty();
@@ -912,7 +885,6 @@ export function createPracticeStore(userId: string, opts: { autoLoad?: boolean }
     setState((s) => {
       s.justCompletedId = null;
       s.manualPracticeUnitId = null;
-      s.mapOpen = false;
       s.stage = { kind: "exploration", explorationId };
     });
     markDirty();
@@ -923,7 +895,6 @@ export function createPracticeStore(userId: string, opts: { autoLoad?: boolean }
     setState((s) => {
       s.justCompletedId = null;
       s.manualPracticeUnitId = null;
-      s.mapOpen = false;
       s.stage = { kind: "explore" };
     });
     markDirty();
@@ -934,7 +905,6 @@ export function createPracticeStore(userId: string, opts: { autoLoad?: boolean }
     setState((s) => {
       s.justCompletedId = null;
       s.manualPracticeUnitId = null;
-      s.mapOpen = false;
       s.stage = { kind: "progress" };
     });
     markDirty();
@@ -945,7 +915,6 @@ export function createPracticeStore(userId: string, opts: { autoLoad?: boolean }
     setState((s) => {
       s.justCompletedId = null;
       s.manualPracticeUnitId = null;
-      s.mapOpen = false;
       s.stage = { kind: "sitting-done" };
     });
     markDirty();
@@ -976,7 +945,6 @@ export function createPracticeStore(userId: string, opts: { autoLoad?: boolean }
         ],
       };
       s.justCompletedId = null;
-      s.mapOpen = false;
       s.stage = { kind: "explore" };
     });
     markDirty();
@@ -986,7 +954,6 @@ export function createPracticeStore(userId: string, opts: { autoLoad?: boolean }
     setState((s) => {
       s.frontiers.push(frontier);
       s.justCompletedId = null;
-      s.mapOpen = false;
       s.stage = { kind: "frontier", frontierId: frontier.id };
     });
     markDirty();
@@ -1018,7 +985,6 @@ export function createPracticeStore(userId: string, opts: { autoLoad?: boolean }
       if (idx >= 0) s.explorations[idx] = record;
       else s.explorations.unshift(record);
       s.justCompletedId = null;
-      s.mapOpen = false;
       s.stage = { kind: "exploration", explorationId: exp.id };
     });
     queueMicrotask(() => {
@@ -1061,7 +1027,6 @@ export function createPracticeStore(userId: string, opts: { autoLoad?: boolean }
       if (idx >= 0) s.explorations[idx] = record;
       else s.explorations.unshift(record);
       s.justCompletedId = null;
-      s.mapOpen = false;
       s.stage = { kind: "exploration", explorationId: exp.id };
     });
     queueMicrotask(() => {
@@ -1168,7 +1133,6 @@ export function createPracticeStore(userId: string, opts: { autoLoad?: boolean }
         }
       }
       s.justCompletedId = null;
-      s.mapOpen = false;
       s.stage = { kind: "exploration", explorationId: id };
       s.error = null;
     });
@@ -1182,36 +1146,6 @@ export function createPracticeStore(userId: string, opts: { autoLoad?: boolean }
         reconcile(prevExplorations, "id")(s.explorations);
         reconcile(prevArchived, "id")(s.archivedExplorations);
         s.error = e instanceof Error ? e.message : "Could not restore exploration.";
-      });
-      markDirty();
-    }
-  };
-
-  const removeExplorationById = async (id: string) => {
-    const prevExplorations = snapshot(state.explorations);
-    const prevStage = snapshot(state.stage);
-    const wasActive = prevStage.kind === "exploration" && prevStage.explorationId === id;
-
-    setState((s) => {
-      const idx = s.explorations.findIndex((e) => e.id === id);
-      if (idx >= 0) s.explorations.splice(idx, 1);
-      delete s.sessions[`explore:${id}`];
-      s.error = null;
-      if (wasActive) {
-        const nextDue = s.queue.find((u) => u.due);
-        s.stage = nextDue ? { kind: "unit", unitId: nextDue.unit_id } : { kind: "explore" };
-      }
-    });
-    markDirty();
-
-    try {
-      await deleteExploration(id);
-    } catch (e) {
-      if (disposed) return;
-      setState((s) => {
-        reconcile(prevExplorations, "id")(s.explorations);
-        if (wasActive) s.stage = prevStage;
-        s.error = e instanceof Error ? e.message : "Could not remove exploration.";
       });
       markDirty();
     }
@@ -1340,7 +1274,6 @@ export function createPracticeStore(userId: string, opts: { autoLoad?: boolean }
       }
       delete s.sessions[unitId];
       s.manualPracticeUnitId = unitId;
-      s.mapOpen = false;
       s.stage = { kind: "unit", unitId };
     });
     setReloadNonce((n) => n + 1);
@@ -1438,7 +1371,6 @@ export function createPracticeStore(userId: string, opts: { autoLoad?: boolean }
       s.sittingReconstructed = [];
       s.sittingIds = fallbackBatch;
       s.sittingOrder = [...fallbackBatch];
-      s.mapOpen = false;
       s.stage = fallbackBatch[0] ? { kind: "unit", unitId: fallbackBatch[0] } : { kind: "explore" };
     });
     markDirty();
@@ -1472,7 +1404,6 @@ export function createPracticeStore(userId: string, opts: { autoLoad?: boolean }
         s.sittingReconstructed = [];
         s.sittingIds = batch;
         s.sittingOrder = [...batch];
-        s.mapOpen = false;
         s.stage = { kind: "unit", unitId: batch[0]! };
       });
       markDirty();
@@ -1538,14 +1469,6 @@ export function createPracticeStore(userId: string, opts: { autoLoad?: boolean }
   const resetExplore = () => {
     setState((s) => {
       s.explore = emptyExploreSession();
-    });
-    markDirty();
-  };
-
-  const clearUnitSession = (unitId: string) => {
-    if (!state.sessions[unitId]) return;
-    setState((s) => {
-      delete s.sessions[unitId];
     });
     markDirty();
   };
@@ -2067,7 +1990,6 @@ export function createPracticeStore(userId: string, opts: { autoLoad?: boolean }
     sittingSlots,
     sittingFinished,
     sittingPracticedCount,
-    sittingDirectDoneCount,
     sittingRescheduledCount,
     sittingReconstructed,
     soonestNextMs,
@@ -2079,10 +2001,8 @@ export function createPracticeStore(userId: string, opts: { autoLoad?: boolean }
     isRetryUnit,
     sidebarLabel,
     rememberPrompt,
-    setMapOpen,
     setDoneOpen,
     setArchivedOpen,
-    clearError,
     selectUnit,
     selectFrontier,
     selectExploration,
@@ -2097,11 +2017,9 @@ export function createPracticeStore(userId: string, opts: { autoLoad?: boolean }
     removeFrontierById,
     archiveExplorationById,
     unarchiveExplorationById,
-    removeExplorationById,
     crystallizeExplorationById,
     markUnitCompleted,
     syncDueOverride,
-    practiceUnitAgain,
     advanceFromUnit,
     startNextSitting,
     startTopicSitting,
@@ -2109,9 +2027,7 @@ export function createPracticeStore(userId: string, opts: { autoLoad?: boolean }
     updateUnitSession,
     updateExplore,
     resetExplore,
-    clearUnitSession,
     refreshQueue,
-    refreshFrontiers,
     refreshExplorations,
   };
 }

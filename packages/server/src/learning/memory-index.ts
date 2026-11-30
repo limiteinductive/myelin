@@ -129,7 +129,7 @@ function clampBody(text: string): string {
   return clean.length > MAX_DOC_BODY_CHARS ? clean.slice(0, MAX_DOC_BODY_CHARS) : clean;
 }
 
-function extractProseMirrorText(node: unknown, out: string[] = []): string {
+export function extractProseMirrorText(node: unknown, out: string[] = []): string {
   if (!node || typeof node !== "object") return out.join("\n");
   const rec = node as { text?: unknown; content?: unknown };
   if (typeof rec.text === "string" && rec.text) {

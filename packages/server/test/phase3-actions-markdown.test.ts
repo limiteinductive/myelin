@@ -42,7 +42,7 @@ describe("PR 3: 5 staged typed action tools, transitive cycle checks & raw Markd
   }
 
   it("enforces server guardrails across all 5 staged action tools and rejects transitive DAG cycles", async () => {
-    const { user, store, uA, uB, uC, h1, now } = seedGraph();
+    const { user, store, uA, uC, h1, now } = seedGraph();
     const toolReg = new MyelinToolRegistry(stores);
 
     // Core replay cleanLinks also rejects transitive cycle A -> C (since C -> B -> A already exists).
@@ -282,7 +282,6 @@ describe("PR 3: 5 staged typed action tools, transitive cycle checks & raw Markd
         unitText: "Welford M2 update",
         unitKind: "move",
         depth: "rebuild",
-        restsOn: [],
         attempt: "At k=1 M2=0, and in general delta*(x_k - mu_k).",
         latencyMs: 5000,
         hintsUsed: 0,
@@ -321,7 +320,6 @@ describe("PR 3: 5 staged typed action tools, transitive cycle checks & raw Markd
       unitText: "Welford M2 update",
       unitKind: "move",
       depth: "rebuild",
-      restsOn: [],
       attempt: "Some answer",
       latencyMs: 5000,
       hintsUsed: 0,

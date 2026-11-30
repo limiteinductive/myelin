@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { AgyAcpClient, type AgyTurnTrace } from "../src/agy-acp.js";
+import { synthesizeLegacyExerciseV2 } from "../src/learning/exercise-contract.js";
 import { FastJudge, resolveModelRouting } from "../src/judge.js";
 
 function makeFakeAcpServer(dir: string): string {
@@ -53,7 +54,7 @@ for await (const line of rl) {
       const reply = JSON.stringify({
         ok: text.includes("PASS_ME"),
         grade: text.includes("PASS_ME") ? "good" : "again",
-        message: "model=" + s.modelId + " sid=" + sid + " turn=" + s.turns + " chars=" + text.length + (hasImage ? " img=1" : ""),
+        message: "model=" + s.modelId + " sid=" + sid + " turn=" + s.turns + " chars=" + text.length + (hasImage ? " img=1" : "") + (text.includes("<exercise_contract") ? " full_contract" : "") + (text.includes('mode="POST_REP"') ? " post_rep" : ""),
         prompt: "Prompt model=" + s.modelId + " sid=" + sid + " turn=" + s.turns,
         expected_crux: "Expected crux for " + s.modelId,
         starter: null,
@@ -220,8 +221,6 @@ describe("AgyAcpClient persistent daemon, stateful KV sessions, concurrency & ca
         unitText: "Poisson is the n->inf, p=lambda/n limit of Binomial.",
         unitKind: "result",
         depth: "rebuild",
-        restsOn: [],
-        existingUnits: Array.from({ length: 35 }, (_, i) => `Unrelated genomics unit ${i}`),
         attempt: "not sure",
         latencyMs: 5000,
         hintsUsed: 0,
@@ -237,7 +236,6 @@ describe("AgyAcpClient persistent daemon, stateful KV sessions, concurrency & ca
         unitText: "Poisson is the n->inf, p=lambda/n limit of Binomial.",
         unitKind: "result",
         depth: "rebuild",
-        restsOn: [],
         attempt: "not sure",
         feedback: chk.message,
         turns: [],
@@ -279,10 +277,8 @@ describe("AgyAcpClient persistent daemon, stateful KV sessions, concurrency & ca
       // Exploration -> stays on gemini-4-neon-low, Turn 2 reuses KV delta!
       const exp1 = await judge.explore({
         sessionKey: "explore:e1",
-        decoupleMeta: true,
         initial: "Explain linear attention",
         turns: [],
-        existingUnits: Array.from({ length: 35 }, (_, i) => `Unrelated unit ${i}`),
         activeHabits: [],
       });
       expect(exp1.message).toContain("model=gemini-4-neon-low");
@@ -290,11 +286,9 @@ describe("AgyAcpClient persistent daemon, stateful KV sessions, concurrency & ca
 
       const exp2 = await judge.explore({
         sessionKey: "explore:e1",
-        decoupleMeta: true,
         initial: "Explain linear attention",
         turns: [{ role: "assistant", text: exp1.message }],
         reply: "oh wow ok",
-        existingUnits: [],
         activeHabits: [],
       });
       expect(exp2.message).toContain("model=gemini-4-neon-low");
@@ -303,16 +297,11 @@ describe("AgyAcpClient persistent daemon, stateful KV sessions, concurrency & ca
       expect(Number(exp2Chars?.[1] ?? 9999)).toBeLessThan(60);
 
       // Async sidecar inherits gemini-4-neon-low
-      const sidecar = await judge.extractExploreMeta({
+      const title = await judge.generateExploreTitle({
         userText: "Explain linear attention",
         coachMessage: exp1.message,
-        priorTurns: [],
-        existingUnits: [],
-        activeHabits: [],
-        needsTitle: true,
       });
-      expect(sidecar.title).toBe("Test Title");
-      expect(sidecar.suggested_units).toEqual([]);
+      expect(title).toBe("Test Title");
 
       // Tidy inherits gemini-4-neon-low on agy at $0 cost without hitting OpenRouter
       const tidied = await judge.tidyInput("def foo(x):\n ret x");
@@ -332,21 +321,21 @@ describe("AgyAcpClient persistent daemon, stateful KV sessions, concurrency & ca
       // Unified attempt session: Ask -> Submit (miss) -> Ask -> Submit (pass) -> Post-Rep follow-up
       // ALL share ONE ACP sessionKey & ONE system prompt with monotonic turns 1..5 and tiny delta prompts!
       const unifiedKey = "attempt:u1:att-unified";
-      const bigContext = `<learner_profile>\nPrefers explicit index notation.\n${"x".repeat(400)}\n</learner_profile>`;
+      const bigContext = `Prefers explicit index notation. ${"x".repeat(400)}`;
 
       const u1 = await judge.clarifyDrill({
         sessionKey: unifiedKey,
         expectedPriorTurns: 0,
-        priorClarifyCount: 0,
         prompt: "Derive LayerNorm grad",
         unitText: "LayerNorm projection uses mean(-1)",
         question: "what is s?",
         turns: [],
-        situationalContext: bigContext,
+        learnerMemory: bigContext,
       });
       const sidMatch = /sid=(sess-\d+)/.exec(u1.message);
       expect(sidMatch?.[1]).toBeTruthy();
       expect(u1.message).toContain("turn=1");
+      expect(u1.message).toContain("full_contract");
 
       const u2 = await judge.check({
         sessionKey: unifiedKey,
@@ -355,9 +344,8 @@ describe("AgyAcpClient persistent daemon, stateful KV sessions, concurrency & ca
         unitText: "LayerNorm projection uses mean(-1)",
         unitKind: "concept",
         depth: "recall",
-        restsOn: [],
         attempt: "sum(g * x_hat)",
-        situationalContext: bigContext,
+        learnerMemory: bigContext,
         latencyMs: 5000,
         hintsUsed: 0,
       });
@@ -369,12 +357,11 @@ describe("AgyAcpClient persistent daemon, stateful KV sessions, concurrency & ca
       const u3 = await judge.clarifyDrill({
         sessionKey: unifiedKey,
         expectedPriorTurns: 2,
-        priorClarifyCount: 1,
         prompt: "Derive LayerNorm grad",
         unitText: "LayerNorm projection uses mean(-1)",
         question: "why divide by D?",
         turns: [],
-        situationalContext: bigContext,
+        learnerMemory: bigContext,
       });
       expect(u3.message).toContain(`sid=${sidMatch![1]}`);
       expect(u3.message).toContain("turn=3");
@@ -387,12 +374,11 @@ describe("AgyAcpClient persistent daemon, stateful KV sessions, concurrency & ca
         unitText: "LayerNorm projection uses mean(-1)",
         unitKind: "concept",
         depth: "recall",
-        restsOn: [],
         attempt: "sum(g * x_hat)",
         feedback: u2.message,
         turns: [],
         reply: "PASS_ME because ||x_hat||^2 = D so mean(-1)",
-        situationalContext: bigContext,
+        learnerMemory: bigContext,
         latencyMs: 7000,
         hintsUsed: 1,
       });
@@ -405,14 +391,19 @@ describe("AgyAcpClient persistent daemon, stateful KV sessions, concurrency & ca
       const u5 = await judge.postRepFollowUp({
         sessionKey: unifiedKey,
         expectedPriorTurns: 4,
-        situationalContext: bigContext,
-        priorExchange: "",
+        exercise: synthesizeLegacyExerciseV2({
+          unitId: "u", unitText: "LayerNorm projection uses mean(-1)", unitKind: "concept",
+          depth: "recall", modality: "direct", prompt: "Derive LayerNorm grad",
+        }),
+        learnerMemory: bigContext,
         reply: "How does this compare to RMSNorm?",
         grade: "hard",
       });
       expect(u5.message).toContain(`sid=${sidMatch![1]}`);
       expect(u5.message).toContain("turn=5");
-      expect(Number(/chars=(\d+)/.exec(u5.message)?.[1] ?? 9999)).toBeLessThan(120);
+      expect(u5.message).toContain("post_rep");
+      expect(u5.message).not.toContain("full_contract");
+      expect(Number(/chars=(\d+)/.exec(u5.message)?.[1] ?? 9999)).toBeLessThan(350);
 
       // Atomic ACP delta safety: if a cached session is closed/evicted before turn 2, ACP sends the full prompt (never an orphan delta).
       judge.closeSession("clarify:a1");

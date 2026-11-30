@@ -4,7 +4,7 @@
 // 3. read_thread
 // 4. get_learning_snapshot
 import { resolveUnit, type Unit } from "@myelin/core";
-import { searchMemoryIndex } from "../learning/memory-index.js";
+import { extractProseMirrorText, searchMemoryIndex } from "../learning/memory-index.js";
 import type { RwkvInstantEngine } from "../rwkv.js";
 import type { EventStore } from "../store.js";
 import type {
@@ -26,16 +26,6 @@ function clampText(text: string, maxChars = MAX_PART_CHARS): { text: string; tru
   const clean = stripDataUrls(text).trim();
   if (clean.length <= maxChars) return { text: clean, truncated: false };
   return { text: `${clean.slice(0, maxChars).trimEnd()}…`, truncated: true };
-}
-
-function extractProseMirrorText(node: unknown, out: string[] = []): string {
-  if (!node || typeof node !== "object") return out.join("\n");
-  const rec = node as { text?: unknown; content?: unknown };
-  if (typeof rec.text === "string" && rec.text) out.push(rec.text);
-  if (Array.isArray(rec.content)) {
-    for (const child of rec.content) extractProseMirrorText(child, out);
-  }
-  return out.join("\n");
 }
 
 function asOf(store: EventStore): { event_seq: number; change_seq: number } {

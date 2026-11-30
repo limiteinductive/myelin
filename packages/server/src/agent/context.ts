@@ -145,14 +145,6 @@ export class AgentSessionManager {
     if (b) this.revokeBinding(b.bindingId);
   }
 
-  revokeUser(userId: string): void {
-    const toRevoke: string[] = [];
-    for (const b of this.bindingsByToken.values()) {
-      if (b.principal.userId === userId) toRevoke.push(b.bindingId);
-    }
-    for (const id of toRevoke) this.revokeBinding(id);
-  }
-
   clear(): void {
     this.bindingsByToken.clear();
     this.bindingsByLogicalKey.clear();

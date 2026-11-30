@@ -34,7 +34,6 @@ describe("FastJudge evaluation & prompt contracts", () => {
       unitText: "Use ser for defining traits, estar for temporary states.",
       unitKind: "distinction",
       depth: "recall",
-      restsOn: [],
       attempt: "ser is for permanent/inherent traits, estar is for states or conditions",
       latencyMs: 9000,
       hintsUsed: 0,
@@ -78,7 +77,6 @@ describe("FastJudge evaluation & prompt contracts", () => {
       unitText: "Subtract max(x) before exp to prevent overflow.",
       unitKind: "move",
       depth: "use",
-      restsOn: [],
       attempt: "np.exp(x) / np.sum(np.exp(x))",
       latencyMs: 12000,
       hintsUsed: 0,
@@ -128,7 +126,6 @@ for await (const line of rl) {
         unitText: "Linearity of expectation.",
         unitKind: "move",
         depth: "rebuild",
-        restsOn: [],
         attempt: "E[X+Y] = sum (X+Y)P = E[X] + E[Y]",
         latencyMs: 20000,
         hintsUsed: 0,
@@ -142,7 +139,6 @@ for await (const line of rl) {
         unitText: "Linearity of expectation.",
         unitKind: "move",
         depth: "rebuild",
-        restsOn: [],
         attempt: "E[X+Y] = sum (X+Y)P = E[X] + E[Y]",
         feedback: res.message,
         turns: [],
@@ -191,7 +187,6 @@ for await (const line of rl) {
         unitText: "Sample variance divides by n - 1.",
         unitKind: "distinction",
         depth: "recall",
-        restsOn: [],
         attempt: input,
         latencyMs: 5000,
         hintsUsed: 0,
@@ -223,7 +218,7 @@ for await (const line of rl) {
 
     const judge = new FastJudge({ apiKey: "", llmModel: "agy/gemini-4-neon-low", agyBinary: fakeBin, resourceDirs: [notesDir] });
     try {
-      const res = await judge.explore({ initial: "find my notes", existingUnits: [], activeHabits: [], turns: [] });
+      const res = await judge.explore({ initial: "find my notes", activeHabits: [], turns: [] });
       expect(res.message).toContain(`--add-dir ${notesDir}`);
     } finally {
       judge.close();
@@ -316,7 +311,6 @@ for await (const line of rl) {
       unitText: "X",
       unitKind: "move",
       depth: "recall",
-      restsOn: [],
       attempt: "my answer",
       latencyMs: 5000,
       hintsUsed: 0,
@@ -333,7 +327,6 @@ for await (const line of rl) {
       unitText: "X",
       unitKind: "move",
       depth: "recall",
-      restsOn: [],
       attempt: "partial answer",
       latencyMs: 5000,
       hintsUsed: 0,
@@ -419,7 +412,6 @@ for await (const line of rl) {
       unitText: "sum(xi - xbar)^2 = sum(xi - mu)^2 - n(xbar - mu)^2",
       unitKind: "move",
       depth: "use",
-      restsOn: [],
       attempt: "then E[sigmabar] = 1/4(sum_i E[(xi - mu)**2] + sum_i E[(mu - xbar)**2])",
       latencyMs: 12000,
       hintsUsed: 0,
@@ -561,13 +553,13 @@ for await (const line of rl) {
     expect(bodies[1]).toContain("Strong PyTorch intuition");
   });
 
-  it("caches expected_crux from promptEntryFor, accepts casual '?' answers, and enforces showPivot & 2-turn cap", async () => {
+  it("caches expected_crux from promptEntryFor, accepts casual '?' answers, and keeps follow-ups open until an explicit reveal", async () => {
     const calls: { url: string; body: string }[] = [];
     const mockFetch: typeof fetch = async (url, init) => {
       const u = String(url);
       const b = String(init?.body ?? "");
       calls.push({ url: u, body: b });
-      if ((b.includes("ExerciseV2") || b.includes("expected_crux")) && b.includes("Return ONLY valid JSON") && !b.includes("<turn ")) {
+      if (b.includes("active-retrieval exercise contract (ExerciseV2)")) {
         return new Response(
           JSON.stringify({
             choices: [
@@ -638,7 +630,6 @@ for await (const line of rl) {
       unitText: unit.text,
       unitKind: unit.kind,
       depth: "recall",
-      restsOn: [],
       attempt: "sigma**2 / n?",
       latencyMs: 8000,
       hintsUsed: 0,
@@ -655,7 +646,6 @@ for await (const line of rl) {
       unitText: unit.text,
       unitKind: unit.kind,
       depth: "recall",
-      restsOn: [],
       attempt: "",
       latencyMs: 10000,
       hintsUsed: 0,
@@ -671,7 +661,6 @@ for await (const line of rl) {
       unitText: unit.text,
       unitKind: unit.kind,
       depth: "recall",
-      restsOn: [],
       attempt: "",
       latencyMs: 10000,
       hintsUsed: 0,
@@ -687,7 +676,6 @@ for await (const line of rl) {
       unitText: unit.text,
       unitKind: unit.kind,
       depth: "recall",
-      restsOn: [],
       attempt: "sigma^2 / n^2",
       feedback: "Close — how many terms are in the sum?",
       turns: [
@@ -707,7 +695,6 @@ for await (const line of rl) {
       unitText: unit.text,
       unitKind: unit.kind,
       depth: "recall",
-      restsOn: [],
       attempt: "sigma^2 / n^2",
       feedback: "Close — how many terms are in the sum?",
       turns: [
@@ -733,7 +720,6 @@ for await (const line of rl) {
       unitText: unit.text,
       unitKind: unit.kind,
       depth: "recall",
-      restsOn: [],
       attempt: "sigma^2 / n^2",
       feedback: "Close — how many terms are in the sum?",
       turns: [
@@ -887,8 +873,7 @@ for await (const line of rl) {
     const cryst = await judge.crystallizeExploration({
       title: "Welford",
       turns: [{ user: "Why (x_k - mu_{k-1})(x_k - mu_k)?", coach: "Because shifting the mean adds (k-1)(mu_k - mu_{k-1})^2." }],
-      existingUnits: ["Shifting mean changes sum of squares"],
-      existingUnitsWithIds: [{ id: "u_mean_shift", text: "Shifting mean changes sum of squares" }],
+      existingUnits: [{ id: "u_mean_shift", text: "Shifting mean changes sum of squares" }],
       alreadyCrystallized: [],
       activeHabits: [],
     });

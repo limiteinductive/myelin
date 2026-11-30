@@ -1,16 +1,3 @@
-// Pure sidebar helpers: clean plain-text single-line labels (no KaTeX/code pill jank)
-// and priority-preserving topic grouping so large drill queues stay calm and scannable.
-import type { QueueUnit } from "./drillApi.js";
-
-export interface TopicGroup {
-  /** Stable normalized key for collapse/expand state. */
-  key: string;
-  /** Display title for the group header (e.g. "Borzoi genomics" or "General"). */
-  title: string;
-  /** Due units in this topic, in scheduler priority order. */
-  items: QueueUnit[];
-}
-
 const TEX_COMMANDS: Record<string, string> = {
   "\\alpha": "α",
   "\\beta": "β",
@@ -164,28 +151,6 @@ export function formatSidebarDrillLabel(
     }
   }
   return clean;
-}
-
-/**
- * Groups due queue items by topic (case-insensitive, preserving scheduler priority order:
- * whichever group holds the highest-priority item appears first).
- */
-export function groupQueueByTopic(items: readonly QueueUnit[]): TopicGroup[] {
-  const byKey = new Map<string, TopicGroup>();
-  const order: TopicGroup[] = [];
-  for (const item of items) {
-    const rawTitle = (item.topic ?? "").replace(/\s+/g, " ").trim();
-    const title = rawTitle || "General";
-    const key = title.toLowerCase();
-    let group = byKey.get(key);
-    if (!group) {
-      group = { key, title, items: [] };
-      byKey.set(key, group);
-      order.push(group);
-    }
-    group.items.push(item);
-  }
-  return order;
 }
 
 export interface SidebarCounts {

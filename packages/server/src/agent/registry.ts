@@ -210,10 +210,6 @@ export class MyelinToolRegistry {
     this.tools.set(tool.name, tool as RegisteredTool);
   }
 
-  getTool(name: string): RegisteredTool | undefined {
-    return this.tools.get(name);
-  }
-
   statusLabelFor(name: string): string {
     return this.tools.get(name)?.statusLabel ?? TOOL_STATUS_LABELS[name] ?? "Checking learning notes…";
   }

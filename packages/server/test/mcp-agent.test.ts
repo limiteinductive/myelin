@@ -333,7 +333,6 @@ describe("PR 1B: Canonical 4-tool MyelinMcp, tenant isolation, ACP tool-boundary
       {
         initial: "Remind me of my notation preference",
         turns: [],
-        existingUnits: [],
         activeHabits: [],
         agentContext: {
           userId: user.id,

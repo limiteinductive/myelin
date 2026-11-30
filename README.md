@@ -6,12 +6,11 @@ Myelin is a local-first, domain-agnostic workspace for learning hard ideas with 
 
 - **Explore** — Work through papers, derivations, code, or concepts with a peer-level reasoning partner.
   - Highlight any confusing phrase and click **`???`** (`Cite | ??? | + Map`) to queue a 1-click *"I don't understand this"* annotation alongside your other citations and main reply.
-  - Coach responses separate pure explanation from an explicit **Question** card with an inline batchable answer input, 1-click **Tell me**, or zero-friction skip when you want to pursue your own tangent.
   - Only genuinely new concepts or real gaps get crystallized onto your knowledge map—never things you already knew cold.
 - **Practice** — Fast, targeted drills (`recall`, `rebuild`, `explain`, `use`) scheduled by **RWKV-Instant** with foundation-first DAG ordering.
   - Grounded inline highlights anchor feedback directly to exact spans in your attempt, with in-place editing that highlights and jumps straight to unresolved slips.
-  - Optional cosmetic formatting (`Tidy ⌘⇧F`), sketch canvas, and self-healing post-pass follow-ups (clarify a rep, reword a unit, or adjust grading in place).
-- **Map & Learner Memory** — Inspect your concept dependency tree (`⌘M`), recall estimates, and a lean cognitive profile automatically consolidated via background **dreaming** (promoting recurring blind spots and pruning mastered ones).
+  - Use `Tidy ⌘⇧F` to format a draft. After a rep, ask for clarification, a prompt correction, or a grade adjustment.
+- **Progress** — Review upcoming practice, recent activity, and mastery by topic. Background dreaming updates the learner profile used in coaching.
 
 ## Architecture
 
@@ -20,8 +19,8 @@ TypeScript monorepo (`Node >= 22`):
 | Package | Role |
 | --- | --- |
 | [`packages/core`](packages/core) | Event-sourced knowledge graph, spaced-repetition scheduler, unit/run state machine |
-| [`packages/server`](packages/server) | Hono HTTP + SSE server, SQLite store, RWKV-Instant recall scorer, System 1/2 judge cascade, Explore & Dream pipelines |
-| [`packages/web`](packages/web) | Solid 2.0 web app (Explore, Practice, Map, KaTeX math, selection citations, styled tooltips) |
+| [`packages/server`](packages/server) | Hono HTTP + SSE server, SQLite store, RWKV-Instant recall scorer, ExerciseV2 coaching and server-owned grading, Explore & Dream pipelines |
+| [`packages/web`](packages/web) | Solid 2.0 web app (Explore, Practice, Progress, KaTeX math, selection citations, styled tooltips) |
 | [`packages/cli`](packages/cli) | `myelin` CLI (`up`, `deploy`, `invite`, `import`, `metrics`) |
 
 ## Quick start
@@ -61,9 +60,8 @@ Put environment variables in `.env` (never committed):
 | `⌘↵` / `Ctrl+↵` | Check / Send / Next |
 | `⌘⇧F` | Cosmetically tidy draft (`⌘Z` undoes) |
 | `⌘\` | Toggle sidebar |
-| `⌘M` | Toggle Map |
 | `⌘[` / `⌘]` (or `⌥←` / `⌥→`) | Navigate Back / Forward |
-| `Esc` | Cancel in-flight request or close popover / Map |
+| `Esc` | Cancel in-flight request or close popover |
 
 ## Verification
 

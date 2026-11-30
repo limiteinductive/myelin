@@ -49,10 +49,8 @@ import { RegistryError, type Device, type Registry, type User } from "./registry
 import {
   computeCalibratedIntervals,
   decideMcqRole,
-  hasPendingMcqProductionCheck,
   pickDrillDepth,
   pickRepModality,
-  pickSynthesisCluster,
   RwkvInstantEngine,
   unitExposureStats,
   type RepModality,
@@ -66,9 +64,7 @@ import {
   type Appended,
   type BriefingRecord,
   type DreamLogRecord,
-  type DrillAttemptRecord,
   type ExplorationRecord,
-  type StoredAttemptTurn,
   type StoredDrillExercise,
   type StoredMcqAttempt,
   type StoredMcqChoice,
@@ -214,41 +210,24 @@ export function buildRelatedEvidenceContext(
   return scored.slice(0, limit).map((s) => s.text);
 }
 
-/**
- * Compact `<1ms` Situational Context Packet injected once at Turn 1 of every unified attempt session
- * (and into prompt generation / MCQ clarify). Gives the model the full longitudinal, provenance,
- * sitting-trajectory, and conceptual-neighborhood picture without redundant prompt lectures.
- */
-export function buildSituationalContextPacket(args: {
+/** Context for MCQ clarification. The reference target and answer key stay hidden. */
+export function buildMcqClarifyContext(args: {
   state: State;
   store: ReturnType<Stores["get"]>;
   unit: Unit;
   now: number;
-  depth: Depth;
   prompt: string;
-  expectedCrux?: string | null | undefined;
-  starter?: string | null | undefined;
-  modality?: string | undefined;
-  firstContact?: boolean | undefined;
-  bundledUnits?: string[] | undefined;
-  restsOn?: string[] | undefined;
-  activeHabits?: string[] | undefined;
   learnerMemory?: string | null | undefined;
   excludeAttemptId?: string | null | undefined;
-  includeReferenceTarget?: boolean | undefined;
 }): string {
   const { state, store, unit, now } = args;
   const sections: string[] = [];
 
   const mem = (args.learnerMemory ?? "").trim();
-  const stateHabits = Object.values(state.units)
+  const habits = Object.values(state.units)
     .filter((u) => u.status === "active" && u.observe_only)
     .slice(0, 5)
     .map((h) => `[habit:${h.id}] ${h.text}`);
-  const habits =
-    stateHabits.length > 0
-      ? stateHabits
-      : (args.activeHabits ?? []).filter(Boolean).slice(0, 5);
   if (mem || habits.length > 0) {
     const profileLines: string[] = [];
     if (mem) profileLines.push(mem.length > 1400 ? `${mem.slice(0, 1400).trimEnd()}…` : mem);
@@ -256,68 +235,9 @@ export function buildSituationalContextPacket(args: {
     sections.push(`<learner_profile>\n${profileLines.join("\n")}\n</learner_profile>`);
   }
 
-  const exLines = [`Prompt: ${args.prompt}`];
-  if (args.starter?.trim()) {
-    exLines.push(`Starter code:\n\`\`\`\n${args.starter.trim().slice(0, 800)}\n\`\`\``);
-  }
   sections.push(
-    `<active_exercise kind="${unit.kind}" depth="${args.depth}"${args.modality ? ` modality="${args.modality}"` : ""} first_contact="${args.firstContact ? "yes" : "no"}">\n${exLines.join("\n")}\n</active_exercise>`,
+    `<active_exercise kind="${unit.kind}" depth="recall" modality="mcq" first_contact="no">\nPrompt: ${args.prompt}\n</active_exercise>`,
   );
-
-  if (args.includeReferenceTarget !== false) {
-    const refLines: string[] = [`Target unit (unit:${unit.id}): ${unit.text}`];
-    if (args.expectedCrux?.trim()) {
-      refLines.push(`Expected crux (grade strictly against this): ${args.expectedCrux.trim()}`);
-    }
-    if (args.bundledUnits?.length) {
-      refLines.push(`Also covered in this synthesis rep: ${args.bundledUnits.join(" | ")}`);
-    }
-    if (args.restsOn?.length) {
-      refLines.push(`Rests on: ${args.restsOn.join("; ")}`);
-    }
-
-    // Target unit longitudinal dossier (probes + past attempts + origin exploration)
-    const probes = unit.evidence
-      .map((id) => state.evidence[id])
-      .filter((ev): ev is NonNullable<typeof ev> => Boolean(ev && ev.source === "probe" && ev.slot !== "in_context"))
-      .sort((a, b) => a.at - b.at || a.seq - b.seq);
-    if (probes.length > 0) {
-      const recentProbes = probes.slice(-4).map((p) => {
-        const age = fmtShortAge(now - p.at);
-        const mod = p.modality === "mcq" ? "mcq" : p.depth;
-        const assists = p.hints ? `, ${p.hints}a` : "";
-        return `${age} ${mod}→${p.grade ?? "?"}${assists}`;
-      });
-      refLines.push(`Prior probes on this unit (${probes.length} total): ${recentProbes.join(" | ")}`);
-    }
-
-    const pastAttempts = store
-      .listUnitAttempts(unit.id, 4)
-      .filter((a) => a.attempt_id !== args.excludeAttemptId && (a.first_attempt.trim() || a.turns.length > 0 || (a.post_turns?.length ?? 0) > 0))
-      .slice(0, 2);
-    if (pastAttempts.length > 0) {
-      const attLines = pastAttempts.map((a) => {
-        const age = fmtShortAge(now - a.updated_at);
-        const snippet = (a.first_attempt || a.turns[0]?.user || "").replace(/\s+/g, " ").trim().slice(0, 140);
-        const lastCoach = a.turns.filter((t) => !t.failed && t.coach.trim()).at(-1)?.coach.replace(/\s+/g, " ").trim().slice(0, 140);
-        const lastPost = (a.post_turns ?? []).filter((t) => !t.failed && t.user.trim()).at(-1);
-        const postSnippet = lastPost
-          ? ` | post-rep="${lastPost.user.replace(/\s+/g, " ").trim().slice(0, 120)}"`
-          : "";
-        return `  - [attempt:${a.attempt_id}] ${age} (${a.grade ?? a.status}, ${a.assistance_count} assists): learner="${snippet}"${lastCoach ? ` → coach="${lastCoach}"` : ""}${postSnippet}`;
-      });
-      refLines.push(`Recent attempts on this unit:\n${attLines.join("\n")}`);
-    }
-
-    const origin = store.findUnitOriginExploration(unit.id);
-    if (origin) {
-      const age = fmtShortAge(now - origin.created_at);
-      const excerpt = [origin.user_excerpt, origin.last_user_excerpt].filter(Boolean).join(" … ").slice(0, 280);
-      refLines.push(`Source exploration "${origin.title}" [exploration:${origin.exploration_id}] (${age}, ${origin.turns_count} turns)${excerpt ? `: ${excerpt}` : ""}`);
-    }
-
-    sections.push(`<reference_target hidden_from_learner="true">\n${refLines.join("\n")}\n</reference_target>`);
-  }
 
   // Current sitting trajectory (last 3 hours across all units)
   const recentSitting = store
@@ -739,15 +659,6 @@ export function createApp({ registry, stores, webRoot, tutors, sandbox, keys, fi
         retiredCount++;
       }
 
-      const reaches = (st: State, fromId: string, targetId: string, seen = new Set<string>()): boolean => {
-        if (fromId === targetId) return true;
-        if (seen.has(fromId)) return false;
-        seen.add(fromId);
-        const cur = st.units[fromId];
-        if (!cur) return false;
-        return cur.rests_on.some((pid) => reaches(st, pid, targetId, seen));
-      };
-
       for (const l of dreamed.links ?? []) {
         const liveState = store.state;
         const target = resolveUnit(liveState, l.unit_id);
@@ -758,7 +669,7 @@ export function createApp({ registry, stores, webRoot, tutors, sandbox, keys, fi
           const p = resolveUnit(liveState, pid);
           if (!p || p.status !== "active" || p.observe_only || p.id === target.id) continue;
           if (nextRestsOn.has(p.id)) continue;
-          if (reaches(liveState, p.id, target.id)) continue; // prevent DAG cycles
+          if (reachesPrerequisite(liveState, p.id, target.id)) continue; // prevent DAG cycles
           nextRestsOn.add(p.id);
           addedAny = true;
         }
@@ -1100,6 +1011,8 @@ export function createApp({ registry, stores, webRoot, tutors, sandbox, keys, fi
 
   // --- Fast Micro-Production Drill (RWKV-Instant + ExerciseV2 Coach) & Map ---
 
+  const schedulerName = (fallback: string) => rwkv ? `${rwkv.name}+fsrs85` : fallback;
+
   function scoreAll(
     state: State,
     scheduler: { name: string; recall(m: Unit["memory"], at: number): number },
@@ -1126,7 +1039,7 @@ export function createApp({ registry, stores, webRoot, tutors, sandbox, keys, fi
           s.schedule_kind = cal.schedule_kind;
         }
       }
-      return { scheduler: `${rwkv.name}+fsrs85`, scores: rwkvScores };
+      return { scheduler: schedulerName(scheduler.name), scores: rwkvScores };
     }
     const scores = new Map<string, RwkvUnitScore>();
     for (const u of Object.values(state.units)) {
@@ -1487,9 +1400,6 @@ export function createApp({ registry, stores, webRoot, tutors, sandbox, keys, fi
           };
         }
         const state = store.state;
-        const existingUnits = Object.values(state.units)
-          .filter((u) => u.status === "active" && !u.observe_only)
-          .map((u) => u.text);
         const alreadyCrystallized = [
           ...(exp.crystallized_units ?? [])
             .filter((u) => state.units[u.unit_id]?.status === "active")
@@ -1497,7 +1407,7 @@ export function createApp({ registry, stores, webRoot, tutors, sandbox, keys, fi
           ...exp.turns.flatMap((t) => (t.added ?? []).map((u) => u.text)),
         ];
         const habits = activeHabits(state).map((h) => h.text);
-        const existingUnitsWithIds = Object.values(state.units)
+        const existingUnits = Object.values(state.units)
           .filter((u) => u.status === "active" && !u.observe_only)
           .sort((a, b) => b.found_at - a.found_at)
           .slice(0, 60)
@@ -1506,7 +1416,6 @@ export function createApp({ registry, stores, webRoot, tutors, sandbox, keys, fi
           title: exp.title,
           turns: exp.turns.map((t) => ({ user: t.user, coach: t.coach })),
           existingUnits,
-          existingUnitsWithIds,
           alreadyCrystallized,
           activeHabits: habits,
           learnerMemory: learnerMemoryOf(store),
@@ -2215,8 +2124,7 @@ export function createApp({ registry, stores, webRoot, tutors, sandbox, keys, fi
       const depth = pickDrillDepth(u, state);
       const restsOn = u.rests_on.map((id) => state.units[id]?.text ?? id);
       const stats = unitExposureStats(state, u.id, depth, now);
-      const bundled: Unit[] = [];
-      const modality = pickRepModality(u, state, depth, bundled);
+      const modality = pickRepModality(u, state, depth);
       return {
         unit: u,
         restsOn,
@@ -2225,7 +2133,6 @@ export function createApp({ registry, stores, webRoot, tutors, sandbox, keys, fi
         priorPrompts: stats.priorPrompts,
         delayedTransfer: stats.passes >= 1 && stats.daysSinceLastExposure >= 5,
         modality,
-        bundledUnits: [],
       };
     };
 
@@ -2237,14 +2144,12 @@ export function createApp({ registry, stores, webRoot, tutors, sandbox, keys, fi
       const depth = pickDrillDepth(u, state);
       const restsOn = u.rests_on.map((id) => state.units[id]?.text ?? id);
       const stats = unitExposureStats(state, u.id, depth, now);
-      const bundled: Unit[] = [];
-      const modality = pickRepModality(u, state, depth, bundled);
-      const bundledIds: string[] = [];
+      const modality = pickRepModality(u, state, depth);
       return {
         unit_id: u.id,
         text: u.text,
         prompt:
-          judge.peekPrompt(u, depth, restsOn, stats.depthExposures, modality, bundledIds) ??
+          judge.peekPrompt(u, depth, restsOn, stats.depthExposures, modality) ??
           judge.peekPrompt(u, depth, restsOn, stats.depthExposures),
         kind: u.kind,
         topic: u.topic,
@@ -2256,7 +2161,7 @@ export function createApp({ registry, stores, webRoot, tutors, sandbox, keys, fi
       };
     });
     // Warm the locked sitting cards FIRST in exact sitting order, then remaining due cards,
-    // using the exact modality + synthesis bundle cache key that /api/drill/next will request.
+    // using the modality cache key that /api/drill/next will request.
     const candById = new Map(candidates.map((u) => [u.id, u]));
     const warmOrdered: Unit[] = [];
     const warmSeen = new Set<string>();
@@ -2285,7 +2190,7 @@ export function createApp({ registry, stores, webRoot, tutors, sandbox, keys, fi
         const isDue = (s?.reviews ?? 0) === 0 || (s?.next_in_ms != null ? s.next_in_ms <= 0 : (s?.p_imm ?? 0) < 0.85);
         if (!isDue) return false;
         const d = pickDrillDepth(u, state);
-        const m = pickRepModality(u, state, d, []);
+        const m = pickRepModality(u, state, d);
         return decideMcqRole(u, state, d, m, { sittingSize: 8, standaloneUsed: 0, preliminaryUsed: 1, now }).role === "standalone";
       })
       .slice(0, 2)
@@ -2550,10 +2455,6 @@ export function createApp({ registry, stores, webRoot, tutors, sandbox, keys, fi
     const sketch = typeof body?.sketch_data_url === "string" && body.sketch_data_url.startsWith("data:image/") ? body.sketch_data_url : null;
     if (!initial && !sketch) return c.json({ error: "write something or sketch first" }, 400);
     const state = store.state;
-    const existingUnits = Object.values(state.units)
-      .filter((u) => u.status === "active" && !u.observe_only)
-      .map((u) => u.text);
-    const habits = activeHabits(state).map((h) => h.text);
     const turns = Array.isArray(body?.turns)
       ? body.turns.filter((t): t is { role: "user" | "assistant"; text: string } => (t?.role === "user" || t?.role === "assistant") && typeof t?.text === "string").slice(-20)
       : [];
@@ -2636,22 +2537,6 @@ export function createApp({ registry, stores, webRoot, tutors, sandbox, keys, fi
       let res: Awaited<ReturnType<typeof judge.explore>>;
       if (!isStandaloneExploration && repUnit && postAttemptId) {
         const repPrompt = postAttempt?.exercise?.prompt || postAttempt?.prompt || (body?.rep_context?.prompt ?? "").trim();
-        const repRestsOn = repUnit.rests_on.map((id) => state.units[id]?.text ?? id);
-        const postSituational = buildSituationalContextPacket({
-          state,
-          store,
-          unit: repUnit,
-          now: preNow,
-          depth: repDepth,
-          prompt: repPrompt,
-          expectedCrux: postAttempt?.exercise?.expected_crux ?? null,
-          starter: postAttempt?.exercise?.starter ?? null,
-          modality: postAttempt?.exercise?.modality ?? undefined,
-          restsOn: repRestsOn,
-          activeHabits: habits,
-          learnerMemory: learnerMemoryOf(store),
-          excludeAttemptId: postAttemptId,
-        });
         const storedAttemptTurns = (postAttempt?.turns ?? []).filter((t) => !t.failed);
         const storedPostTurns = (postAttempt?.post_turns ?? []).filter((t) => !t.failed);
         const priorPostSource =
@@ -2660,18 +2545,6 @@ export function createApp({ registry, stores, webRoot, tutors, sandbox, keys, fi
             : Array.isArray(body?.prior_post_turns)
               ? body.prior_post_turns
               : [];
-        const priorLines: string[] = [];
-        for (const t of storedAttemptTurns) {
-          if (t.user.trim()) priorLines.push(`Learner: ${t.user.trim()}`);
-          if (t.coach.trim()) priorLines.push(`Coach: ${t.coach.trim()}`);
-        }
-        for (const pt of priorPostSource) {
-          if (typeof pt?.user === "string" && pt.user.trim()) priorLines.push(`Learner: ${pt.user.trim()}`);
-          if (typeof pt?.coach === "string" && pt.coach.trim()) priorLines.push(`Coach: ${pt.coach.trim()}`);
-        }
-        if (priorLines.length === 0 && turns.length > 0) {
-          for (const t of turns) priorLines.push(`${t.role === "user" ? "Learner" : "Coach"}: ${t.text}`);
-        }
         const postExerciseV2 =
           postAttempt?.exercise?.v2 ??
           synthesizeLegacyExerciseV2({
@@ -2704,8 +2577,6 @@ export function createApp({ registry, stores, webRoot, tutors, sandbox, keys, fi
               exercise: postExerciseV2,
               attemptState: postAttempt?.attempt_state ?? undefined,
             },
-            situationalContext: postSituational,
-            priorExchange: priorLines.join("\n"),
             reply: body?.reply?.trim() || initial,
             grade: repGrade,
             sketchDataUrl: sketch,
@@ -2733,13 +2604,11 @@ export function createApp({ registry, stores, webRoot, tutors, sandbox, keys, fi
               mode: "EXPLORE",
               resource: { kind: "exploration", id: standaloneExpId ?? "adhoc" },
             },
-            decoupleMeta,
             initial,
             sketchDataUrl: sketch,
             turns,
             reply: body?.reply?.trim() || undefined,
-            existingUnits,
-            activeHabits: habits,
+            activeHabits: activeHabits(state).map((h) => h.text),
             learnerMemory: learnerMemoryOf(store),
             ...(repUnit
               ? {
@@ -2993,18 +2862,14 @@ export function createApp({ registry, stores, webRoot, tutors, sandbox, keys, fi
         let sidecarPromise!: Promise<PendingExploreSidecar>;
         sidecarPromise = (async () => {
           try {
-            const meta = await judge.extractExploreMeta({
+            const title = await judge.generateExploreTitle({
               userText,
               coachMessage: res.message,
-              priorTurns: turns,
-              existingUnits,
-              activeHabits: habits,
-              needsTitle: true,
             });
             const sNow = Date.now();
             const liveExp = store.getExploration(expId);
             const finalTitle =
-              meta.title && liveExp && liveExp.title === fallbackTitleUsed ? meta.title : liveExp?.title ?? fallbackTitleUsed;
+              title && liveExp && liveExp.title === fallbackTitleUsed ? title : liveExp?.title ?? fallbackTitleUsed;
             if (liveExp && finalTitle !== liveExp.title) {
               store.saveExploration({
                 ...liveExp,
@@ -3100,9 +2965,7 @@ export function createApp({ registry, stores, webRoot, tutors, sandbox, keys, fi
     const depth = pickDrillDepth(picked, state);
     const restsOn = picked.rests_on.map((id) => state.units[id]?.text ?? id);
     // Default to single-target drills so each rep measures one clear retrieval target.
-    const bundledUnits: Unit[] = [];
-    const bundledIds: string[] = [];
-    const rawModality = pickRepModality(picked, state, depth, bundledUnits);
+    const rawModality = pickRepModality(picked, state, depth);
     // On cold tail retries, always test unaided retrieval instead of re-serving a faded skeleton.
     const modality: RepModality = isRetry && rawModality === "faded_skeleton" ? "direct" : rawModality;
     const stats = unitExposureStats(state, picked.id, depth, now);
@@ -3181,7 +3044,6 @@ export function createApp({ registry, stores, webRoot, tutors, sandbox, keys, fi
       !isManual &&
       !isRetry &&
       dueIds.has(picked.id) &&
-      bundledUnits.length === 0 &&
       Boolean(sittingId) &&
       !store.hasSittingUnitMcqIssuance(sittingId!, picked.id);
 
@@ -3197,8 +3059,7 @@ export function createApp({ registry, stores, webRoot, tutors, sandbox, keys, fi
       });
 
       if (decision.role === "standalone" || decision.role === "preliminary") {
-        const cachedProdEntry = judge.peekPromptEntry(picked, depth, restsOn, stats.depthExposures, modality, bundledIds);
-        const unitHistoryCtx = buildUnitPromptHistoryContext(state, store, picked, now);
+        const cachedProdEntry = judge.peekPromptEntry(picked, depth, restsOn, stats.depthExposures, modality);
         let pairedProduction: { prompt: string; depth: Depth; expectedCrux?: string | undefined } | undefined;
         let skipBlockingMcq = false;
 
@@ -3240,9 +3101,8 @@ export function createApp({ registry, stores, webRoot, tutors, sandbox, keys, fi
               priorPrompts: stats.priorPrompts,
               delayedTransfer: stats.passes >= 1 && stats.daysSinceLastExposure >= 5,
               learnerMemory: learnerMemoryOf(store),
-              situationalContext: unitHistoryCtx,
+              situationalContext: buildUnitPromptHistoryContext(state, store, picked, now),
               modality,
-              bundledUnits: [],
             });
             pairedProduction = {
               prompt: preloadedProdEntry.prompt,
@@ -3379,9 +3239,10 @@ export function createApp({ registry, stores, webRoot, tutors, sandbox, keys, fi
       }
     }
 
-    const cacheHit = preloadedProdEntry !== null || judge.peekPromptEntry(picked, depth, restsOn, stats.depthExposures, modality, bundledIds) !== null;
+    const cachedEntry = preloadedProdEntry ?? judge.peekPromptEntry(picked, depth, restsOn, stats.depthExposures, modality);
+    const cacheHit = cachedEntry !== null;
     const promptEntry =
-      preloadedProdEntry ??
+      cachedEntry ??
       (await judge.promptEntryFor(picked, restsOn, depth, {
         variant: stats.depthExposures,
         priorPrompts: stats.priorPrompts,
@@ -3389,7 +3250,6 @@ export function createApp({ registry, stores, webRoot, tutors, sandbox, keys, fi
         learnerMemory: learnerMemoryOf(store),
         situationalContext: buildUnitPromptHistoryContext(state, store, picked, now),
         modality,
-        bundledUnits: bundledUnits.map((b) => ({ id: b.id, text: b.text, kind: b.kind })),
       }));
     const prompt = promptEntry.prompt;
     const trend = latencyTrend(state, picked);
@@ -3410,12 +3270,12 @@ export function createApp({ registry, stores, webRoot, tutors, sandbox, keys, fi
       ? nextIdsParam
           .split(",")
           .map((s) => s.trim())
-          .filter((id) => id && id !== picked.id && !bundledIds.includes(id))
+          .filter((id) => id && id !== picked.id)
           .slice(0, 6)
       : [];
     const candById = new Map(candidates.map((u) => [u.id, u]));
     const upcoming: Unit[] = [];
-    const upcomingSeen = new Set<string>([picked.id, ...bundledIds]);
+    const upcomingSeen = new Set<string>([picked.id]);
     for (const id of requestedNextIds) {
       const u = candById.get(id);
       if (u && !upcomingSeen.has(u.id)) {
@@ -3441,8 +3301,7 @@ export function createApp({ registry, stores, webRoot, tutors, sandbox, keys, fi
           const d = pickDrillDepth(u, state);
           const ro = u.rests_on.map((id) => state.units[id]?.text ?? id);
           const st = unitExposureStats(state, u.id, d, now);
-          const b: Unit[] = [];
-          const m = pickRepModality(u, state, d, b);
+          const m = pickRepModality(u, state, d);
           return {
             unit: u,
             restsOn: ro,
@@ -3451,7 +3310,6 @@ export function createApp({ registry, stores, webRoot, tutors, sandbox, keys, fi
             priorPrompts: st.priorPrompts,
             delayedTransfer: st.passes >= 1 && st.daysSinceLastExposure >= 5,
             modality: m,
-            bundledUnits: [],
           };
         }),
       );
@@ -3462,7 +3320,7 @@ export function createApp({ registry, stores, webRoot, tutors, sandbox, keys, fi
         for (const u of upcoming) {
           if (mcqWarm.length >= 2 || !dueIds.has(u.id)) continue;
           const d = pickDrillDepth(u, state);
-          const m = pickRepModality(u, state, d, []);
+          const m = pickRepModality(u, state, d);
           const dec = decideMcqRole(u, state, d, m, {
             sittingSize: Math.max(1, sittingSize || 8),
             compact: isCompact,
@@ -3492,7 +3350,6 @@ export function createApp({ registry, stores, webRoot, tutors, sandbox, keys, fi
         prompt,
         expectedCrux: promptEntry.crux ?? null,
         starter: promptEntry.starter ?? null,
-        bundledUnitIds: bundledIds,
       });
     store.saveExercise(servedExercise, now);
 
@@ -3511,7 +3368,6 @@ export function createApp({ registry, stores, webRoot, tutors, sandbox, keys, fi
         prompt,
         modality: promptEntry.modality ?? modality,
         ...(promptEntry.starter ? { starter: promptEntry.starter } : {}),
-        ...(bundledIds.length > 0 ? { bundled_unit_ids: bundledIds } : {}),
         rests_on: restsOn,
         p_imm: score?.p_imm ?? 0,
         reviews: score?.reviews ?? 0,
@@ -3547,8 +3403,10 @@ export function createApp({ registry, stores, webRoot, tutors, sandbox, keys, fi
       submitted_starter?: boolean;
       modality?: RepModality;
       bundled_unit_ids?: string[];
-      rung?: number;
     } | null;
+
+    // An old hint request can contain a partial answer. Never grade it as a submission.
+    if (body?.hint_only) return c.json({ error: "Use clarify to ask for a hint." }, 410);
 
     // Resolve an issued attempt BEFORE trusting client modality, depth, prompt, or bundle fields.
     const reqAttemptId = typeof body?.attempt_id === "string" && body.attempt_id.trim() ? body.attempt_id.trim() : null;
@@ -3903,27 +3761,6 @@ export function createApp({ registry, stores, webRoot, tutors, sandbox, keys, fi
     const firstContact = u.told && preStats.passes === 0;
     const showPivot = Boolean(body.show_pivot);
 
-    if (body.hint_only) {
-      const t0 = Date.now();
-      let hintRec: PerfRecord | undefined;
-      const h = await judge.hint(
-        {
-          prompt,
-          unitText: u.text,
-          restsOn,
-          attempt: body.attempt ?? "",
-          rung: body.rung ?? 1,
-        },
-        (r) => {
-          hintRec = r;
-        },
-      );
-      const finalRec: PerfRecord = { ...(hintRec ?? { ts: t0, op: "hint", ok: true }), total_ms: Date.now() - t0 };
-      perfLog?.record(finalRec);
-      c.header("Server-Timing", formatServerTiming(finalRec));
-      return c.json(h);
-    }
-
     const attempt = (body.attempt ?? "").trim();
     const sketch = typeof body.sketch_data_url === "string" && body.sketch_data_url.startsWith("data:image/") ? body.sketch_data_url : null;
     if (!attempt && !sketch && !showPivot) return c.json({ error: "write an attempt or sketch first" }, 400);
@@ -3939,33 +3776,13 @@ export function createApp({ registry, stores, webRoot, tutors, sandbox, keys, fi
       const nowClarify = Date.now();
       const trendClarify = latencyTrend(state, u);
       const priorClarifyTurns: { role: "user" | "assistant"; text: string }[] = [];
-      let priorClarifyCount = 0;
       let totalCommittedTurns = 0;
       for (const t of existingAttempt?.turns ?? []) {
         if (t.failed) continue;
         totalCommittedTurns++;
-        if (t.kind === "clarify") priorClarifyCount++;
         if (t.user.trim()) priorClarifyTurns.push({ role: "user", text: t.user });
         if (t.coach.trim()) priorClarifyTurns.push({ role: "assistant", text: t.coach });
       }
-      const relatedEvidence = buildRelatedEvidenceContext(state, u, nowClarify);
-      const clarifySituational = buildSituationalContextPacket({
-        state,
-        store,
-        unit: u,
-        now: nowClarify,
-        depth,
-        prompt,
-        expectedCrux,
-        starter: activeStarter,
-        modality: reqModality,
-        firstContact,
-        bundledUnits: bundledUnits.map((b) => b.text),
-        restsOn,
-        activeHabits: activeHabits(state).map((h) => h.text),
-        learnerMemory: learnerMemoryOf(store),
-        excludeAttemptId: attemptId,
-      });
       return respondMaybeStream(c, async (onText, onPerf, signal, streamEvents) => {
         const clarifyTurnId = uuidv7(nowClarify + 1);
         const clarifyAttemptState = normalizeAttemptState(
@@ -3987,7 +3804,6 @@ export function createApp({ registry, stores, webRoot, tutors, sandbox, keys, fi
               attemptState: clarifyAttemptState,
               turnId: clarifyTurnId,
             },
-            priorClarifyCount,
             prompt,
             starter: activeStarter,
             unitId: u.id,
@@ -4001,8 +3817,6 @@ export function createApp({ registry, stores, webRoot, tutors, sandbox, keys, fi
             question: attempt,
             turns: priorClarifyTurns,
             learnerMemory: learnerMemoryOf(store),
-            relatedEvidence,
-            situationalContext: clarifySituational,
           },
           onText,
           onPerf,
@@ -4021,7 +3835,7 @@ export function createApp({ registry, stores, webRoot, tutors, sandbox, keys, fi
             latency_ms: null,
             prev_latency_ms: trendClarify.prev_ms,
             next_in_ms: null,
-            scheduler: store.scheduler.name,
+            scheduler: schedulerName(store.scheduler.name),
           };
         }
         // Terminal-status guard: never let a late Ask reopen or overwrite an already-passed rep.
@@ -4073,7 +3887,7 @@ export function createApp({ registry, stores, webRoot, tutors, sandbox, keys, fi
           latency_ms: null,
           prev_latency_ms: trendClarify.prev_ms,
           next_in_ms: null,
-          scheduler: store.scheduler.name,
+          scheduler: schedulerName(store.scheduler.name),
         };
       }, "follow-up");
     }
@@ -4103,27 +3917,6 @@ export function createApp({ registry, stores, webRoot, tutors, sandbox, keys, fi
           ? clientHistory
           : undefined;
 
-    const existingUnits = Object.values(state.units)
-      .filter((u2) => u2.status === "active" && !u2.observe_only)
-      .map((u2) => u2.text);
-    const relatedEvidence = buildRelatedEvidenceContext(state, u, now);
-    const checkSituational = buildSituationalContextPacket({
-      state,
-      store,
-      unit: u,
-      now,
-      depth,
-      prompt,
-      expectedCrux,
-      starter: activeStarter,
-      modality: reqModality,
-      firstContact,
-      bundledUnits: bundledUnits.map((b) => b.text),
-      restsOn,
-      activeHabits: habits.map((h) => h.text),
-      learnerMemory: learnerMemoryOf(store),
-      excludeAttemptId: attemptId,
-    });
 
     const checkTurnId = uuidv7(now + 1);
     const checkAttemptState = normalizeAttemptState(
@@ -4154,24 +3947,18 @@ export function createApp({ registry, stores, webRoot, tutors, sandbox, keys, fi
           expectedCrux,
           firstContact,
           showPivot,
-          ...(bundledUnits.length > 0 ? { bundledUnits: bundledUnits.map((b) => b.text) } : {}),
           unitId: u.id,
           unitText: u.text,
           unitKind: u.kind,
           depth,
-          restsOn,
-          existingUnits,
           attempt,
           sketchDataUrl: sketch,
           history,
-          activeHabits: habits.map((h) => h.text),
           activeHabitItems,
           exercise: checkExerciseV2,
           attemptState: checkAttemptState,
           turnId: checkTurnId,
           learnerMemory: learnerMemoryOf(store),
-          relatedEvidence,
-          situationalContext: checkSituational,
           latencyMs,
           hintsUsed: showPivot ? Math.max(1, hintsUsed) : hintsUsed,
         },
@@ -4369,7 +4156,7 @@ export function createApp({ registry, stores, webRoot, tutors, sandbox, keys, fi
           const nowNotDue = afterScore ? (afterScore.next_in_ms ?? 0) > 0 : false;
           if (wasDue && nowNotDue && !creditedUnitIds.includes(pid)) creditedUnitIds.push(pid);
         }
-        // Pre-warm top upcoming due cards FIRST (exact modality + bundle key), then this unit's next variant.
+        // Pre-warm top upcoming due cards FIRST (exact modality), then this unit's next variant.
         const postState = store.state;
         const refreshedU = postState.units[u.id] ?? u;
         nextDepth = pickDrillDepth(refreshedU, postState);
@@ -4385,8 +4172,7 @@ export function createApp({ registry, stores, webRoot, tutors, sandbox, keys, fi
             const d = pickDrillDepth(item, postState);
             const ro = item.rests_on.map((id) => postState.units[id]?.text ?? id);
             const st = unitExposureStats(postState, item.id, d, now + 2);
-            const b: Unit[] = [];
-            const m = pickRepModality(item, postState, d, b);
+            const m = pickRepModality(item, postState, d);
             return {
               unit: item,
               restsOn: ro,
@@ -4395,7 +4181,6 @@ export function createApp({ registry, stores, webRoot, tutors, sandbox, keys, fi
               priorPrompts: st.priorPrompts,
               delayedTransfer: st.passes >= 1 && st.daysSinceLastExposure >= 5,
               modality: m,
-              bundledUnits: [],
             };
           }),
         );
@@ -4550,26 +4335,20 @@ export function createApp({ registry, stores, webRoot, tutors, sandbox, keys, fi
       const mcq = existingAttempt.mcq;
       const questionTextMcq = (body.question ?? "").trim();
       const nowMcq = Date.now();
-      const mcqSituational = buildSituationalContextPacket({
+      const mcqSituational = buildMcqClarifyContext({
         state,
         store,
         unit: u,
         now: nowMcq,
-        depth: "recall",
         prompt: existingAttempt.prompt,
-        modality: "mcq",
-        restsOn,
         learnerMemory: learnerMemoryOf(store),
         excludeAttemptId: existingAttempt.attempt_id,
-        includeReferenceTarget: false,
       });
       const clarified = await judge.clarifyMcq({
         prompt: existingAttempt.prompt,
         choices: mcq.choices.map((ch) => ({ id: ch.id, text: ch.text })),
-        unitText: u.text,
         question: questionTextMcq,
         turns,
-        learnerMemory: learnerMemoryOf(store),
         situationalContext: mcqSituational,
       });
       const updatedMcq: StoredMcqAttempt = {
@@ -4668,13 +4447,11 @@ export function createApp({ registry, stores, webRoot, tutors, sandbox, keys, fi
         latency_ms: null,
         prev_latency_ms: null,
         next_in_ms: null,
-        scheduler: store.scheduler.name,
+        scheduler: schedulerName(store.scheduler.name),
       });
     }
 
     const now = Date.now();
-    const { scheduler, scores } = scoreAll(state, store.scheduler, now, store.listUnitDueOverrides());
-    const preScore = scores.get(u.id);
     const trend = latencyTrend(state, u);
     const habits = activeHabits(state);
     const latencyMs = typeof body.latency_ms === "number" && body.latency_ms >= 0 ? Math.round(body.latency_ms) : null;
@@ -4682,30 +4459,12 @@ export function createApp({ registry, stores, webRoot, tutors, sandbox, keys, fi
 
     // Explicit clarifying question on an open drill: answer directly without invoking the grader or closing the rep.
     if (Boolean(body.clarify) && !showPivot) {
+      const scheduler = schedulerName(store.scheduler.name);
       const priorClarifyTurns: { role: "user" | "assistant"; text: string }[] = [];
       if (effectiveFirstAttempt.trim()) priorClarifyTurns.push({ role: "user", text: effectiveFirstAttempt.trim() });
       if (effectiveFirstFeedback.trim()) priorClarifyTurns.push({ role: "assistant", text: effectiveFirstFeedback.trim() });
       priorClarifyTurns.push(...turns);
-      const priorClarifyCount = (existingAttempt?.turns ?? []).filter((t) => !t.failed && t.kind === "clarify").length;
       const totalCommittedTurns = (existingAttempt?.turns ?? []).filter((t) => !t.failed).length;
-      const relatedEvidence = buildRelatedEvidenceContext(state, u, now);
-      const clarifySituational = buildSituationalContextPacket({
-        state,
-        store,
-        unit: u,
-        now,
-        depth,
-        prompt: followupPrompt,
-        expectedCrux,
-        starter: followupStarter,
-        modality: reqModality,
-        firstContact,
-        bundledUnits: bundledUnits.map((b) => b.text),
-        restsOn,
-        activeHabits: habits.map((h) => h.text),
-        learnerMemory: learnerMemoryOf(store),
-        excludeAttemptId: attemptId,
-      });
       return respondMaybeStream(c, async (onText, onPerf, signal, streamEvents) => {
         const clarifyTurnId = uuidv7(now + 1);
         const clarifyAttemptState = normalizeAttemptState(
@@ -4727,7 +4486,6 @@ export function createApp({ registry, stores, webRoot, tutors, sandbox, keys, fi
               attemptState: clarifyAttemptState,
               turnId: clarifyTurnId,
             },
-            priorClarifyCount,
             prompt: followupPrompt,
             starter: followupStarter,
             unitId: u.id,
@@ -4741,8 +4499,6 @@ export function createApp({ registry, stores, webRoot, tutors, sandbox, keys, fi
             question: questionText,
             turns: priorClarifyTurns,
             learnerMemory: learnerMemoryOf(store),
-            relatedEvidence,
-            situationalContext: clarifySituational,
           },
           onText,
           onPerf,
@@ -4829,35 +4585,16 @@ export function createApp({ registry, stores, webRoot, tutors, sandbox, keys, fi
       }, "follow-up");
     }
 
+    const { scheduler, scores } = scoreAll(state, store.scheduler, now, store.listUnitDueOverrides());
+    const preScore = scores.get(u.id);
     // Track assistance strictly from recorded substantive help / hints rather than raw clarification turn count.
     const assistanceCount = existingAttempt
       ? Math.max(existingAttempt.assistance_count, Math.max(0, Math.round(body.hints_used ?? 0)))
       : Math.max(0, Math.round(body.hints_used ?? 0));
 
-    const existingUnits = Object.values(state.units)
-      .filter((u2) => u2.status === "active" && !u2.observe_only)
-      .map((u2) => u2.text);
-    const relatedEvidence = buildRelatedEvidenceContext(state, u, now);
     const totalCommittedFollowupTurns = existingAttempt?.turns
       ? existingAttempt.turns.filter((t) => !t.failed).length
       : undefined;
-    const followupSituational = buildSituationalContextPacket({
-      state,
-      store,
-      unit: u,
-      now,
-      depth,
-      prompt: followupPrompt,
-      expectedCrux,
-      starter: followupStarter,
-      modality: reqModality,
-      firstContact,
-      bundledUnits: bundledUnits.map((b) => b.text),
-      restsOn,
-      activeHabits: habits.map((h) => h.text),
-      learnerMemory: learnerMemoryOf(store),
-      excludeAttemptId: attemptId,
-    });
 
     const followupTurnId = uuidv7(now + 1);
     const followupAttemptState = normalizeAttemptState(
@@ -4888,21 +4625,15 @@ export function createApp({ registry, stores, webRoot, tutors, sandbox, keys, fi
           expectedCrux,
           firstContact,
           showPivot,
-          ...(bundledUnits.length > 0 ? { bundledUnits: bundledUnits.map((b) => b.text) } : {}),
           unitId: u.id,
           unitText: u.text,
           unitKind: u.kind,
           depth,
-          restsOn,
-          existingUnits,
-          activeHabits: habits.map((h) => h.text),
           activeHabitItems: followupHabitItems,
           exercise: followupExerciseV2,
           attemptState: followupAttemptState,
           turnId: followupTurnId,
           learnerMemory: learnerMemoryOf(store),
-          relatedEvidence,
-          situationalContext: followupSituational,
           attempt: effectiveFirstAttempt,
           feedback: effectiveFirstFeedback,
           turns,
@@ -5111,7 +4842,7 @@ export function createApp({ registry, stores, webRoot, tutors, sandbox, keys, fi
           const nowNotDue = afterScore ? (afterScore.next_in_ms ?? 0) > 0 : false;
           if (wasDue && nowNotDue && !creditedUnitIds.includes(pid)) creditedUnitIds.push(pid);
         }
-        // Pre-warm top upcoming due cards FIRST (exact modality + bundle key), then this unit's next variant.
+        // Pre-warm top upcoming due cards FIRST (exact modality), then this unit's next variant.
         const postState = store.state;
         const refreshedU = postState.units[u.id] ?? u;
         nextDepth = pickDrillDepth(refreshedU, postState);
@@ -5127,8 +4858,7 @@ export function createApp({ registry, stores, webRoot, tutors, sandbox, keys, fi
             const d = pickDrillDepth(item, postState);
             const ro = item.rests_on.map((id) => postState.units[id]?.text ?? id);
             const st = unitExposureStats(postState, item.id, d, now + 2);
-            const b: Unit[] = [];
-            const m = pickRepModality(item, postState, d, b);
+            const m = pickRepModality(item, postState, d);
             return {
               unit: item,
               restsOn: ro,
@@ -5137,7 +4867,6 @@ export function createApp({ registry, stores, webRoot, tutors, sandbox, keys, fi
               priorPrompts: st.priorPrompts,
               delayedTransfer: st.passes >= 1 && st.daysSinceLastExposure >= 5,
               modality: m,
-              bundledUnits: [],
             };
           }),
         );
@@ -5182,8 +4911,6 @@ export function createApp({ registry, stores, webRoot, tutors, sandbox, keys, fi
       store.upsertAttempt({ ...existing, status: "abandoned", updated_at: Date.now() });
     }
     judge.closeSession(`attempt:${user.id}:${id}`);
-    judge.closeSession(`drill:${user.id}:${id}`);
-    judge.closeSession(`clarify:${user.id}:${id}`);
     return c.json({ ok: true, attempt_id: id });
   });
 
@@ -5352,6 +5079,7 @@ export function createApp({ registry, stores, webRoot, tutors, sandbox, keys, fi
       text?: string;
       choice_id?: string | null;
       idk?: boolean;
+      reveal?: boolean;
       continue_to_production?: boolean;
       sketch_data_url?: string | null;
       latency_ms?: number | null;
@@ -5388,6 +5116,7 @@ export function createApp({ registry, stores, webRoot, tutors, sandbox, keys, fi
           text: body.text ?? "",
           choice_id: body.choice_id ?? null,
           idk: Boolean(body.idk),
+          reveal: Boolean(body.reveal),
           continue_to_production: Boolean(body.continue_to_production),
         }),
       )
@@ -5429,13 +5158,18 @@ export function createApp({ registry, stores, webRoot, tutors, sandbox, keys, fi
         ? body.expected_revision
         : undefined;
 
-    if (body.choice_id || body.idk || body.continue_to_production) {
-      targetPath = "/api/drill/mcq/submit";
+    const isMcqGateReveal =
+      Boolean(body.reveal) ||
+      (body.intent === "reveal" && Boolean(existing?.mcq && existing.mcq.phase !== "production"));
+
+    if (body.choice_id || body.idk || body.continue_to_production || isMcqGateReveal) {
+      targetPath = "/api/drill/check";
       targetBody = {
         attempt_id: attemptId,
         unit_id: unitId,
         ...(body.choice_id ? { choice_id: body.choice_id } : {}),
         ...(body.idk ? { idk: true } : {}),
+        ...(isMcqGateReveal ? { reveal: true } : {}),
         ...(body.continue_to_production ? { continue_to_production: true } : {}),
         latency_ms: body.latency_ms ?? null,
       };
@@ -5622,47 +5356,6 @@ export function createApp({ registry, stores, webRoot, tutors, sandbox, keys, fi
     }
   });
 
-  app.post("/api/drill/miss", async (c) => {
-    const { user } = c.get("session");
-    const store = stores.get(user.id);
-    store.catchUp();
-    const body = (await c.req.json().catch(() => null)) as {
-      unit_id?: string;
-      depth?: Depth;
-      prompt?: string;
-      latency_ms?: number | null;
-      hints_used?: number;
-    } | null;
-    if (!body?.unit_id) return c.json({ error: "unit_id required" }, 400);
-    const state = store.state;
-    const u = resolveUnit(state, body.unit_id);
-    if (!u) return c.json({ error: "unknown unit" }, 404);
-    const now = Date.now();
-    const { scheduler, scores } = scoreAll(state, store.scheduler, now, store.listUnitDueOverrides());
-    const preScore = scores.get(u.id);
-    const depth: Depth = body.depth && ["recall", "rebuild", "explain", "use"].includes(body.depth) ? body.depth : pickDrillDepth(u, state);
-    const ev = makeEvent(
-      "unit.probed",
-      {
-        unit_id: u.id,
-        depth,
-        slot: "seam",
-        prompt: (body.prompt ?? "").slice(0, 1000),
-        answer_message_id: null,
-        grade: "again",
-        corrected_grade: null,
-        hints: Math.max(0, Math.round(body.hints_used ?? 0)),
-        latency_ms: typeof body.latency_ms === "number" && body.latency_ms >= 0 ? Math.round(body.latency_ms) : null,
-        scheduler,
-        predicted_recall: preScore ? preScore.p_imm : null,
-      },
-      { id: uuidv7(now), device_id: DRILL_DEVICE, ts: now },
-    );
-    store.append([ev]);
-    const after = scoreAll(store.state, store.scheduler, now + 1, store.listUnitDueOverrides());
-    return c.json({ ok: true, probe_id: ev.id, next_in_ms: after.scores.get(u.id)?.next_in_ms ?? null });
-  });
-
   app.post("/api/drill/override", async (c) => {
     const { user } = c.get("session");
     const store = stores.get(user.id);
@@ -5693,123 +5386,6 @@ export function createApp({ registry, stores, webRoot, tutors, sandbox, keys, fi
     const after = scoreAll(store.state, store.scheduler, now + 1, store.listUnitDueOverrides());
     scheduleIdleDream(user.id, store);
     return c.json({ ok: true, grade, next_in_ms: after.scores.get(body.unit_id)?.next_in_ms ?? null });
-  });
-
-  app.post("/api/drill/audit", async (c) => {
-    const { user } = c.get("session");
-    const store = stores.get(user.id);
-    store.catchUp();
-    const body = (await c.req.json().catch(() => null)) as {
-      unit_id?: string;
-      depth?: Depth;
-      prompt?: string;
-      probe_id?: string | null;
-      grade?: Grade;
-      beats?: { user: string; coach: string }[];
-    } | null;
-    if (!body?.unit_id) return c.json({ error: "unit_id required" }, 400);
-    const state = store.state;
-    const u = resolveUnit(state, body.unit_id);
-    if (!u) return c.json({ error: "unknown unit" }, 404);
-    const depth: Depth = body.depth && ["recall", "rebuild", "explain", "use"].includes(body.depth) ? body.depth : pickDrillDepth(u, state);
-    const grade: Grade = body.grade && ["again", "hard", "good", "easy"].includes(body.grade) ? body.grade : "good";
-    const beats = Array.isArray(body.beats)
-      ? body.beats.filter((b): b is { user: string; coach: string } => typeof b?.user === "string" && typeof b?.coach === "string").slice(-12)
-      : [];
-    const existingUnits = Object.values(state.units)
-      .filter((x) => x.status === "active" && !x.observe_only)
-      .map((x) => x.text);
-
-    const t0 = Date.now();
-    let auditRec: PerfRecord | undefined;
-    try {
-      const audit = await judge.auditRep(
-        {
-          unitText: u.text,
-          unitKind: u.kind,
-          depth,
-          prompt: (body.prompt ?? "").trim(),
-          grade,
-          beats,
-          existingUnits,
-          learnerMemory: learnerMemoryOf(store),
-        },
-        (r) => {
-          auditRec = r;
-        },
-      );
-
-      const now = Date.now();
-      const changes: string[] = [];
-      let effectiveText = u.text;
-      let appliedGrade: Grade = grade;
-
-      if (audit.reworded_unit && audit.reworded_unit.toLowerCase() !== u.text.toLowerCase()) {
-        store.append([
-          makeEvent(
-            "unit.reworded",
-            { unit_id: u.id, text: audit.reworded_unit, by: "tutor" },
-            { id: uuidv7(now), device_id: DRILL_DEVICE, ts: now },
-          ),
-        ]);
-        effectiveText = audit.reworded_unit;
-        changes.push("Reworded unit on map");
-      }
-
-      const addedUnits = autoAddPrereqs(store, store.state.units[u.id] ?? u, audit.missing_prereqs, now + 2);
-      if (addedUnits.length > 0) {
-        changes.push(`Added ${addedUnits.length} prerequisite${addedUnits.length === 1 ? "" : "s"} to map`);
-      }
-
-      if (audit.recommended_grade && body.probe_id && audit.recommended_grade !== grade) {
-        store.append([
-          makeEvent(
-            "unit.probed",
-            { unit_id: u.id, corrects: body.probe_id, grade: audit.recommended_grade, note: "Adjusted by rep audit" },
-            { id: uuidv7(now + 4), device_id: DRILL_DEVICE, ts: now + 4 },
-          ),
-        ]);
-        appliedGrade = audit.recommended_grade;
-        changes.push(`Adjusted grade → ${audit.recommended_grade}`);
-      }
-
-      if (audit.improved_prompt) {
-        const refreshedUnit = store.state.units[u.id] ?? u;
-        const restsOn = refreshedUnit.rests_on.map((id) => store.state.units[id]?.text ?? id);
-        const nextDepth = pickDrillDepth(refreshedUnit, store.state);
-        const stats = unitExposureStats(store.state, u.id, nextDepth, now + 5);
-        judge.overrideCachedPrompt(
-          { id: u.id, text: effectiveText },
-          nextDepth,
-          restsOn,
-          stats.depthExposures,
-          audit.improved_prompt,
-        );
-        changes.push("Updated prompt for next review");
-      }
-
-      const after = scoreAll(store.state, store.scheduler, now + 6, store.listUnitDueOverrides());
-      const nextInMs = after.scores.get(u.id)?.next_in_ms ?? null;
-      scheduleIdleDream(user.id, store);
-
-      const finalRec: PerfRecord = { ...(auditRec ?? { ts: t0, op: "audit", ok: true }), total_ms: Date.now() - t0 };
-      perfLog?.record(finalRec);
-      c.header("Server-Timing", formatServerTiming(finalRec));
-
-      return c.json({
-        analysis: audit.analysis,
-        changes,
-        added_units: addedUnits,
-        grade: appliedGrade,
-        next_in_ms: nextInMs,
-        ...(audit.reworded_unit ? { reworded_unit: effectiveText } : {}),
-        ...(audit.improved_prompt ? { improved_prompt: audit.improved_prompt } : {}),
-      });
-    } catch (e) {
-      const msg = e instanceof Error ? e.message : "Could not audit this rep.";
-      perfLog?.record({ ...(auditRec ?? { ts: t0, op: "audit", ok: false }), ok: false, total_ms: Date.now() - t0, error: msg });
-      return c.json({ error: msg }, 502);
-    }
   });
 
   app.get("/api/map", (c) => {
@@ -6073,9 +5649,6 @@ export function createApp({ registry, stores, webRoot, tutors, sandbox, keys, fi
       : [];
 
     const state = store.state;
-    const existingUnits = Object.values(state.units)
-      .filter((u) => u.status === "active" && !u.observe_only)
-      .map((u) => u.text);
     const habits = activeHabits(state).map((h) => h.text);
 
     return respondMaybeStream(
@@ -6093,7 +5666,6 @@ export function createApp({ registry, stores, webRoot, tutors, sandbox, keys, fi
             reply,
             testMe: Boolean(body?.test_me),
             sketchDataUrl: sketch,
-            existingUnits,
             activeHabits: habits,
             learnerMemory: learnerMemoryOf(store),
           },

@@ -1,4 +1,4 @@
-// Typed client for Myelin v2 Drill (RWKV-Instant + ExerciseV2 Coach) and Spatial Map APIs.
+// Typed client for Myelin v2 Drill (RWKV-Instant + ExerciseV2 Coach) and Progress APIs.
 import type { Depth, Grade } from "@myelin/core";
 import type { InlineAnnotation } from "./annotate.js";
 import { SendError } from "./sync.js";
@@ -219,49 +219,6 @@ export interface CheckDrillResponse {
   gate_passed?: boolean;
   gate_transition?: "production";
   next_stage?: GateNextStage;
-}
-
-export interface MapUnit {
-  id: string;
-  text: string;
-  kind: string;
-  topic: string | null;
-  status: string;
-  rests_on: string[];
-  told: boolean;
-  rebuilt_once: boolean;
-  p_imm: number;
-  reviews: number;
-  next_in_ms: number | null;
-  first_latency_ms: number | null;
-  last_latency_ms: number | null;
-  found_at: number;
-}
-
-export interface MapHabit {
-  id: string;
-  text: string;
-  kind: string;
-  topic: string | null;
-  present: number;
-  missing: number;
-  found_at: number;
-}
-
-export interface MapPage {
-  id: string;
-  title: string;
-  created_at: number;
-  edited_at: number;
-  rev: number;
-}
-
-export interface MapResponse {
-  scheduler: string;
-  units: MapUnit[];
-  habits: MapHabit[];
-  pages: MapPage[];
-  goals: { id: string; text: string; due: number | null; topic: string | null }[];
 }
 
 export interface BriefingCrux {
@@ -577,10 +534,6 @@ export function saveExploration(payload: {
   });
 }
 
-export function fetchDrillAttempt(attemptId: string, signal?: AbortSignal): Promise<{ attempt: RecentAttempt }> {
-  return req<{ attempt: RecentAttempt }>(`/api/drill/attempts/${encodeURIComponent(attemptId)}`, signal ? { signal } : undefined);
-}
-
 export function promoteDrillAttempt(
   attemptId: string,
   payload?: { title?: string },
@@ -631,20 +584,12 @@ export function unarchiveExploration(id: string): Promise<{ ok: boolean; id: str
   });
 }
 
-export function deleteExploration(id: string): Promise<{ ok: boolean; id: string }> {
-  return req<{ ok: boolean; id: string }>(`/api/explorations/${encodeURIComponent(id)}`, {
-    method: "DELETE",
-    headers: { "content-type": "application/json" },
-  });
-}
-
 export function fetchNextDrill(
   opts: {
     unitId?: string | null;
     exclude?: string | null;
     sittingId?: string | null;
     sittingSize?: number | null;
-    directDone?: number | null;
     compact?: boolean;
     manual?: boolean;
     retry?: boolean;
@@ -657,7 +602,6 @@ export function fetchNextDrill(
   if (opts.exclude) qs.set("exclude", opts.exclude);
   if (opts.sittingId) qs.set("sitting_id", opts.sittingId);
   if (typeof opts.sittingSize === "number" && opts.sittingSize > 0) qs.set("sitting_size", String(opts.sittingSize));
-  if (typeof opts.directDone === "number" && opts.directDone >= 0) qs.set("direct_done", String(opts.directDone));
   if (opts.compact) qs.set("compact", "1");
   if (opts.manual) qs.set("manual", "1");
   if (opts.retry) qs.set("retry", "1");
@@ -722,20 +666,6 @@ export function checkDrill(
   );
 }
 
-export function requestDrillHint(payload: {
-  unit_id: string;
-  depth: Depth;
-  prompt: string;
-  attempt: string;
-  rung: number;
-}): Promise<{ hint: string; rung: number }> {
-  return req<{ hint: string; rung: number }>("/api/drill/check", {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({ ...payload, hint_only: true }),
-  });
-}
-
 export function askDrillFollowUp(
   payload: {
     attempt_id?: string;
@@ -782,33 +712,6 @@ export function abandonDrillAttempt(attemptId: string): Promise<{ ok: boolean; a
   });
 }
 
-export function recordDrillMiss(payload: {
-  unit_id: string;
-  depth: Depth;
-  prompt: string;
-  latency_ms: number | null;
-  hints_used: number;
-}): Promise<{ ok: boolean; probe_id: string; next_in_ms: number | null }> {
-  return req<{ ok: boolean; probe_id: string; next_in_ms: number | null }>("/api/drill/miss", {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify(payload),
-  });
-}
-
-export function overrideDrillGrade(payload: {
-  unit_id: string;
-  probe_id: string;
-  grade: Grade;
-  note?: string;
-}): Promise<{ ok: boolean; grade?: Grade; next_in_ms: number | null }> {
-  return req<{ ok: boolean; grade?: Grade; next_in_ms: number | null }>("/api/drill/override", {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify(payload),
-  });
-}
-
 /** Pure one-shot timing override: updates next due time without rewriting historical probe grades. */
 export function rescheduleDrillUnit(payload: {
   unit_id: string;
@@ -818,82 +721,6 @@ export function rescheduleDrillUnit(payload: {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify(payload),
-  });
-}
-
-export interface AuditRepResponse {
-  analysis: string;
-  changes: string[];
-  added_units: AddedUnit[];
-  grade: Grade;
-  next_in_ms: number | null;
-  reworded_unit?: string;
-  improved_prompt?: string;
-}
-
-export function auditDrillRep(payload: {
-  unit_id: string;
-  depth: Depth;
-  prompt: string;
-  probe_id: string | null;
-  grade: Grade;
-  beats: { user: string; coach: string }[];
-}): Promise<AuditRepResponse> {
-  return req<AuditRepResponse>("/api/drill/audit", {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify(payload),
-  });
-}
-
-export function fetchMap(signal?: AbortSignal): Promise<MapResponse> {
-  return req<MapResponse>("/api/map", signal ? { signal } : undefined);
-}
-
-export interface AgentMemory {
-  key: string;
-  content: string;
-  last_dream_seq: number;
-  last_dream_at: number;
-  dream_count: number;
-  updated_at: number;
-  updated_by: "dream" | "learner";
-}
-
-export interface DreamLog {
-  id: string;
-  from_seq: number;
-  to_seq: number;
-  summary: string;
-  promoted: string[];
-  graduated: string[];
-  created_at: number;
-}
-
-export interface MemoryResponse {
-  memory: AgentMemory;
-  logs: DreamLog[];
-  dreaming: boolean;
-  pending_events: number;
-}
-
-export function fetchAgentMemory(signal?: AbortSignal): Promise<MemoryResponse> {
-  return req<MemoryResponse>("/api/memory", signal ? { signal } : undefined);
-}
-
-export function saveAgentMemory(content: string): Promise<{ memory: AgentMemory }> {
-  return req<{ memory: AgentMemory }>("/api/memory", {
-    method: "PUT",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({ content }),
-  });
-}
-
-export function triggerDream(): Promise<{ memory: AgentMemory; log: DreamLog | null; logs: DreamLog[]; skipped?: boolean }> {
-  return req("/api/memory/dream", {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: "{}",
   });
 }
 
@@ -921,15 +748,6 @@ export function removeUnit(unitId: string): Promise<{ ok: boolean; unit_id: stri
 
 export function fetchFrontiers(signal?: AbortSignal): Promise<{ frontiers: Frontier[] }> {
   return req<{ frontiers: Frontier[] }>("/api/frontiers", signal ? { signal } : undefined);
-}
-
-export function createFrontier(request: string, signal?: AbortSignal): Promise<{ frontier: Frontier }> {
-  return req<{ frontier: Frontier }>("/api/frontiers", {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({ request }),
-    signal,
-  });
 }
 
 export function deleteFrontier(id: string): Promise<{ ok: boolean; id: string }> {

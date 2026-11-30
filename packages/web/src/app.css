@@ -1,136 +1,15 @@
-/* Layout, and refinements to the myl- components. Every colour, space and font comes from the tokens. */
 html, body, #app { margin: 0; height: 100%; background: var(--paper); }
-.app-phone { height: 100dvh; }
-.app-phone > .myl-phone__scroll { overscroll-behavior: contain; padding-top: var(--space-6); }
-.app-phone > .myl-phone__scroll > .myl-thread { padding-bottom: var(--space-6); }
-.app-clockbar { display: flex; justify-content: flex-end; box-sizing: border-box; width: 100%; max-width: calc(var(--reading-width) + 2 * var(--space-4)); margin-inline: auto; padding: var(--space-3) var(--space-4) 0; }
-.app-timeline { margin-block: var(--space-2); }
-.app-units { margin-block: var(--space-2); }
-.app-foot { position: relative; padding-bottom: calc(var(--space-4) + env(safe-area-inset-bottom)); }
-/* The thread fades out above the composer rather than being cut off. */
-.app-foot::before { content: ""; position: absolute; left: 0; right: 0; bottom: 100%; height: var(--space-6); background: linear-gradient(transparent, var(--paper)); pointer-events: none; }
-.app-foot > .myl-composer { box-sizing: border-box; width: 100%; max-width: var(--reading-width); margin-inline: auto; }
-.app-foot .myl-composer__field { overflow-y: auto; }
 .app-warning { color: var(--warning); }
 .app-code { padding: 0.1em 0.3em; border-radius: var(--radius-control); background: var(--code-surface); font: 400 0.88em/1 var(--font-mono); }
-.myl-message .myl-code pre { white-space: pre-wrap; overflow-wrap: anywhere; }
-.app-editing { outline: none; border-bottom: 1px solid var(--accent); cursor: text; }
+.myl-math { cursor: text; }
+.app-math-display { display: block; margin: var(--space-2) 0; text-align: center; white-space: normal; }
 
-/* ---------- controls: every button is an icon (proposal 94) ---------- */
-/* The hit area stays target-min; what shows on hover is a 32px chip tinted with the icon's own colour. */
-.myl-icon-button { border: 6px solid transparent; border-radius: calc(var(--radius-control) + 6px); background-clip: padding-box; text-decoration: none; }
-.myl-icon-button:hover { background-color: color-mix(in srgb, currentColor 12%, transparent); }
-.myl-icon-button:disabled { color: var(--muted); background-color: transparent; cursor: default; }
-/* A button that does something to the learner's work is in accent; one that only moves around stays muted. */
-.myl-icon-button.app-act { color: var(--accent); }
-
-/* A unit: Reword sits on the label's line, so the statement keeps the card's full width. */
-.myl-unit { display: block; padding: var(--space-3) var(--space-4); }
-.myl-unit__body { padding-right: 0; }
-.app-unit-head { display: flex; align-items: flex-start; gap: var(--space-2); }
-.app-unit-head > .myl-unit__label { flex: 1; min-width: 0; }
-/* Centred on the label's 16px line, and as far from the card's right edge as from its top, so it sits square in the corner. */
-.app-unit-head > .myl-icon-button { margin: calc((16px - var(--target-min)) / 2) calc(var(--space-3) + 8px - var(--space-4) - var(--target-min) / 2) calc((16px - var(--target-min)) / 2) 0; }
-
-/* A page link: the whole card is the link, with a chevron on its right. */
-.myl-pagelink { flex-wrap: nowrap; }
-.myl-pagelink__open { display: flex; flex: none; color: var(--accent); transition: transform 120ms ease-out; }
-.myl-pagelink:hover .myl-pagelink__open { transform: translateX(2px); }
-
-/* The composer: its corners are concentric with the send button's. */
-.myl-composer { border-radius: calc(var(--target-min) / 2 + var(--space-1)); transition: border-color 120ms; }
+.myl-composer { position: relative; border-radius: calc(var(--target-min) / 2 + var(--space-1)); transition: border-color 120ms; }
 .myl-composer:focus-within { border-color: var(--annotation-edge); }
 .myl-composer__field { padding-inline: var(--space-3); }
-/* The plus sits on the left, level with Send; its menu opens above the composer. */
-.myl-composer { position: relative; }
-.app-plus + .myl-composer__field { padding-left: var(--space-1); }
-.app-plus[aria-expanded="true"] { color: var(--ink); background-color: color-mix(in srgb, currentColor 12%, transparent); }
-.app-plus-menu { position: absolute; z-index: 3; left: 0; bottom: calc(100% + var(--space-2)); display: flex; gap: var(--space-1); padding: var(--space-1); background: var(--surface); border: 1px solid var(--line); border-radius: calc(var(--target-min) / 2 + var(--space-1)); box-shadow: var(--elevation-panel); }
-/* Photos waiting to go with the message, above the field. */
-.app-photo-strip { display: flex; gap: var(--space-2); padding: var(--space-2) var(--space-2) var(--space-1); overflow-x: auto; }
-.app-photo-thumb { flex: none; width: calc(var(--target-min) + var(--space-3)); height: calc(var(--target-min) + var(--space-3)); object-fit: cover; border: 1px solid var(--line); border-radius: var(--radius-control); background: var(--hover); transition: opacity 120ms; }
-.app-photo-thumb--loading { opacity: 0.5; }
 .myl-send { transition: background-color 120ms, color 120ms; }
-/* Nothing to send is not something to act on, so it is not in accent. */
 .myl-send:disabled { background-color: var(--hover); color: var(--muted); }
 
 @media (prefers-reduced-motion: reduce) {
-  .myl-pagelink__open, .myl-composer, .myl-send { transition: none; }
+  .myl-composer, .myl-send { transition: none; }
 }
-
-/* The tutor is working on a reply and has written nothing yet. Shown after a moment, so a quick reply does not flicker. */
-.app-thinking { display: flex; align-items: center; gap: var(--space-1); height: 1lh; animation: app-fade 220ms ease-out 400ms both; }
-.app-thinking > span { width: 6px; height: 6px; border-radius: var(--radius-round); background: var(--muted); animation: app-pulse 1.4s ease-in-out infinite; }
-.app-thinking > span:nth-child(2) { animation-delay: 0.2s; }
-.app-thinking > span:nth-child(3) { animation-delay: 0.4s; }
-@keyframes app-fade { from { opacity: 0; } }
-@keyframes app-pulse { 0%, 80%, 100% { opacity: 0.25; } 40% { opacity: 1; } }
-@media (prefers-reduced-motion: reduce) {
-  .app-thinking { animation: none; }
-  .app-thinking > span { animation: none; opacity: 0.6; }
-}
-
-/* ---------- a page beside the thread ---------- */
-.app-desk { height: 100dvh; overflow-y: auto; background-image: url(../../../design/assets/Texture/paper-grain.svg); }
-.app-desk > .myl-desk { min-height: 100%; align-items: stretch; }
-.app-page { animation: app-open 240ms ease-out; }
-.app-margin { animation: app-open 240ms ease-out; gap: 0; }
-.app-thread-card { max-height: 40vh; overflow-y: auto; overscroll-behavior: contain; }
-.app-thread-card > .myl-unit, .app-thread-card > .myl-pagelink { margin-inline: calc(-1 * var(--space-2)); }
-.app-asides { display: flow-root; margin-top: var(--space-3); }
-.app-asides:empty { display: none; }
-.app-dock { position: sticky; bottom: var(--space-4); margin-top: auto; padding-top: var(--space-3); }
-.myl-aside__message p { margin: 0; }
-.myl-aside__message p + p { margin-top: var(--space-2); }
-.app-aside-turn { margin-top: var(--space-6); }
-.myl-thread > div > .myl-aside { margin-block: var(--space-2); }
-@keyframes app-open { from { opacity: 0; transform: translateX(-8px); } }
-
-@media (max-width: 959.98px) {
-  .app-desk > .myl-desk { flex-direction: column; align-items: stretch; padding-bottom: calc(var(--target-min) + var(--space-8) * 2 + env(safe-area-inset-bottom)); }
-  .app-desk .myl-margin { width: 100%; max-width: calc(var(--reading-width) + 2 * var(--space-6)); margin-inline: auto; padding-top: 0; }
-  .app-dock { position: fixed; left: var(--space-4); right: var(--space-4); bottom: 0; z-index: 1; margin: 0; padding: var(--space-2) 0 calc(var(--space-4) + env(safe-area-inset-bottom)); background: var(--paper); }
-  .app-dock > .myl-composer { max-width: var(--reading-width); margin-inline: auto; }
-}
-
-/* ---------- the page on a phone: read-only over the thread ---------- */
-.app-sheet { position: fixed; inset: 0; z-index: 2; overflow-y: auto; background-color: var(--paper); background-image: url(../../../design/assets/Texture/paper-grain.svg); animation: app-rise 240ms ease-out; }
-.app-sheet > .myl-page { padding-inline: var(--space-4); padding-bottom: calc(var(--space-8) + env(safe-area-inset-bottom)); }
-.app-sheet .myl-page__bar { justify-content: flex-start; }
-.app-sheet .myl-page__bar > .myl-clock { margin-left: auto; }
-@keyframes app-rise { from { opacity: 0; transform: translateY(12px); } }
-
-/* ---------- the document ---------- */
-.app-doc { outline: none; white-space: pre-wrap; overflow-wrap: break-word; min-height: 30vh; caret-color: var(--accent); }
-.app-doc[contenteditable="false"] { min-height: 0; }
-.app-doc .myl-code { margin: 0 0 var(--space-3); }
-.app-doc .myl-code pre { white-space: pre; overflow-wrap: normal; }
-.app-doc .myl-code__output { max-height: 24em; overflow-y: auto; }
-.app-doc .myl-code__foot { white-space: normal; }
-.app-doc h2 { margin-top: var(--space-6); }
-.app-doc ::selection { background: var(--selection); }
-.app-math-hidden { display: none; }
-.app-math-source { font-family: var(--font-mono); font-size: 0.88em; color: var(--accent); }
-.myl-math { cursor: text; }
-.app-math-display { display: block; margin: var(--space-2) 0; text-align: center; white-space: normal; }
-.myl-message .app-math-display { overflow-x: auto; }
-
-@media (prefers-contrast: more), (prefers-reduced-transparency: reduce) {
-  .app-desk, .app-sheet { background-image: none; }
-}
-@media (prefers-reduced-motion: reduce) {
-  .app-page, .app-margin, .app-sheet { animation: none; }
-}
-
-/* Photos in a message: as wide as the message, above its words. */
-.app-photos { display: grid; gap: var(--space-2); }
-.app-photos + * { margin-top: var(--space-2); }
-/* A tall photo stops at most of the screen's height. */
-.app-photos img { display: block; width: auto; height: auto; max-width: 100%; max-height: 60vh; border-radius: var(--radius-control); background: var(--hover); }
-
-/* The quoted passage in the composer's scope line: one line, cut with an ellipsis. */
-.app-scope-quote { display: inline-block; max-width: 60%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; vertical-align: bottom; }
-
-/* A reply to a passage: the quote above the learner's message, and the passage marked while the composer replies to it. */
-.app-quote { margin: 0 0 var(--space-2); display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
-::highlight(myl-quote) { background-color: var(--selection); }

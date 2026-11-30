@@ -276,7 +276,7 @@ function Workspace(props: { session: Me; go: (s: Screen) => void }) {
   );
 
   onSettled(() => {
-    const s = new Sync(props.session, { passive: true });
+    const s = new Sync(props.session);
     const runMap: Record<string, Run> = {};
     let folded = 0;
 

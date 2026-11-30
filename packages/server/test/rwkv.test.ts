@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { emptyState, fsrsScheduler, makeEvent, replay, uuidv7 } from "@myelin/core";
-import { computeCalibratedIntervals, pickDrillDepth, pickRepModality, pickSynthesisCluster, RwkvInstantEngine } from "../src/rwkv.js";
+import { computeCalibratedIntervals, pickDrillDepth, pickRepModality, RwkvInstantEngine } from "../src/rwkv.js";
 import { isCodeSkeletonStarter } from "../src/judge.js";
 
 const MODEL_DIR = fileURLToPath(new URL("../../../data/models/sm72e25/sm72e25", import.meta.url));
@@ -148,14 +148,12 @@ print(json.dumps(out))
     const uUntestedBase = uuidv7(t0 + 1);
     const uDerived = uuidv7(t0 + 2);
     const uSibling = uuidv7(t0 + 3);
-    const uUnrelated = uuidv7(t0 + 4);
     const uDef = uuidv7(t0 + 5);
     const events = [
       makeEvent("unit.found", { unit_id: uBase, text: "Linear attention replaces softmax with a kernel map phi(q)^T phi(k).", kind: "mechanism", topic: "Linear Attention", rests_on: [], origin: "need", told: false, observe_only: false, message_id: null }, { id: uuidv7(t0), device_id: "server:drill", ts: t0, seq: 1 }),
       makeEvent("unit.found", { unit_id: uUntestedBase, text: "Associativity of matrix multiplication reorders (QK^T)V to Q(K^TV).", kind: "mechanism", topic: "Linear Attention", rests_on: [], origin: "need", told: false, observe_only: false, message_id: null }, { id: uuidv7(t0 + 1), device_id: "server:drill", ts: t0 + 1, seq: 2 }),
       makeEvent("unit.found", { unit_id: uDerived, text: "Causal linear attention maintains a d_k x d_v recurrent state matrix S_t = S_{t-1} + phi(k_t) v_t^T.", kind: "mechanism", topic: "Linear Attention", rests_on: [uBase, uUntestedBase], origin: "need", told: false, observe_only: false, message_id: null }, { id: uuidv7(t0 + 2), device_id: "server:drill", ts: t0 + 2, seq: 3 }),
       makeEvent("unit.found", { unit_id: uSibling, text: "Additive linear attention hits fixed-capacity memory interference across keys phi(k).", kind: "mechanism", topic: "Linear Attention", rests_on: [], origin: "need", told: false, observe_only: false, message_id: null }, { id: uuidv7(t0 + 3), device_id: "server:drill", ts: t0 + 3, seq: 4 }),
-      makeEvent("unit.found", { unit_id: uUnrelated, text: "Borzoi uses dilated convolutions across genomic windows.", kind: "result", topic: "Genomics", rests_on: [], origin: "need", told: false, observe_only: false, message_id: null }, { id: uuidv7(t0 + 4), device_id: "server:drill", ts: t0 + 4, seq: 5 }),
       makeEvent("unit.found", { unit_id: uDef, text: "Homoscedasticity means constant error variance.", kind: "definition", topic: "Stats", rests_on: [], origin: "need", told: false, observe_only: false, message_id: null }, { id: uuidv7(t0 + 5), device_id: "server:drill", ts: t0 + 5, seq: 6 }),
       // uBase has 1 direct production pass at t0 + 1h; uUntestedBase has 0 direct passes.
       makeEvent("unit.probed", { unit_id: uBase, depth: "recall", slot: "seam", prompt: "Kernel map?", answer_message_id: null, grade: "good", corrected_grade: null, hints: 0, latency_ms: 12_000, scheduler: "rwkv", predicted_recall: 0.5 }, { id: uuidv7(t0 + 3_600_000), device_id: "server:drill", ts: t0 + 3_600_000, seq: 7 }),
@@ -172,14 +170,9 @@ print(json.dumps(out))
     expect(cal.get(uUntestedBase)!.reviews).toBe(0);
     expect(cal.get(uUntestedBase)!.next_in_ms).toBe(0);
 
-    // Synthesis cluster bundles related due units, excludes unrelated Genomics unit
-    const dueIds = new Set([uDerived, uBase, uSibling, uUnrelated]);
-    const bundle = pickSynthesisCluster(state.units[uDerived]!, state, dueIds, 2);
-    expect(bundle.map((u) => u.id)).toEqual([uBase, uSibling]);
-
     // Adaptive modality selection: synthesis when bundled, contrast for definitions,
     // direct on consolidation (passes === 1), faded_skeleton for code units on acquisition.
-    expect(pickRepModality(state.units[uDerived]!, state, "use", bundle)).toBe("synthesis");
+    expect(pickRepModality(state.units[uDerived]!, state, "use", [state.units[uBase]!])).toBe("synthesis");
     expect(pickRepModality(state.units[uDef]!, state, "recall", [])).toBe("contrast");
     expect(pickRepModality(state.units[uSibling]!, state, "recall", [])).toBe("direct");
     expect(
