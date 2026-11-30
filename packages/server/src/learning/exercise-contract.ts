@@ -614,12 +614,16 @@ export function deriveSchedulingGrade(args: {
   return { grade: "hard", effectiveHints: Math.max(1, effectiveHints) };
 }
 
+export type LearnerSpeechAct = "attempt" | "clarification_question" | "give_up";
+
 export interface DecideTurnInput {
   mode: "CHECK" | "CLARIFY" | "HINT" | "REVEAL";
   exercise: ExerciseV2;
   prevState: AttemptState;
   turnId: string;
   learnerText: string;
+  /** Optional learner speech-act classification (routes setup questions / give-ups cleanly even on Cmd+Enter). */
+  speechAct?: LearnerSpeechAct | undefined;
   observations?: TurnCriterionObservation[] | undefined;
   ambiguousRequest?: string | undefined;
   /** Optional explicit help level for CLARIFY / HINT or legacy compatibility. */
@@ -630,7 +634,7 @@ export interface DecideTurnInput {
   quality?: "fluent" | "solid" | "hesitant" | null | undefined;
   latencyMs?: number | null | undefined;
   clientHints?: number | undefined;
-  /** Max targeted probes on the SAME criterion without progress before teaching & closing (default 2). */
+  /** Max follow-up probes without progress before teaching & closing (default 1 for recall/explain/contrast, 2 for rebuild/use). */
   maxProbesPerCriterion?: number | undefined;
 }
 
@@ -643,7 +647,13 @@ export interface DecideTurnInput {
  * what directive the coach must follow, and what grade reaches the scheduler.
  */
 export function decideAttemptTurn(input: DecideTurnInput): ServerTurnDecision {
-  const maxProbes = input.maxProbesPerCriterion ?? 2;
+  const defaultMaxProbes =
+    input.exercise.depth === "recall" ||
+    input.exercise.depth === "explain" ||
+    input.exercise.modality === "contrast"
+      ? 1
+      : 2;
+  const maxProbes = Math.max(1, input.maxProbesPerCriterion ?? defaultMaxProbes);
   const reqById = new Map(input.exercise.public.requests.map((r) => [r.id, r]));
   const critDefById = new Map(input.exercise.required.map((c) => [c.id, c]));
 
@@ -676,8 +686,8 @@ export function decideAttemptTurn(input: DecideTurnInput): ServerTurnDecision {
     };
   }
 
-  // 2. REVEAL mode -> mark remaining open/contradicted criteria as solution-assisted and close.
-  if (input.mode === "REVEAL") {
+  // 2. REVEAL mode OR explicit give-up ("idk", "show me") -> mark remaining criteria solution-assisted and close immediately.
+  if (input.mode === "REVEAL" || (input.mode === "CHECK" && input.speechAct === "give_up")) {
     const firstUnmet =
       nextCriteria.find((c) => c.status !== "met") ?? nextCriteria[0]!;
     for (const c of nextCriteria) {
@@ -711,8 +721,12 @@ export function decideAttemptTurn(input: DecideTurnInput): ServerTurnDecision {
     };
   }
 
-  // 3. CLARIFY / HINT mode -> keep open, record any substantive help against the target criterion (not a miss).
-  if (input.mode === "CLARIFY" || input.mode === "HINT") {
+  // 3. CLARIFY / HINT mode OR setup/clarification question submitted via Cmd+Enter -> keep open, zero probe increment.
+  if (
+    input.mode === "CLARIFY" ||
+    input.mode === "HINT" ||
+    (input.mode === "CHECK" && input.speechAct === "clarification_question")
+  ) {
     const helpLevel: CriterionSupport =
       input.helpGiven ?? (input.mode === "HINT" ? "nudge" : "none");
     if (helpLevel !== "none") {
@@ -855,9 +869,14 @@ export function decideAttemptTurn(input: DecideTurnInput): ServerTurnDecision {
   const targetDef = critDefById.get(target.id)!;
   const targetReq = reqById.get(targetDef.requestId) ?? input.exercise.public.requests[0]!;
 
-  // Convergence guard: if this criterion has hit `maxProbes` probes without progress (or legacy closed=true without demonstrated),
-  // stop pulling teeth — issue `teach_then_close` and settle cleanly.
-  if (target.probesWithoutProgress >= maxProbes || (input.legacyClosed && !input.legacyDemonstrated)) {
+  // Convergence guard: cap follow-ups both per-criterion AND globally across the attempt
+  // (1 follow-up max on recall/explain/contrast; 2 global max on rebuild/use/synthesis).
+  const totalProbesWithoutProgress = nextCriteria.reduce((sum, c) => sum + c.probesWithoutProgress, 0);
+  if (
+    target.probesWithoutProgress >= maxProbes ||
+    totalProbesWithoutProgress >= maxProbes ||
+    (input.legacyClosed && !input.legacyDemonstrated)
+  ) {
     target.support = "solution";
     const nextState: AttemptState = {
       exerciseId: input.exercise.id,
@@ -925,13 +944,71 @@ export function decideAttemptTurn(input: DecideTurnInput): ServerTurnDecision {
 }
 
 /**
- * Extracts concise notation / style preferences from learner memory for the stable prefix
- * without dumping noisy biographical history or unrelated sitting context into the hot turn.
+ * Parses `learner.md` into heading-keyed sections (preserving full section text without mid-sentence truncation).
  */
-function compactNotationPreferences(learnerMemory: string | null | undefined): string {
+export function parseLearnerMemorySections(learnerMemory: string | null | undefined): Record<string, string> {
+  const raw = (learnerMemory ?? "").trim();
+  if (!raw) return {};
+  const sections: Record<string, string> = {};
+  let currentHeading = "_preamble";
+  const buf: string[] = [];
+  const flush = () => {
+    const text = buf.join("\n").trim();
+    if (text) sections[currentHeading] = text;
+    buf.length = 0;
+  };
+  for (const line of raw.split(/\r?\n/)) {
+    const m = line.match(/^##\s+(.+?)\s*$/);
+    if (m) {
+      flush();
+      currentHeading = m[1]!.toLowerCase();
+    } else {
+      buf.push(line);
+    }
+  }
+  flush();
+  return sections;
+}
+
+/**
+ * Extracts ONLY `## Notation & Explanation Style` (untruncated!) from `learner.md` for hot drill turns,
+ * avoiding raw character slicing and keeping biographical arcs / habit watchouts out of the grading context.
+ */
+export function compactNotationPreferences(learnerMemory: string | null | undefined): string {
   const raw = (learnerMemory ?? "").trim();
   if (!raw) return "";
-  return raw.length > 520 ? `${raw.slice(0, 520).trimEnd()}…` : raw;
+  const sections = parseLearnerMemorySections(raw);
+  const styleKey = Object.keys(sections).find((k) => k.includes("notation") || k.includes("style"));
+  if (styleKey && sections[styleKey]) {
+    return `## Notation & Explanation Style\n${sections[styleKey]!}`;
+  }
+  // Fallback for unstructured custom learner notes (no `## ` headings): keep a generous untruncated cap.
+  if (Object.keys(sections).length === 1 && sections._preamble) {
+    return raw.length > 600 ? `${raw.slice(0, 600).trimEnd()}…` : raw;
+  }
+  return "";
+}
+
+/**
+ * Extracts `## Background & Active Arcs` + `## Notation & Explanation Style` for prompt generation,
+ * intentionally omitting `## Cross-Cutting Habits` so habit watchouts never bloat prompt rubrics.
+ */
+export function promptGenerationLearnerContext(learnerMemory: string | null | undefined): string {
+  const raw = (learnerMemory ?? "").trim();
+  if (!raw) return "";
+  const sections = parseLearnerMemorySections(raw);
+  const parts: string[] = [];
+  const bgKey = Object.keys(sections).find(
+    (k) => k.includes("background") || k.includes("baseline") || k.includes("horizon") || k.includes("arc"),
+  );
+  if (bgKey && sections[bgKey]) parts.push(`## Baseline & Background\n${sections[bgKey]!}`);
+  const styleKey = Object.keys(sections).find((k) => k.includes("notation") || k.includes("style"));
+  if (styleKey && sections[styleKey]) parts.push(`## Notation & Explanation Style\n${sections[styleKey]!}`);
+  if (parts.length > 0) return parts.join("\n\n");
+  if (Object.keys(sections).length === 1 && sections._preamble) {
+    return raw.length > 800 ? `${raw.slice(0, 800).trimEnd()}…` : raw;
+  }
+  return "";
 }
 
 export interface CanonicalTurnPacket {

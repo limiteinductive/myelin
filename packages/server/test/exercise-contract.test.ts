@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import {
   buildCanonicalTurnPacket,
   chooseDeliverable,
+  compactNotationPreferences,
   createApp,
   createExternalTurnLease,
   decideAttemptTurn,
@@ -15,7 +16,9 @@ import {
   hasCompoundQuestionDemand,
   initAttemptState,
   MyelinToolRegistry,
+  parseLearnerMemorySections,
   parseStoredExerciseV2,
+  promptGenerationLearnerContext,
   Registry,
   renderExercisePrompt,
   Stores,
@@ -1042,6 +1045,254 @@ describe("ExerciseV2 contract & server-owned turn decision engine (Slices 1-3)",
     expect(checkJson.grade).toBe("good");
     expect(store.getAttempt(attId)?.attempt_state?.criteria[0]?.id).toBe("accessibility");
     expect(store.getAttempt(attId)?.attempt_state?.criteria[0]?.status).toBe("met");
+
+    stores.close();
+    reg.close();
+  });
+
+  it("enforces Carbon Phase 1 probe caps, speechAct routing, section-aware learner memory, 0ms REVEAL, and SQLite prompt cache", async () => {
+    // 1. Tighter probe cap: explain/recall cap at 1 follow-up; rebuild caps globally at 2 probes without progress
+    const explainEx: ExerciseV2 = {
+      version: 2,
+      id: "ex_explain_cap",
+      depth: "explain",
+      modality: "direct",
+      unitIds: ["u_cap"],
+      public: {
+        setup: "ATAC-seq shows a tall peak at Region A.",
+        requests: [{ id: "main", text: "What physical property does ATAC-seq measure?", deliverable: "causal_explanation" }],
+        starter: null,
+      },
+      required: [{ id: "acc", requestId: "main", unitId: "u_cap", accepts: "Chromatin accessibility (open DNA)." }],
+    };
+    const e0 = initAttemptState(explainEx, 0);
+    const e1 = decideAttemptTurn({
+      mode: "CHECK",
+      exercise: explainEx,
+      prevState: e0,
+      turnId: "et1",
+      learnerText: "gene expression",
+      observations: [{ criterion_id: "acc", judgment: "contradicted" }],
+    });
+    expect(e1.closed).toBe(false);
+    expect(e1.directive.kind).toBe("ask_one");
+    const e2 = decideAttemptTurn({
+      mode: "CHECK",
+      exercise: explainEx,
+      prevState: { ...e1.nextState, lastQuestion: { turnId: "et1", criterionId: "acc", text: "What physical DNA state lets Tn5 cut?" } },
+      turnId: "et2",
+      learnerText: "methylation",
+      observations: [{ criterion_id: "acc", judgment: "contradicted" }],
+    });
+    expect(e2.closed).toBe(true);
+    expect(e2.directive.kind).toBe("teach_then_close");
+    expect(e2.derivedGrade).toBe("again");
+
+    // 2. Semantic speechAct routing: clarification_question keeps open without incrementing probe count; give_up closes immediately
+    const eClar = decideAttemptTurn({
+      mode: "CHECK",
+      exercise: explainEx,
+      prevState: e0,
+      turnId: "et_clar",
+      learnerText: "wasn't this my first argument?",
+      speechAct: "clarification_question",
+      observations: [],
+    });
+    expect(eClar.closed).toBe(false);
+    expect(eClar.directive.kind).toBe("clarify_keep_open");
+    expect(eClar.nextState.criteria[0]?.probesWithoutProgress).toBe(0);
+    expect(eClar.nextState.criteria[0]?.support).toBe("none");
+
+    const eGiveUp = decideAttemptTurn({
+      mode: "CHECK",
+      exercise: explainEx,
+      prevState: e0,
+      turnId: "et_giveup",
+      learnerText: "idk just show me",
+      speechAct: "give_up",
+      observations: [],
+    });
+    expect(eGiveUp.closed).toBe(true);
+    expect(eGiveUp.directive.kind).toBe("teach_then_close");
+    expect(eGiveUp.derivedGrade).toBe("again");
+
+    // Global probe cap on 2-criterion rebuild exercise
+    const rebuildEx = makeLayerNormExercise("u_ln_cap");
+    const r0 = initAttemptState(rebuildEx, 0);
+    const r1 = decideAttemptTurn({
+      mode: "CHECK",
+      exercise: rebuildEx,
+      prevState: r0,
+      turnId: "rt1",
+      learnerText: "guess 1",
+      observations: [{ criterion_id: "dependency", judgment: "open" }, { criterion_id: "scope", judgment: "open" }],
+    });
+    expect(r1.closed).toBe(false);
+    const r2 = decideAttemptTurn({
+      mode: "CHECK",
+      exercise: rebuildEx,
+      prevState: { ...r1.nextState, lastQuestion: { turnId: "rt1", criterionId: "dependency", text: "Q1?" } },
+      turnId: "rt2",
+      learnerText: "guess 2",
+      observations: [{ criterion_id: "dependency", judgment: "contradicted" }],
+    });
+    expect(r2.closed).toBe(false);
+    const r3 = decideAttemptTurn({
+      mode: "CHECK",
+      exercise: rebuildEx,
+      prevState: { ...r2.nextState, lastQuestion: { turnId: "rt2", criterionId: "dependency", text: "Q2?" } },
+      turnId: "rt3",
+      learnerText: "still guessing",
+      observations: [{ criterion_id: "scope", judgment: "contradicted" }],
+    });
+    expect(r3.closed).toBe(true);
+    expect(r3.directive.kind).toBe("teach_then_close");
+
+    // 3. Section-aware learner.md parsing preserves full Notation past 520 chars & omits Cross-Cutting Habits from prompt generation
+    const longBg = "B".repeat(600);
+    const learnerMd = [
+      "## Background & Pace",
+      longBg,
+      "",
+      "## Cross-Cutting Habits",
+      "- Terse first passes: always prompt upfront for complete expressions.",
+      "",
+      "## Notation & Explanation Style",
+      "- Uses PyTorch tensor notation with einops.",
+      "- Prefers compact index-free derivations.",
+    ].join("\n");
+    const sections = parseLearnerMemorySections(learnerMd);
+    expect(sections["background & pace"]).toContain("BBBB");
+    expect(sections["cross-cutting habits"]).toContain("Terse first passes");
+    expect(sections["notation & explanation style"]).toContain("einops");
+    expect(compactNotationPreferences(learnerMd)).toContain("einops");
+    expect(compactNotationPreferences(learnerMd)).not.toContain("Terse first passes");
+    const promptCtx = promptGenerationLearnerContext(learnerMd);
+    expect(promptCtx).toContain("einops");
+    expect(promptCtx).not.toContain("Terse first passes");
+
+    // 4. 0ms REVEAL fast-path: skips tools completely on OpenRouter and closes immediately as again
+    const revealBodies: Record<string, unknown>[] = [];
+    const revealJudge = new FastJudge({
+      apiKey: "test-key",
+      fetchFn: async (_url, init) => {
+        const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+        revealBodies.push(body);
+        return new Response(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  content: JSON.stringify({
+                    ok: false,
+                    message: "ATAC-seq measures chromatin accessibility—open DNA where Tn5 transposase can insert.",
+                    grade: "again",
+                  }),
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      },
+    });
+    const revealVerdict = await revealJudge.check({
+      prompt: renderExercisePrompt(explainEx),
+      exercise: explainEx,
+      attemptState: e0,
+      turnId: "t_rev",
+      unitId: "u_cap",
+      unitText: "ATAC-seq measures chromatin accessibility.",
+      unitKind: "mechanism",
+      depth: "explain",
+      attempt: "Show answer.",
+      latencyMs: null,
+      hintsUsed: 0,
+      showPivot: true,
+    });
+    expect(revealVerdict.ok).toBe(true);
+    expect(revealVerdict.grade).toBe("again");
+    expect(revealVerdict.decision?.directive.kind).toBe("teach_then_close");
+    expect(revealBodies).toHaveLength(1);
+    expect(revealBodies[0]?.tools).toBeUndefined();
+
+    // 5. Per-user SQLite drill_exercises cache persists across FastJudge restart & invalidates on supersede
+    const dir = tempDir();
+    const reg = new Registry(dir);
+    const stores = new Stores(dir);
+    const userA = reg.createUser("alice");
+    const userB = reg.createUser("bob");
+    const unit = {
+      id: "u_sql_cache",
+      text: "LayerNorm normalizes across the feature dimension per token.",
+      kind: "mechanism",
+      topic: "Transformers",
+    };
+
+    let genCalls = 0;
+    const judge1 = new FastJudge({
+      apiKey: "test-key",
+      fetchFn: async () => {
+        genCalls += 1;
+        return new Response(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  content: JSON.stringify({
+                    setup: "A transformer block receives activations $x \\in \\mathbb{R}^{B \\times T \\times D}$.",
+                    requests: [
+                      {
+                        id: "main",
+                        text: "Why does LayerNorm avoid batch-size dependence on these activations?",
+                        deliverable: "causal_explanation",
+                      },
+                    ],
+                    required: [
+                      {
+                        id: "feature_axis",
+                        requestId: "main",
+                        unitId: unit.id,
+                        accepts: "Normalizes over the feature dimension D independently per token so statistics do not depend on batch size.",
+                      },
+                    ],
+                    starter: null,
+                  }),
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      },
+    });
+    // Wire SQLite cache via createApp (no prompts.json!)
+    createApp({ registry: reg, stores, judge: judge1 });
+    const generated = await judge1.promptEntryFor(unit, [], "explain", { userId: userA.id });
+    expect(genCalls).toBe(1);
+    expect(generated.exercise?.required[0]?.id).toBe("feature_axis");
+
+    // Restart with a fresh FastJudge + createApp -> SQLite cache hit for userA, miss for userB
+    let restartCalls = 0;
+    const judge2 = new FastJudge({
+      apiKey: "test-key",
+      fetchFn: async () => {
+        restartCalls += 1;
+        return new Response("unexpected", { status: 500 });
+      },
+    });
+    createApp({ registry: reg, stores, judge: judge2 });
+    const reloadedA = judge2.peekPromptEntry(unit, "explain", [], 0, "direct", [], userA.id);
+    const reloadedB = judge2.peekPromptEntry(unit, "explain", [], 0, "direct", [], userB.id);
+    expect(reloadedA?.exercise).toEqual(generated.exercise);
+    expect(reloadedB).toBeNull();
+    expect(restartCalls).toBe(0);
+
+    // Superseding cached prompts for the unit invalidates on next restart
+    stores.get(userA.id).supersedeCachedPromptsForUnit(unit.id);
+    const judge3 = new FastJudge({ apiKey: "test-key" });
+    createApp({ registry: reg, stores, judge: judge3 });
+    expect(judge3.peekPromptEntry(unit, "explain", [], 0, "direct", [], userA.id)).toBeNull();
 
     stores.close();
     reg.close();

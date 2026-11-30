@@ -1146,7 +1146,7 @@ describe("v2 drill and map API", () => {
         body: JSON.stringify({
           attempt_id: attemptId,
           unit_id,
-          depth: "recall",
+          depth: "rebuild",
           prompt: "Derive RMSNorm backward in O(D).",
           attempt: "1/r + mean(g*x)*x/r",
           latency_ms: 12_000,
@@ -1164,7 +1164,7 @@ describe("v2 drill and map API", () => {
         body: JSON.stringify({
           attempt_id: attemptId,
           unit_id,
-          depth: "recall",
+          depth: "rebuild",
           prompt: "Derive RMSNorm backward in O(D).",
           attempt: "1/r + mean(g*x)*x/r",
           feedback: t1.message,
@@ -1185,7 +1185,7 @@ describe("v2 drill and map API", () => {
         body: JSON.stringify({
           attempt_id: attemptId,
           unit_id,
-          depth: "recall",
+          depth: "rebuild",
           prompt: "Derive RMSNorm backward in O(D).",
           attempt: "1/r + mean(g*x)*x/r",
           feedback: t1.message,
@@ -1561,7 +1561,7 @@ describe("v2 drill and map API", () => {
     const recentAttempts = vi.spyOn(store, "listRecentAttempts");
 
     // 2. Cached production prompt serves immediately in /api/drill/next without blocking synchronously on a cold MCQ!
-    await judge.promptEntryFor(lnUnit, [], "recall", { variant: 0, modality: "contrast" });
+    await judge.promptEntryFor(lnUnit, [], "recall", { userId: user.id, variant: 0, modality: "contrast" });
     const nextRes = await app.request(
       `/api/drill/next?unit_id=${uLn}&sitting_id=${uuidv7()}&sitting_size=8`,
       { headers: authed() },

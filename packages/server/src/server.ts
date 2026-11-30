@@ -36,7 +36,7 @@ export async function startServer({ port = 4317, host = "127.0.0.1", dataDir, we
   const agentSessions = new AgentSessionManager();
   const mcpServer = new InternalMcpServer(toolRegistry, agentSessions);
   await mcpServer.start();
-  const judge = new FastJudge({ cachePath: join(dataDir, "prompts.json"), perf, mcpServer, toolRegistry });
+  const judge = new FastJudge({ perf, mcpServer, toolRegistry });
   console.log(`[myelin] models: ${judge.formatModelRouting()}`);
   const app = createApp({ registry, stores, webRoot, rwkv, judge, perf, dataDir, toolRegistry });
   const { server, address } = await new Promise<{ server: Server; address: { port: number } }>((resolve, reject) => {

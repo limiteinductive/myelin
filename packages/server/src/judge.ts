@@ -26,12 +26,14 @@ import {
   exerciseCardinalityLimits,
   normalizeAttemptState,
   parseStoredExerciseV2,
+  promptGenerationLearnerContext,
   renderExercisePrompt,
   summarizeExerciseCrux,
   synthesizeLegacyExerciseV2,
   validateExerciseV2,
   type AttemptState,
   type ExerciseV2,
+  type LearnerSpeechAct,
   type ServerTurnDecision,
   type TurnCriterionObservation,
 } from "./learning/exercise-contract.js";
@@ -370,6 +372,8 @@ export interface PlannedBriefingCrux {
 }
 
 export interface PromptContextOptions {
+  /** Optional learner userId for per-user SQLite exercise caching. */
+  userId?: string | undefined;
   variant?: number | undefined;
   priorPrompts?: string[] | undefined;
   delayedTransfer?: boolean | undefined;
@@ -378,6 +382,17 @@ export interface PromptContextOptions {
   situationalContext?: string | undefined;
   modality?: RepModality | undefined;
   bundledUnits?: { id: string; text: string; kind: string }[] | undefined;
+}
+
+export interface PromptCacheStore {
+  get(userId: string, cacheKey: string): PromptCacheEntry | null;
+  set(
+    userId: string,
+    cacheKey: string,
+    meta: { unitId: string; depth: Depth; modality: RepModality },
+    entry: PromptCacheEntry,
+  ): void;
+  supersedeUnit?(userId: string, unitId: string): void;
 }
 
 export interface PlannedFrontier {
@@ -444,8 +459,10 @@ export interface JudgeOptions {
   agyTransport?: "acp" | "stream-json" | undefined;
   /** Optional local directories exposed read-only to the interactive coach (also via MYELIN_RESOURCE_DIRS). */
   resourceDirs?: string[] | undefined;
-  /** Optional JSON file path to persist generated prompts across restarts. */
+  /** Optional JSON file path to persist generated prompts across restarts (standalone/test fallback). */
   cachePath?: string | undefined;
+  /** Optional per-user SQLite exercise cache store (preferred over global prompts.json). */
+  promptCacheStore?: PromptCacheStore | undefined;
   /** Optional passive latency logger (`perf.jsonl`). */
   perf?: PerfLog | undefined;
   /** Optional internal loopback MyelinMcp server attached to ACP sessions. */
@@ -1157,7 +1174,8 @@ Read the mode on <attempt_state mode="CLARIFY | CHECK | HINT | REVEAL | POST_REP
   - Repeated impasse on the same step or explicit request for the full derivation -> walk through the complete derivation clearly from start to finish (help_given="solution").
 
 - Mode CHECK:
-  Evaluate strictly against <private_criteria> for the public <request>—never require unasked clauses or secondary examples, and accept shorthand, typos, casual trailing "?", or any valid mathematical/code equivalent.
+  Evaluate strictly against <private_criteria> for the public <request>—never require unasked clauses or secondary examples. Active recall answers are terse expert shorthand, not textbook definitions: if the learner names the load-bearing causal mechanism or invariant (e.g. "physical openness", "sum over broadcast axis"), mark judgment="met".
+  - Classify "speech_act": "attempt" (normal answer), "clarification_question" (asking about setup/notation without answering -> zero penalty), or "give_up" (explicit "idk" / "show me" -> teach and close immediately).
   - Report per-criterion "observations" using exact criterion_id values from <exercise_contract> ("met"|"contradicted"|"open", with short verbatim quote from <learner_input>; set equivalent_proof=true when a valid alternative proof/counterexample settles the entire linked request).
   - If the served prompt itself is ambiguous/defective and prevents fair grading, set "ambiguous_request" to a short reason.
   - If the learner is actually asking a setup question or checking one intermediate sub-step, answer it cleanly and keep closed=false, demonstrated=false (with honest help_given).
@@ -1175,7 +1193,7 @@ Contracts:
 - annotations: optional 0-2 pins with quote copied verbatim from the learner's latest turn (kind="slip"|"question"|"move"). Do not repeat annotation notes inside message.
 - Most turns need ZERO tool calls because the exercise and recent exchange are already loaded. Call Myelin's read-only memory tools (search_memory, get_unit_graph, read_thread, get_learning_snapshot) ONLY when the learner explicitly references earlier work, another concept, or a past thread not already shown. Never emit prose before a tool call.
 - Return ONLY valid JSON with "message" FIRST so prose streams cleanly:
-{"message": string, "closed": boolean, "demonstrated": boolean, "observations": [{"criterion_id": string, "judgment": "met"|"contradicted"|"open", "quote": string|null, "equivalent_proof": boolean|null}], "ambiguous_request": string|null, "help_given": "none"|"nudge"|"step"|"solution", "quality": "fluent"|"solid"|"hesitant"|null, "annotations": [{"quote": string, "note": string, "kind": "slip"|"question"|"move"}], "habit_observed": string|null, "rep_fix": {"reworded_unit": string|null, "improved_prompt": string|null, "recommended_grade": "again"|"hard"|"good"|"easy"|null}|null}`;
+{"message": string, "speech_act": "attempt"|"clarification_question"|"give_up", "closed": boolean, "demonstrated": boolean, "observations": [{"criterion_id": string, "judgment": "met"|"contradicted"|"open", "quote": string|null, "equivalent_proof": boolean|null}], "ambiguous_request": string|null, "help_given": "none"|"nudge"|"step"|"solution", "quality": "fluent"|"solid"|"hesitant"|null, "annotations": [{"quote": string, "note": string, "kind": "slip"|"question"|"move"}], "habit_observed": string|null, "rep_fix": {"reworded_unit": string|null, "improved_prompt": string|null, "recommended_grade": "again"|"hard"|"good"|"easy"|null}|null}`;
 
 const EXPLORE_HOT_SYSTEM = `You are the learner's peer-level research and learning partner in Myelin.
 Ground your explanations, notation, and abstractions in the Learner Profile and Recent Context provided.
@@ -1189,13 +1207,15 @@ You are given an <exercise_contract> (the exact public request/deliverable shown
 
 Core Rule — Model Interprets, Server Decides:
 - Grade STRICTLY against what the public <request> actually asked and its <private_criteria>. Never invent unasked deliverables (e.g., do NOT demand a full symbolic derivation when the public request asked for a causal explanation).
+- Active recall answers are terse expert shorthand, not textbook definitions: if the learner names the load-bearing causal mechanism or invariant (e.g., "physical openness", "sum over broadcast axis"), mark judgment="met". Never hold a criterion open to elicit restatements of the setup or secondary examples.
 - Resolve short conversational replies ("they all move", "both", "yes") against <last_question> first.
 - Preserve already-met criteria; only evaluate what is newly demonstrated or contradicted in <learner_input>.
 
 Modes (on <attempt_state mode="...">):
 - Mode CHECK:
   1. Call record_turn_assessment ONCE BEFORE writing prose:
-     - Report criterion observations [{ criterion_id, judgment: "met"|"contradicted"|"open", quote }] using exact IDs from <exercise_contract> and short verbatim quotes from <learner_input>.
+     - Set speech_act: "attempt" (normal answer), "clarification_question" (asking about setup/notation without answering -> zero penalty, keep open), or "give_up" (explicit "idk" / "blanking, show me" -> teach and close immediately).
+     - For attempts, report criterion observations [{ criterion_id, judgment: "met"|"contradicted"|"open", quote }] using exact IDs from <exercise_contract> and short verbatim quotes from <learner_input>.
      - Accept rough shorthand, typos, and mathematically equivalent arguments (set equivalent_proof=true if a valid alternative proof/counterexample settles the public request directly).
      - If the served prompt itself is ambiguous/defective and prevents fair grading, set ambiguous_request="<short reason>".
      - Optionally attach 0-2 verbatim quote pins via annotations (kind="slip"|"question"|"move").
@@ -1203,11 +1223,12 @@ Modes (on <attempt_state mode="...">):
      - directive="confirm": confirm the key move in <=2 crisp sentences. Do not ask another question.
      - directive="ask_one": pinpoint the gap on THAT ONE target criterion in 1-2 short sentences and ask ONE atomic question. Never stack two questions; never give away the answer.
      - directive="teach_then_close": explain the target criterion cleanly in 2-4 sentences so it clicks and close the rep.
+     - directive="clarify_keep_open": answer the setup/notation question directly without giving away the answer, keeping the rep open.
      - directive="settle_unscored": briefly acknowledge the prompt ambiguity without penalizing the learner.
 - Mode CLARIFY / HINT:
   Call record_turn_assessment ONCE with help_given="none" (notation/setup) or "nudge"|"step" (substantive hint), then answer cleanly while keeping the rep open.
 - Mode REVEAL:
-  Call record_turn_assessment ONCE (server returns teach_then_close), then explain the crux cleanly in 2-4 sentences so it clicks.
+  The server has ALREADY settled this rep as teach_then_close — do NOT call record_turn_assessment or any tool. Explain the target criterion cleanly in 2-4 crisp Markdown sentences so it clicks.
 - Mode POST_REP:
   The rep is already settled (do NOT call record_turn_assessment). Discuss follow-up questions, derivations, or edge cases naturally as a peer. If the learner flags a flawed prompt, awkward wording, or unfair grade, acknowledge candidly and call adjust_rep.
 
@@ -1262,6 +1283,7 @@ export class FastJudge {
   private readonly sidecarWorker: AgyJudgeWorker | null;
   private readonly tidyWorker: AgyJudgeWorker | null;
   private readonly cachePath: string | undefined;
+  private promptCacheStore: PromptCacheStore | undefined;
   private readonly perf: PerfLog | undefined;
   private readonly mcpServer: InternalMcpServer | undefined;
   private readonly toolRegistry: MyelinToolRegistry | undefined;
@@ -1334,11 +1356,50 @@ export class FastJudge {
     }
 
     this.cachePath = opts.cachePath;
+    this.promptCacheStore = opts.promptCacheStore;
     this.perf = opts.perf;
     this.mcpServer = opts.mcpServer;
     this.toolRegistry = opts.toolRegistry ?? opts.mcpServer?.registry;
     this.fetchFn = opts.fetchFn ?? fetch;
     this.loadPromptCache();
+  }
+
+  /** Attaches a per-user SQLite exercise cache store (preferred over global prompts.json). */
+  setPromptCacheStore(store: PromptCacheStore): void {
+    this.promptCacheStore = store;
+  }
+
+  private scopedCacheKey(key: string, userId?: string): string {
+    return userId ? `${userId}::${key}` : key;
+  }
+
+  private cacheLookup(key: string, userId?: string): PromptCacheEntry | undefined {
+    const memKey = this.scopedCacheKey(key, userId);
+    const inMem = this.promptCache.get(memKey);
+    if (inMem) return inMem;
+    if (userId && this.promptCacheStore) {
+      const fromDb = this.promptCacheStore.get(userId, key);
+      if (fromDb) {
+        this.promptCache.set(memKey, fromDb);
+        return fromDb;
+      }
+    }
+    return undefined;
+  }
+
+  private cacheStore(
+    key: string,
+    meta: { unitId: string; depth: Depth; modality: RepModality },
+    entry: PromptCacheEntry,
+    userId?: string,
+  ): void {
+    const memKey = this.scopedCacheKey(key, userId);
+    this.promptCache.set(memKey, entry);
+    if (userId && this.promptCacheStore) {
+      this.promptCacheStore.set(userId, key, meta, entry);
+    } else {
+      this.savePromptCache();
+    }
   }
 
   /** Advances the durable ACP session cursor AFTER application DB commit succeeds. */
@@ -1927,6 +1988,7 @@ export class FastJudge {
     systemPrompt: string;
     userContent: unknown;
     agentContext: JudgeAgentContext;
+    disableTools?: boolean | undefined;
     signal?: AbortSignal | undefined;
     onText?: ((partialMessage: string) => void) | undefined;
     onStatus?: ((label: string | null) => void) | undefined;
@@ -1943,7 +2005,7 @@ export class FastJudge {
       profile: params.agentContext.profile,
       grants: defaultGrantsForProfile(params.agentContext.profile),
     };
-    const tools = registry.openRouterToolsForPrincipal(principal);
+    const tools = params.disableTools ? [] : registry.openRouterToolsForPrincipal(principal);
     const lease = {
       ...createExternalTurnLease(principal, Date.now(), params.signal),
       ...(params.agentContext.turnId ? { turnId: params.agentContext.turnId } : {}),
@@ -2213,6 +2275,19 @@ Call record_turn_assessment ONCE right now for mode="${params.agentContext.mode}
     this.activeForegroundCalls++;
     try {
       if (this.canUseRawMarkdownMode(input.agentContext, Boolean(this.drillWorker))) {
+        // 0ms REVEAL fast-path: pre-decide teach_then_close in TypeScript and stream directly with zero tool round-trip.
+        const precomputedRevealDecision =
+          turnMode === "REVEAL"
+            ? decideAttemptTurn({
+                mode: "REVEAL",
+                exercise: exerciseV2,
+                prevState: currentAttemptState,
+                turnId,
+                learnerText: attemptBody,
+                latencyMs: input.latencyMs,
+                clientHints: input.hintsUsed,
+              })
+            : null;
         const ctxWithText: JudgeAgentContext = {
           ...input.agentContext!,
           learnerText: input.attempt,
@@ -2250,6 +2325,7 @@ Call record_turn_assessment ONCE right now for mode="${params.agentContext.mode}
             systemPrompt: UNIFIED_ATTEMPT_COACH_MD_SYSTEM,
             userContent,
             agentContext: ctxWithText,
+            disableTools: turnMode === "REVEAL",
             signal,
             onText,
             onStatus: callbacks?.onStatus,
@@ -2265,7 +2341,9 @@ Call record_turn_assessment ONCE right now for mode="${params.agentContext.mode}
 
         let plan = mdOut.stagedPlan;
         const msg = mdOut.message.trim();
-        if (msg && !plan.assessment && !signal?.aborted) {
+        if (precomputedRevealDecision) {
+          plan = { ...plan, decision: precomputedRevealDecision };
+        } else if (msg && !plan.assessment && !signal?.aborted) {
           const repaired = await this.repairMissingAssessment({
             isAgyRole: Boolean(this.drillWorker),
             fallbackWorker: this.drillWorker,
@@ -2385,6 +2463,7 @@ Call record_turn_assessment ONCE right now for mode="${params.agentContext.mode}
         });
       }
       const parsed = parseJudgeJson<{
+        speech_act?: LearnerSpeechAct;
         closed?: boolean;
         demonstrated?: boolean;
         observations?: unknown;
@@ -2436,6 +2515,10 @@ Call record_turn_assessment ONCE right now for mode="${params.agentContext.mode}
       const missingPrereqs = this.parsePrereqs(parsed.missing_prereqs);
       const annotations = this.parseAnnotations(parsed.annotations, input.attempt);
       const observations = parseJsonCriterionObservations(parsed.observations);
+      const speechAct: LearnerSpeechAct | undefined =
+        parsed.speech_act === "attempt" || parsed.speech_act === "clarification_question" || parsed.speech_act === "give_up"
+          ? parsed.speech_act
+          : undefined;
       const ambiguousRequest =
         typeof parsed.ambiguous_request === "string" && parsed.ambiguous_request.trim()
           ? parsed.ambiguous_request.trim()
@@ -2446,6 +2529,7 @@ Call record_turn_assessment ONCE right now for mode="${params.agentContext.mode}
         prevState: currentAttemptState,
         turnId,
         learnerText: input.attempt,
+        ...(speechAct ? { speechAct } : {}),
         ...(observations.length > 0 ? { observations } : {}),
         ...(ambiguousRequest ? { ambiguousRequest } : {}),
         legacyClosed: finalOk,
@@ -2631,6 +2715,18 @@ Call record_turn_assessment ONCE right now for mode="${params.agentContext.mode}
     this.activeForegroundCalls++;
     try {
       if (this.canUseRawMarkdownMode(input.agentContext, Boolean(this.drillWorker))) {
+        const precomputedRevealDecision =
+          turnMode === "REVEAL"
+            ? decideAttemptTurn({
+                mode: "REVEAL",
+                exercise: exerciseV2,
+                prevState: currentAttemptState,
+                turnId,
+                learnerText: replyBody,
+                latencyMs: input.latencyMs,
+                clientHints: input.hintsUsed,
+              })
+            : null;
         const ctxWithText: JudgeAgentContext = {
           ...input.agentContext!,
           learnerText: input.reply,
@@ -2667,6 +2763,7 @@ Call record_turn_assessment ONCE right now for mode="${params.agentContext.mode}
             systemPrompt: UNIFIED_ATTEMPT_COACH_MD_SYSTEM,
             userContent,
             agentContext: ctxWithText,
+            disableTools: turnMode === "REVEAL",
             signal,
             onText,
             onStatus: callbacks?.onStatus,
@@ -2682,7 +2779,9 @@ Call record_turn_assessment ONCE right now for mode="${params.agentContext.mode}
 
         let plan = mdOut.stagedPlan;
         const msg = mdOut.message.trim();
-        if (msg && !plan.assessment && !signal?.aborted) {
+        if (precomputedRevealDecision) {
+          plan = { ...plan, decision: precomputedRevealDecision };
+        } else if (msg && !plan.assessment && !signal?.aborted) {
           const repaired = await this.repairMissingAssessment({
             isAgyRole: Boolean(this.drillWorker),
             fallbackWorker: this.drillWorker,
@@ -2799,6 +2898,7 @@ Call record_turn_assessment ONCE right now for mode="${params.agentContext.mode}
         });
       }
       const parsed = parseJudgeJson<{
+        speech_act?: LearnerSpeechAct;
         closed?: boolean;
         demonstrated?: boolean;
         observations?: unknown;
@@ -2841,6 +2941,10 @@ Call record_turn_assessment ONCE right now for mode="${params.agentContext.mode}
           : "again";
         const annotations = this.parseAnnotations(parsed.annotations, input.reply);
         const observations = parseJsonCriterionObservations(parsed.observations);
+        const speechAct: LearnerSpeechAct | undefined =
+          parsed.speech_act === "attempt" || parsed.speech_act === "clarification_question" || parsed.speech_act === "give_up"
+            ? parsed.speech_act
+            : undefined;
         const ambiguousRequest =
           typeof parsed.ambiguous_request === "string" && parsed.ambiguous_request.trim()
             ? parsed.ambiguous_request.trim()
@@ -2851,6 +2955,7 @@ Call record_turn_assessment ONCE right now for mode="${params.agentContext.mode}
           prevState: currentAttemptState,
           turnId,
           learnerText: input.reply,
+          ...(speechAct ? { speechAct } : {}),
           ...(observations.length > 0 ? { observations } : {}),
           ...(ambiguousRequest ? { ambiguousRequest } : {}),
           legacyClosed: finalOk,
@@ -4085,11 +4190,12 @@ STRICT RULES:
     variant: number,
     prompt: string,
     crux?: string,
+    userId?: string,
   ): void {
     const clean = prompt.trim();
     if (!clean) return;
     const key = this.promptKey(unit, depth, restsOn, variant);
-    const prev = this.promptCache.get(key);
+    const prev = this.cacheLookup(key, userId);
     const samePrompt = prev?.prompt.trim() === clean;
     const resolvedCrux = crux?.trim() || (samePrompt ? prev?.crux : undefined);
     const resolvedModality = prev?.modality ?? "direct";
@@ -4107,14 +4213,21 @@ STRICT RULES:
             expectedCrux: resolvedCrux ?? null,
             starter: samePrompt ? (prev?.starter ?? null) : null,
           });
-    this.promptCache.set(key, {
-      prompt: clean,
-      crux: summarizeExerciseCrux(v2),
-      modality: resolvedModality,
-      ...(v2.public.starter ? { starter: v2.public.starter } : {}),
-      exercise: v2,
-    });
-    this.savePromptCache();
+    if (userId && this.promptCacheStore?.supersedeUnit && !samePrompt) {
+      this.promptCacheStore.supersedeUnit(userId, unit.id);
+    }
+    this.cacheStore(
+      key,
+      { unitId: unit.id, depth, modality: resolvedModality },
+      {
+        prompt: clean,
+        crux: summarizeExerciseCrux(v2),
+        modality: resolvedModality,
+        ...(v2.public.starter ? { starter: v2.public.starter } : {}),
+        exercise: v2,
+      },
+      userId,
+    );
   }
 
   /**
@@ -4135,11 +4248,12 @@ CORE PRINCIPLES:
 1. NEVER list individual units, paper constants, or specific derivative formulas (the Knowledge Map and per-unit dossiers already carry those!). Store ONLY durable, cross-topic patterns in exactly 3 compact sections:
    - ## Background & Active Arcs — domains they already hold cold + active multi-day learning arcs.
    - ## Notation & Explanation Style — explicit notation preferences (e.g. grad_x over dx) and explanation styles that click (e.g. step-by-step algebra before geometric shortcuts, shape traces, code vs prose).
-   - ## Cross-Cutting Habits — recurring cross-topic cognitive watchouts or thinking moves (NEVER one-off typos or single-card math slips).
+   - ## Cross-Cutting Habits — recurring cross-topic technical watchouts or thinking moves (NEVER one-off typos, NEVER blame terse active-recall answers, and NEVER write prompt-generation directives like "prompt upfront for complete expressions" or "require multi-part answers"!).
 2. GRADUATE RESOLVED PATTERNS: If an old watchout in Current memory is clearly mastered across reviews, REMOVE it and record it in "graduated".
-3. RESPECT HUMAN EDITS: If Current memory was edited by the learner (updated_by="learner"), preserve their explicit preferences unless superseded.
-4. STAY STRICTLY UNDER 200 WORDS. Prune aggressively.
-5. CONSERVATIVE MAP COMPACTION (when Active unit catalog is provided):
+3. QUARANTINE SCOPE: learner.md describes the learner's background, notation/explanation preferences, and recurring conceptual watchouts ONLY—never meta-instructions telling prompt generators to make questions longer, stricter, or multi-part.
+4. RESPECT HUMAN EDITS: If Current memory was edited by the learner (updated_by="learner"), preserve their explicit preferences unless superseded.
+5. STAY STRICTLY UNDER 200 WORDS. Prune aggressively.
+6. CONSERVATIVE MAP COMPACTION (when Active unit catalog is provided):
    - "merges" (max 3): ONLY merge genuine duplicates or near-identical restatements.
    - "retire_ids" (max 3): ONLY retire trivially mastered baseline vocabulary/facts with reviews >= 3 and P >= 90%.
    - "links" (max 6): Actively link unlinked (rests_on=[]) units to their direct prerequisite unit IDs in the catalog (no cycles).
@@ -4359,8 +4473,9 @@ Return ONLY valid JSON:
     variant = 0,
     modality: RepModality = "direct",
     bundledIds: readonly string[] = [],
+    userId?: string,
   ): PromptCacheEntry | null {
-    return this.promptCache.get(this.promptKey(unit, depth, restsOn, variant, modality, bundledIds)) ?? null;
+    return this.cacheLookup(this.promptKey(unit, depth, restsOn, variant, modality, bundledIds), userId) ?? null;
   }
 
   /** Returns a cached prompt synchronously if already warmed, or null. */
@@ -4371,13 +4486,15 @@ Return ONLY valid JSON:
     variant = 0,
     modality: RepModality = "direct",
     bundledIds: readonly string[] = [],
+    userId?: string,
   ): string | null {
-    return this.peekPromptEntry(unit, depth, restsOn, variant, modality, bundledIds)?.prompt ?? null;
+    return this.peekPromptEntry(unit, depth, restsOn, variant, modality, bundledIds, userId)?.prompt ?? null;
   }
 
   /** Prefetches uncached prompts in the background (runs up to 2 concurrent ACP sessions; yields to foreground misses). */
   warmPrompts(
     items: {
+      userId?: string;
       unit: { id: string; text: string; kind: string; topic?: string | null };
       restsOn: string[];
       depth: Depth;
@@ -4392,7 +4509,8 @@ Return ONLY valid JSON:
     const queue = items.filter((item) => {
       const bIds = (item.bundledUnits ?? []).map((b) => b.id);
       const key = this.promptKey(item.unit, item.depth, item.restsOn, item.variant ?? 0, item.modality ?? "direct", bIds);
-      return !this.promptCache.has(key) && !this.inflightPrompts.has(key);
+      const inflightKey = this.scopedCacheKey(key, item.userId);
+      return !this.cacheLookup(key, item.userId) && !this.inflightPrompts.has(inflightKey);
     });
     if (queue.length === 0) return;
     const concurrency = this.acpClient && !this.acpClient.isUnsupported ? Math.min(3, queue.length) : 1;
@@ -4403,13 +4521,15 @@ Return ONLY valid JSON:
         const item = queue[cursor++]!;
         const bIds = (item.bundledUnits ?? []).map((b) => b.id);
         const key = this.promptKey(item.unit, item.depth, item.restsOn, item.variant ?? 0, item.modality ?? "direct", bIds);
-        if (this.promptCache.has(key) || this.inflightPrompts.has(key)) continue;
+        const inflightKey = this.scopedCacheKey(key, item.userId);
+        if (this.cacheLookup(key, item.userId) || this.inflightPrompts.has(inflightKey)) continue;
         try {
           await this.promptFor(
             item.unit,
             item.restsOn,
             item.depth,
             {
+              userId: item.userId,
               variant: item.variant,
               priorPrompts: item.priorPrompts,
               delayedTransfer: item.delayedTransfer,
@@ -4442,14 +4562,15 @@ Return ONLY valid JSON:
     const bundled = opts.bundledUnits ?? [];
     const bundledIds = bundled.map((b) => b.id);
     const key = this.promptKey(unit, depth, restsOn, variant, modality, bundledIds);
-    const cached = this.promptCache.get(key);
+    const inflightKey = this.scopedCacheKey(key, opts.userId);
+    const cached = this.cacheLookup(key, opts.userId);
     if (cached) return cached;
-    const inflight = this.inflightPrompts.get(key);
+    const inflight = this.inflightPrompts.get(inflightKey);
     if (inflight && (background || !inflight.background)) return inflight.promise;
 
     if (!this.apiKey && !this.promptWorker) {
       const fallback: PromptCacheEntry = { prompt: defaultPrompt(unit.text, unit.kind, restsOn, depth), modality };
-      this.promptCache.set(key, fallback);
+      this.promptCache.set(inflightKey, fallback);
       return fallback;
     }
 
@@ -4526,7 +4647,7 @@ ${targetRule}
 - ${modalityGuide[modality]}
 - Return ONLY valid JSON: {"target_claim": string, "setup": string, "requests": [{"id": string, "text": string, "deliverable": "${targetDeliverable}"}], "required": [{"id": string, "requestId": string, "unitId": string, "accepts": string}], "starter": string|null}`;
     const prior = (opts.priorPrompts ?? []).filter(Boolean).slice(-3);
-    const mem = trimLearnerMemory(opts.learnerMemory);
+    const mem = promptGenerationLearnerContext(opts.learnerMemory);
     const REGISTER_ROTATION = [
       targetDeliverable === "derivation"
         ? "Representational register (v0 — Symbolic/Mechanistic): Ask explicitly for the mathematical/structural invariant or derivation step."
@@ -4699,7 +4820,7 @@ ${targetRule}
 
           if (v2) {
             if (background) {
-              const existing = this.promptCache.get(key);
+              const existing = this.cacheLookup(key, opts.userId);
               if (existing) return existing;
             }
             const promptText = renderExercisePrompt(v2);
@@ -4711,8 +4832,7 @@ ${targetRule}
               ...(v2.public.starter ? { starter: v2.public.starter } : {}),
               exercise: v2,
             };
-            this.promptCache.set(key, entry);
-            this.savePromptCache();
+            this.cacheStore(key, { unitId: unit.id, depth, modality }, entry, opts.userId);
             this.perf?.record(
               this.buildPerf(t0, "prompt", modelForCall, workerKind, true, {
                 background,
@@ -4739,13 +4859,13 @@ ${targetRule}
       // Never cache a transient fallback in promptCache so the next load retries cleanly.
       return { prompt: defaultPrompt(unit.text, unit.kind, restsOn, depth) };
     })().finally(() => {
-      if (this.inflightPrompts.get(key)?.promise === p) {
-        this.inflightPrompts.delete(key);
+      if (this.inflightPrompts.get(inflightKey)?.promise === p) {
+        this.inflightPrompts.delete(inflightKey);
       }
       if (!background) this.activeForegroundCalls = Math.max(0, this.activeForegroundCalls - 1);
     });
 
-    this.inflightPrompts.set(key, { promise: p, background });
+    this.inflightPrompts.set(inflightKey, { promise: p, background });
     if (!background && inflight?.background) {
       return Promise.race([p, inflight.promise]);
     }
@@ -4768,19 +4888,21 @@ ${targetRule}
     unit: { id: string; text: string },
     restsOn: string[],
     opts: {
+      userId?: string | undefined;
       variant?: number | undefined;
       role: "standalone" | "preliminary";
       pairedPrompt?: string | undefined;
     },
   ): PromptCacheEntry | null {
     const key = this.mcqCacheKey(unit, restsOn, opts.variant ?? 0, opts.role, opts.pairedPrompt);
-    const cached = this.promptCache.get(key);
+    const cached = this.cacheLookup(key, opts.userId);
     return cached?.mcq ? cached : null;
   }
 
   /** Prefetches verified MCQs in the background so one-tap MCQs don't stall on serial LLM calls. */
   warmMcqs(
     items: {
+      userId?: string;
       unit: { id: string; text: string; kind: string; topic?: string | null };
       restsOn: string[];
       variant?: number;
@@ -4792,7 +4914,8 @@ ${targetRule}
     if (!this.enabled || items.length === 0) return;
     const queue = items.filter((item) => {
       const key = this.mcqCacheKey(item.unit, item.restsOn, item.variant ?? 0, item.role, item.pairedProduction?.prompt);
-      return !this.promptCache.has(key) && !this.inflightPrompts.has(key);
+      const inflightKey = this.scopedCacheKey(key, item.userId);
+      return !this.cacheLookup(key, item.userId) && !this.inflightPrompts.has(inflightKey);
     });
     if (queue.length === 0) return;
     const run = async () => {
@@ -4800,6 +4923,7 @@ ${targetRule}
         if (this.activeForegroundCalls > 0) break;
         try {
           await this.generateMcqEntry(item.unit, item.restsOn, {
+            userId: item.userId,
             variant: item.variant,
             priorPrompts: item.priorPrompts,
             role: item.role,
@@ -4829,7 +4953,7 @@ ${targetRule}
     const variant = opts.variant ?? 0;
     const role = opts.role ?? "standalone";
     const key = this.mcqCacheKey(unit, restsOn, variant, role, opts.pairedProduction?.prompt);
-    const cached = this.promptCache.get(key);
+    const cached = this.cacheLookup(key, opts.userId);
     if (cached?.modality === "mcq" && cached.mcq) return cached;
     if (!this.enabled) return null;
 
@@ -4974,8 +5098,7 @@ Return ONLY valid JSON: {"chosen_id": string | "AMBIGUOUS", "reason": string}`;
         modality: "mcq",
         mcq: spec,
       };
-      this.promptCache.set(key, entry);
-      this.savePromptCache();
+      this.cacheStore(key, { unitId: unit.id, depth: "recall", modality: "mcq" }, entry, opts.userId);
       return entry;
     } catch (err) {
       console.error("[judge] generateMcqEntry failed:", err instanceof Error ? err.message : err);

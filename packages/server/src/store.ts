@@ -418,6 +418,19 @@ export class EventStore {
     if (!attemptCols.some((c) => c.name === "post_turns_json")) {
       this.db.exec("ALTER TABLE drill_attempts ADD COLUMN post_turns_json TEXT NOT NULL DEFAULT '[]'");
     }
+    const exerciseCols = this.db.prepare("PRAGMA table_info(drill_exercises)").all() as unknown as { name?: string }[];
+    if (!exerciseCols.some((c) => c.name === "cache_key")) {
+      this.db.exec("ALTER TABLE drill_exercises ADD COLUMN cache_key TEXT");
+    }
+    if (!exerciseCols.some((c) => c.name === "superseded_at")) {
+      this.db.exec("ALTER TABLE drill_exercises ADD COLUMN superseded_at INTEGER");
+    }
+    if (!exerciseCols.some((c) => c.name === "payload_json")) {
+      this.db.exec("ALTER TABLE drill_exercises ADD COLUMN payload_json TEXT");
+    }
+    this.db.exec(
+      "CREATE INDEX IF NOT EXISTS drill_exercises_cache_key_idx ON drill_exercises(cache_key, superseded_at, created_at)",
+    );
     if (!attemptCols.some((c) => c.name === "revision")) {
       this.db.exec("ALTER TABLE drill_attempts ADD COLUMN revision INTEGER NOT NULL DEFAULT 0");
     }
@@ -742,6 +755,72 @@ export class EventStore {
     } catch {
       return null;
     }
+  }
+
+  /** Reads the newest non-superseded cached prompt/MCQ entry for `cacheKey` from per-user SQLite. */
+  getCachedPromptPayload(cacheKey: string): { exercise: ExerciseV2 | null; payload: Record<string, unknown> } | null {
+    if (!cacheKey) return null;
+    const row = this.db
+      .prepare(
+        `SELECT exercise_json, payload_json
+         FROM drill_exercises
+         WHERE cache_key = ? AND superseded_at IS NULL
+         ORDER BY created_at DESC
+         LIMIT 1`,
+      )
+      .get(cacheKey) as { exercise_json?: string | null; payload_json?: string | null } | undefined;
+    if (!row?.payload_json) return null;
+    try {
+      const payload = JSON.parse(row.payload_json) as Record<string, unknown>;
+      const exercise = row.exercise_json ? (JSON.parse(row.exercise_json) as ExerciseV2) : null;
+      return { exercise, payload };
+    } catch {
+      return null;
+    }
+  }
+
+  /** Inserts an immutable cached prompt/MCQ row in per-user SQLite, superseding any older row for `cacheKey`. */
+  saveCachedPromptPayload(args: {
+    exerciseId: string;
+    cacheKey: string;
+    unitId: string;
+    depth: string;
+    modality: string;
+    exercise?: ExerciseV2 | null;
+    payload: Record<string, unknown>;
+    now?: number;
+  }): void {
+    if (!args.cacheKey || !args.unitId) return;
+    const now = args.now ?? Date.now();
+    this.runInTransaction(() => {
+      this.db
+        .prepare("UPDATE drill_exercises SET superseded_at = ? WHERE cache_key = ? AND superseded_at IS NULL")
+        .run(now, args.cacheKey);
+      this.db
+        .prepare(
+          `INSERT OR REPLACE INTO drill_exercises
+           (exercise_id, unit_id, depth, modality, exercise_json, cache_key, superseded_at, payload_json, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?)`,
+        )
+        .run(
+          args.exerciseId,
+          args.unitId,
+          args.depth,
+          args.modality,
+          args.exercise ? JSON.stringify(args.exercise) : "",
+          args.cacheKey,
+          JSON.stringify(args.payload),
+          now,
+        );
+    });
+  }
+
+  /** Marks all cached exercises for a unit superseded (e.g. after `unit.reworded` or `adjust_rep`). */
+  supersedeCachedPromptsForUnit(unitId: string, now = Date.now()): void {
+    if (!unitId) return;
+    this.db
+      .prepare("UPDATE drill_exercises SET superseded_at = ? WHERE unit_id = ? AND cache_key IS NOT NULL AND superseded_at IS NULL")
+      .run(now, unitId);
   }
 
   getAttempt(attemptId: string): DrillAttemptRecord | null {

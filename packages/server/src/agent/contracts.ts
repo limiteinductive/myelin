@@ -203,6 +203,8 @@ export const CriterionObservationSchema = z
 
 export const RecordTurnAssessmentInputSchema = z
   .object({
+    /** Classifies the learner's latest turn even if they pressed Cmd+Enter instead of Ask / Show answer. */
+    speech_act: z.enum(["attempt", "clarification_question", "give_up"]).optional(),
     /** Criterion-level observations from the learner's latest input (preferred primary format). */
     observations: z.array(CriterionObservationSchema).max(6).optional(),
     /** Set only if the served exercise prompt itself is ambiguous/defective and prevents fair grading. */

@@ -108,6 +108,8 @@ export function handleRecordTurnAssessment(
       mode === "CHECK" &&
       observations.length === 0 &&
       !input.ambiguous_request &&
+      input.speech_act !== "clarification_question" &&
+      input.speech_act !== "give_up" &&
       input.closed === undefined &&
       input.demonstrated === undefined
     ) {
@@ -116,7 +118,7 @@ export function handleRecordTurnAssessment(
         as_of: asOf(ctx.store),
         error: {
           code: "BAD_INPUT",
-          message: `CHECK mode requires criterion observations (valid IDs: ${[...validCritIds].join(", ")}) or ambiguous_request.`,
+          message: `CHECK mode requires criterion observations (valid IDs: ${[...validCritIds].join(", ")}), speech_act, or ambiguous_request.`,
         },
       };
     }
@@ -147,6 +149,7 @@ export function handleRecordTurnAssessment(
       prevState,
       turnId: ctx.lease.turnId,
       learnerText,
+      speechAct: input.speech_act,
       observations,
       ambiguousRequest: input.ambiguous_request,
       helpGiven: input.help_given,

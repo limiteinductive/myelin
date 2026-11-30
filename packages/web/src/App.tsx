@@ -1,6 +1,6 @@
 // The whole app: the sign-in screen, or the Myelin v2 practice shell backed by one account-scoped PracticeStore.
 import { applyRunEvent, clockText, currentRun, runLeft, type Run } from "@myelin/core";
-import { createEffect, createMemo, createSignal, For, Match, onSettled, Show, Switch } from "solid-js";
+import { createEffect, createMemo, createSignal, Errored, For, Match, onSettled, Show, Switch } from "solid-js";
 import { watchActivity } from "./activity.js";
 import { extractSelectionText, selectionHasMath } from "./cite.js";
 import { DrillView } from "./DrillView.js";
@@ -880,30 +880,45 @@ function Workspace(props: { session: Me; go: (s: Screen) => void }) {
 
           <div class="v2-body">
             <div class={{ "v2-stage-hidden": isProgress() }}>
-              <DrillView />
+              <Errored
+                fallback={(_err, reset) => (
+                  <div class="v2-drill-stage">
+                    <h1 class="v2-prompt">Something interrupted this card.</h1>
+                    <button type="button" class="v2-btn-primary" onClick={reset}>
+                      Reload view
+                    </button>
+                  </div>
+                )}
+              >
+                <DrillView />
+              </Errored>
             </div>
             <Show when={isProgress()}>
-              <ProgressView
-                data={progressData()}
-                practiceLabel={progressPracticeLabel()}
-                onPractice={openPracticeFromProgress}
-                onExplore={practice.selectExplore}
-                onClose={closeProgress}
-              />
+              <Errored fallback={(_err, reset) => <button type="button" class="v2-btn-secondary" onClick={reset}>Reload progress</button>}>
+                <ProgressView
+                  data={progressData()}
+                  practiceLabel={progressPracticeLabel()}
+                  onPractice={openPracticeFromProgress}
+                  onExplore={practice.selectExplore}
+                  onClose={closeProgress}
+                />
+              </Errored>
             </Show>
           </div>
 
-          <ProgressRail
-            userId={props.session.user.id}
-            open={railOpen()}
-            overlay={railOverlay()}
-            revision={progressRev()}
-            keepFresh={narrow() || isProgress()}
-            overviewOpen={isProgress()}
-            onOpenOverview={practice.selectProgress}
-            onData={setProgressData}
-            onCloseOverlay={() => setRailOverlayOpen(false)}
-          />
+          <Errored fallback={() => null}>
+            <ProgressRail
+              userId={props.session.user.id}
+              open={railOpen()}
+              overlay={railOverlay()}
+              revision={progressRev()}
+              keepFresh={narrow() || isProgress()}
+              overviewOpen={isProgress()}
+              onOpenOverview={practice.selectProgress}
+              onData={setProgressData}
+              onCloseOverlay={() => setRailOverlayOpen(false)}
+            />
+          </Errored>
         </div>
       </div>
     </PracticeContext>

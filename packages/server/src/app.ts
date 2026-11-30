@@ -28,9 +28,10 @@ import { bodyLimit } from "hono/body-limit";
 import { deleteCookie, getCookie, setCookie } from "hono/cookie";
 import { streamSSE } from "hono/streaming";
 import { FrontierStore, type Frontier } from "./frontiers.js";
-import { FastJudge, PROMPT_POLICY_VERSION, type ClarifyHelpLevel, type JudgeStreamCallbacks } from "./judge.js";
+import { FastJudge, PROMPT_POLICY_VERSION, validateMcqSpec, type ClarifyHelpLevel, type JudgeStreamCallbacks } from "./judge.js";
 import {
   normalizeAttemptState,
+  parseStoredExerciseV2,
   renderExercisePrompt,
   summarizeExerciseCrux,
   synthesizeLegacyExerciseV2,
@@ -388,6 +389,55 @@ const isHttps = (c: Context) => (c.req.header("x-forwarded-proto") ?? new URL(c.
 
 export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJudge(), perf, dataDir, toolRegistry }: AppOptions): Hono<Env> {
   const app = new Hono<Env>();
+  judge.setPromptCacheStore({
+    get(userId, cacheKey) {
+      const rec = stores.get(userId).getCachedPromptPayload(cacheKey);
+      if (!rec) return null;
+      const p = rec.payload;
+      const prompt = typeof p.prompt === "string" ? p.prompt.trim() : "";
+      if (!prompt) return null;
+      const modality =
+        typeof p.modality === "string" &&
+        ["direct", "fix_bug", "faded_skeleton", "contrast", "synthesis", "mcq"].includes(p.modality)
+          ? (p.modality as RepModality)
+          : undefined;
+      if (modality === "mcq") {
+        const validMcq = validateMcqSpec(p.mcq);
+        if (!validMcq) return null;
+        return { prompt, modality: "mcq", mcq: validMcq };
+      }
+      const exercise = parseStoredExerciseV2(rec.exercise ?? p.exercise) ?? undefined;
+      if (!exercise && cacheKey.startsWith(`${PROMPT_POLICY_VERSION}:`)) return null;
+      return {
+        prompt,
+        ...(typeof p.crux === "string" && p.crux.trim() ? { crux: p.crux.trim() } : {}),
+        ...(typeof p.starter === "string" && p.starter.trim() ? { starter: p.starter.trim() } : {}),
+        ...(modality ? { modality } : {}),
+        ...(exercise ? { exercise } : {}),
+      };
+    },
+    set(userId, cacheKey, meta, entry) {
+      const exerciseId = entry.exercise?.id ?? uuidv7();
+      stores.get(userId).saveCachedPromptPayload({
+        exerciseId,
+        cacheKey,
+        unitId: meta.unitId,
+        depth: meta.depth,
+        modality: meta.modality,
+        exercise: entry.exercise ?? null,
+        payload: {
+          prompt: entry.prompt,
+          ...(entry.crux ? { crux: entry.crux } : {}),
+          ...(entry.starter ? { starter: entry.starter } : {}),
+          ...(entry.modality ? { modality: entry.modality } : {}),
+          ...(entry.mcq ? { mcq: entry.mcq } : {}),
+        },
+      });
+    },
+    supersedeUnit(userId, unitId) {
+      stores.get(userId).supersedeCachedPromptsForUnit(unitId);
+    },
+  });
   const mcpRegistry = toolRegistry ?? new MyelinToolRegistry(stores, rwkv);
   const externalMcpAuth = createExternalMcpAuthenticator(registry);
   const perfLog = perf ?? (dataDir ? new PerfLog(join(dataDir, "perf.jsonl")) : undefined);
@@ -1309,7 +1359,7 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
           .filter((u) => u.status === "active")
           .map((u) => u.text);
         const added_units: { unit_id: string; text: string; kind: string; observe_only: boolean }[] = [];
-        const warmQueue: { unit: { id: string; text: string; kind: string; topic: string }; restsOn: string[]; depth: Depth }[] = [];
+        const warmQueue: { userId: string; unit: { id: string; text: string; kind: string; topic: string }; restsOn: string[]; depth: Depth }[] = [];
         for (const [idx, u] of meta.suggested_units.entries()) {
           if (isNearDuplicate(u.text, currentActiveTexts)) continue;
           currentActiveTexts.push(u.text);
@@ -1345,6 +1395,7 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
           added_units.push({ unit_id, text: u.text, kind: u.kind, observe_only: u.observe_only });
           if (!u.observe_only) {
             warmQueue.push({
+              userId,
               unit: { id: unit_id, text: u.text, kind: u.kind, topic: unitTopic },
               restsOn: validRestsOn.map((pid) => store.state.units[pid]?.text ?? pid),
               depth: validRestsOn.length > 0 ? "rebuild" : "recall",
@@ -1993,6 +2044,7 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
       const stats = unitExposureStats(state, u.id, depth, now);
       const modality = pickRepModality(u, state, depth);
       return {
+        userId: user.id,
         unit: u,
         restsOn,
         depth,
@@ -2016,8 +2068,8 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
         unit_id: u.id,
         text: u.text,
         prompt:
-          judge.peekPrompt(u, depth, restsOn, stats.depthExposures, modality) ??
-          judge.peekPrompt(u, depth, restsOn, stats.depthExposures),
+          judge.peekPrompt(u, depth, restsOn, stats.depthExposures, modality, [], user.id) ??
+          judge.peekPrompt(u, depth, restsOn, stats.depthExposures, "direct", [], user.id),
         kind: u.kind,
         topic: u.topic,
         depth,
@@ -2065,7 +2117,7 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
         const d = pickDrillDepth(u, state);
         const ro = u.rests_on.map((id) => state.units[id]?.text ?? id);
         const st = unitExposureStats(state, u.id, d, now);
-        return { unit: u, restsOn: ro, variant: st.depthExposures, priorPrompts: st.priorPrompts, role: "standalone" as const };
+        return { userId: user.id, unit: u, restsOn: ro, variant: st.depthExposures, priorPrompts: st.priorPrompts, role: "standalone" as const };
       });
     if (mcqWarmItems.length > 0) judge.warmMcqs(mcqWarmItems);
     return c.json({
@@ -2576,6 +2628,7 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
               { id: uuidv7(fixNow), device_id: DRILL_DEVICE, ts: fixNow },
             ),
           ]);
+          store.supersedeCachedPromptsForUnit(repUnit.id, fixNow);
         }
         if (repUnit && willAdjustGrade && res.rep_fix?.recommended_grade && body?.rep_context?.probe_id) {
           store.append([
@@ -2704,11 +2757,13 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
         const nextDepth = pickDrillDepth(refreshed, store.state);
         const stats = unitExposureStats(store.state, repUnit.id, nextDepth, fixNow + 4);
         judge.overrideCachedPrompt(
-          { id: repUnit.id, text: effectiveText },
+          { id: repUnit.id, text: effectiveText, kind: refreshed.kind },
           nextDepth,
           restsOn,
           stats.depthExposures,
           res.rep_fix.improved_prompt,
+          undefined,
+          user.id,
         );
       }
       if (changes.length > 0) {
@@ -2928,13 +2983,14 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
       });
 
       if (decision.role === "standalone" || decision.role === "preliminary") {
-        const cachedProdEntry = judge.peekPromptEntry(picked, depth, restsOn, stats.depthExposures, modality);
+        const cachedProdEntry = judge.peekPromptEntry(picked, depth, restsOn, stats.depthExposures, modality, [], user.id);
         let pairedProduction: { prompt: string; depth: Depth; expectedCrux?: string | undefined } | undefined;
         let skipBlockingMcq = false;
 
         if (decision.role === "preliminary") {
           if (cachedProdEntry) {
             const peekedPrelim = judge.peekMcqEntry(picked, restsOn, {
+              userId: user.id,
               variant: stats.depthExposures,
               role: "preliminary",
               pairedPrompt: cachedProdEntry.prompt,
@@ -2945,6 +3001,7 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
               skipBlockingMcq = true;
               judge.warmMcqs([
                 {
+                  userId: user.id,
                   unit: picked,
                   restsOn,
                   variant: stats.depthExposures,
@@ -2966,6 +3023,7 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
             }
           } else {
             preloadedProdEntry = await judge.promptEntryFor(picked, restsOn, depth, {
+              userId: user.id,
               variant: stats.depthExposures,
               priorPrompts: stats.priorPrompts,
               delayedTransfer: stats.passes >= 1 && stats.daysSinceLastExposure >= 5,
@@ -2982,6 +3040,7 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
         } else {
           // Standalone MCQ: if cold AND production prompt is already cached, serve production now and warm MCQ async.
           const peekedStandalone = judge.peekMcqEntry(picked, restsOn, {
+            userId: user.id,
             variant: stats.depthExposures,
             role: "standalone",
           });
@@ -2990,6 +3049,7 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
             skipBlockingMcq = true;
             judge.warmMcqs([
               {
+                userId: user.id,
                 unit: picked,
                 restsOn,
                 variant: stats.depthExposures,
@@ -3003,6 +3063,7 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
         const mcqEntry = skipBlockingMcq
           ? null
           : await judge.generateMcqEntry(picked, restsOn, {
+              userId: user.id,
               variant: stats.depthExposures,
               priorPrompts: stats.priorPrompts,
               learnerMemory: learnerMemoryOf(store),
@@ -3137,11 +3198,12 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
       }
     }
 
-    const cachedEntry = preloadedProdEntry ?? judge.peekPromptEntry(picked, depth, restsOn, stats.depthExposures, modality);
+    const cachedEntry = preloadedProdEntry ?? judge.peekPromptEntry(picked, depth, restsOn, stats.depthExposures, modality, [], user.id);
     const cacheHit = cachedEntry !== null;
     const promptEntry =
       cachedEntry ??
       (await judge.promptEntryFor(picked, restsOn, depth, {
+        userId: user.id,
         variant: stats.depthExposures,
         priorPrompts: stats.priorPrompts,
         delayedTransfer: stats.passes >= 1 && stats.daysSinceLastExposure >= 5,
@@ -3201,6 +3263,7 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
           const st = unitExposureStats(state, u.id, d, now);
           const m = pickRepModality(u, state, d);
           return {
+            userId: user.id,
             unit: u,
             restsOn: ro,
             depth: d,
@@ -3214,7 +3277,7 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
       if (sittingId) {
         const sUsed = store.countMcqIssuances(sittingId, "standalone");
         const pUsed = store.countMcqIssuances(sittingId, "preliminary");
-        const mcqWarm: { unit: Unit; restsOn: string[]; variant: number; priorPrompts: string[]; role: "standalone" | "preliminary" }[] = [];
+        const mcqWarm: { userId: string; unit: Unit; restsOn: string[]; variant: number; priorPrompts: string[]; role: "standalone" | "preliminary" }[] = [];
         for (const u of upcoming) {
           if (mcqWarm.length >= 2 || !dueIds.has(u.id)) continue;
           const d = pickDrillDepth(u, state);
@@ -3229,7 +3292,7 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
           if (dec.role === "standalone") {
             const ro = u.rests_on.map((id) => state.units[id]?.text ?? id);
             const st = unitExposureStats(state, u.id, d, now);
-            mcqWarm.push({ unit: u, restsOn: ro, variant: st.depthExposures, priorPrompts: st.priorPrompts, role: "standalone" });
+            mcqWarm.push({ userId: user.id, unit: u, restsOn: ro, variant: st.depthExposures, priorPrompts: st.priorPrompts, role: "standalone" });
           }
         }
         if (mcqWarm.length > 0) judge.warmMcqs(mcqWarm);
@@ -3623,9 +3686,9 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
     const samePrompt = (a: string | null | undefined, b: string | null | undefined) =>
       Boolean(a && b && a.trim().replace(/\s+/g, " ") === b.trim().replace(/\s+/g, " "));
     const peekedEntry =
-      judge.peekPromptEntry(u, depth, restsOn, preStats.depthExposures, reqModality, bundledIds) ??
+      judge.peekPromptEntry(u, depth, restsOn, preStats.depthExposures, reqModality, bundledIds, user.id) ??
       (reqModality === "direct" && bundledIds.length === 0
-        ? judge.peekPromptEntry(u, depth, restsOn, preStats.depthExposures)
+        ? judge.peekPromptEntry(u, depth, restsOn, preStats.depthExposures, "direct", [], user.id)
         : null);
     const requestedCheckPrompt = body.prompt?.trim() || stage2Prod?.prompt || "";
     const cachedPromptEntry =
@@ -3637,7 +3700,7 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
       (boundExercise ? renderExercisePrompt(boundExercise) : "") ||
       requestedCheckPrompt ||
       cachedPromptEntry?.prompt ||
-      (await judge.promptFor(u, restsOn, depth));
+      (await judge.promptFor(u, restsOn, depth, { userId: user.id }));
     const checkExerciseV2: ExerciseV2 =
       boundExercise ??
       cachedPromptEntry?.exercise ??
@@ -4087,6 +4150,7 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
             const st = unitExposureStats(postState, item.id, d, now + 2);
             const m = pickRepModality(item, postState, d);
             return {
+              userId: user.id,
               unit: item,
               restsOn: ro,
               depth: d,
@@ -4187,9 +4251,9 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
     const sameFollowupPrompt = (a: string | null | undefined, b: string | null | undefined) =>
       Boolean(a && b && a.trim().replace(/\s+/g, " ") === b.trim().replace(/\s+/g, " "));
     const rawPeekedFollowupEntry =
-      judge.peekPromptEntry(u, depth, restsOn, preStats.depthExposures, reqModality, bundledIds) ??
+      judge.peekPromptEntry(u, depth, restsOn, preStats.depthExposures, reqModality, bundledIds, user.id) ??
       (reqModality === "direct" && bundledIds.length === 0
-        ? judge.peekPromptEntry(u, depth, restsOn, preStats.depthExposures)
+        ? judge.peekPromptEntry(u, depth, restsOn, preStats.depthExposures, "direct", [], user.id)
         : null);
     const requestedFollowupPrompt = body.prompt || existingAttempt?.prompt || "";
     const peekedFollowupEntry =
@@ -4783,6 +4847,7 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
             const st = unitExposureStats(postState, item.id, d, now + 2);
             const m = pickRepModality(item, postState, d);
             return {
+              userId: user.id,
               unit: item,
               restsOn: ro,
               depth: d,
@@ -5404,7 +5469,7 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
     );
     store.append([ev]);
     if (!observe_only) {
-      judge.warmPrompts([{ unit: { id: unit_id, text, kind, topic }, restsOn: [], depth: "recall" as Depth }]);
+      judge.warmPrompts([{ userId: user.id, unit: { id: unit_id, text, kind, topic }, restsOn: [], depth: "recall" as Depth }]);
     }
     return c.json({ unit_id, text, observe_only });
   });
@@ -5584,7 +5649,7 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
           judge.warmPrompts(
             added_units
               .filter((u) => !u.observe_only)
-              .map((u) => ({ unit: { id: u.unit_id, text: u.text, kind: u.kind, topic: frontier.title }, restsOn: [], depth: "recall" as Depth })),
+              .map((u) => ({ userId: user.id, unit: { id: u.unit_id, text: u.text, kind: u.kind, topic: frontier.title }, restsOn: [], depth: "recall" as Depth })),
           );
         }
 
