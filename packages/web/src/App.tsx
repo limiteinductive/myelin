@@ -830,6 +830,20 @@ function Workspace(props: { session: Me; go: (s: Screen) => void }) {
                 </div>
               </section>
             </Show>
+
+            <div class="v2-sb-foot">
+              <button
+                type="button"
+                class={{ "v2-sb-item": true, "v2-sb-foot-btn": true, "is-active": isProgress() }}
+                aria-current={isProgress() ? "true" : undefined}
+                onClick={() => {
+                  practice.selectProgress();
+                  closeSidebarOnNarrow();
+                }}
+              >
+                <span>Overview</span>
+              </button>
+            </div>
           </div>
         </aside>
 

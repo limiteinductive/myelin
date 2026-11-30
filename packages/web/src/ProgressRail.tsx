@@ -1,91 +1,34 @@
-// Floating right-hand Progress rail: session clock, the explore-or-practice read, the due pile and
-// what it costs, mastery as a share solid, and the contextual card/thread inspector.
-// The full backlog, weekly rhythm and every topic live in ProgressView; the rail links there once
-// ("Overview") and steps back to the Session section alone while that view is open.
-import type { Depth } from "@myelin/core";
+// Single-thing Right Rail: Proposal 1 — The Dependency Lens (Rests on -> This -> Unlocks).
+// All macro stats & timers live in ProgressView (reachable from the sidebar Overview link);
+// this rail stays completely quiet and focused on the active concept's local DAG neighborhood.
 import { createEffect, createMemo, createSignal, For, Match, onSettled, Show, Switch, useContext } from "solid-js";
-import { fetchProgress, type ProgressResponse } from "./drillApi.js";
+import { fetchProgress, type DependencyLensNode, type ProgressResponse } from "./drillApi.js";
 import { PracticeContext } from "./practiceStore.js";
-import {
-  BALANCE_LABEL,
-  BALANCE_ORDER,
-  BALANCE_SCALE,
-  barScale,
-  caughtUpCaption,
-  dueSplit,
-  effortCaption,
-  fmtMinutes,
-  sum,
-  weekCaption,
-} from "./progressCopy.js";
+import { fmtMinutes } from "./progressCopy.js";
 import { plainSidebarText } from "./sidebar.js";
+import { inline } from "./text.js";
 
-/** Topics the fold lists; the rest are in the full view. */
-const RAIL_TOPICS = 5;
-
-const DEPTH_STEPS: readonly Depth[] = ["recall", "rebuild", "explain", "use"];
-
-type TargetChoice = null | 15 | 25;
-
-interface SavedTarget {
-  minutes: TargetChoice;
-  startedAt: number;
-}
-
-function targetStorageKey(userId: string): string {
-  return `myelin:rail-target:${userId}`;
-}
-
-function readSavedTarget(userId: string): SavedTarget {
-  try {
-    const raw = localStorage.getItem(targetStorageKey(userId));
-    if (!raw) return { minutes: null, startedAt: Date.now() };
-    const parsed = JSON.parse(raw) as { minutes?: unknown; startedAt?: unknown };
-    const minutes: TargetChoice = parsed.minutes === 15 || parsed.minutes === 25 ? parsed.minutes : null;
-    const startedAt = typeof parsed.startedAt === "number" && Number.isFinite(parsed.startedAt) ? parsed.startedAt : Date.now();
-    // Reset stale timed target after 6 hours
-    if (minutes !== null && Date.now() - startedAt > 6 * 3_600_000) {
-      return { minutes: null, startedAt: Date.now() };
-    }
-    return { minutes, startedAt };
-  } catch {
-    return { minutes: null, startedAt: Date.now() };
-  }
-}
-
-function writeSavedTarget(userId: string, t: SavedTarget): void {
-  try {
-    localStorage.setItem(targetStorageKey(userId), JSON.stringify(t));
-  } catch {
-    /* ignore storage quota */
-  }
-}
-
-function topicsStorageKey(userId: string): string {
-  return `myelin:rail-topics:${userId}`;
-}
-
-function readTopicsOpen(userId: string): boolean {
-  try {
-    return localStorage.getItem(topicsStorageKey(userId)) === "1";
-  } catch {
-    return false;
-  }
-}
-
-function writeTopicsOpen(userId: string, open: boolean): void {
-  try {
-    localStorage.setItem(topicsStorageKey(userId), open ? "1" : "0");
-  } catch {
-    /* ignore storage quota */
-  }
-}
-
-// Same chevron the sidebar folds use (App.tsx ChevronIcon); the rail sizes it in CSS.
-const ChevronIcon = () => (
+const CheckIcon = () => (
   <svg
     width="12"
     height="12"
+    viewBox="0 0 12 12"
+    fill="none"
+    stroke="currentColor"
+    stroke-width="1.8"
+    stroke-linecap="round"
+    stroke-linejoin="round"
+    aria-hidden="true"
+  >
+    <path d="M2.5 6.3 5 8.8 9.7 3.6" />
+  </svg>
+);
+
+const ChevronIcon = () => (
+  <svg
+    class="rp-chev"
+    width="11"
+    height="11"
     viewBox="0 0 12 12"
     fill="none"
     stroke="currentColor"
@@ -98,10 +41,11 @@ const ChevronIcon = () => (
   </svg>
 );
 
-const ArrowIcon = () => (
+const JumpIcon = () => (
   <svg
-    width="12"
-    height="12"
+    class="rp-jump"
+    width="11"
+    height="11"
     viewBox="0 0 12 12"
     fill="none"
     stroke="currentColor"
@@ -110,36 +54,9 @@ const ArrowIcon = () => (
     stroke-linejoin="round"
     aria-hidden="true"
   >
-    <path d="M2.25 6h7.5M6.75 3 9.75 6l-3 3" />
+    <path d="M3.5 8.5 8.5 3.5M4.5 3.5h4v4" />
   </svg>
 );
-
-function fmtClock(ms: number): string {
-  const sec = Math.max(0, Math.floor(ms / 1000));
-  const h = Math.floor(sec / 3600);
-  const m = Math.floor((sec % 3600) / 60);
-  const s = sec % 60;
-  const pad = (n: number) => String(n).padStart(2, "0");
-  return h > 0 ? `${h}:${pad(m)}:${pad(s)}` : `${pad(m)}:${pad(s)}`;
-}
-
-function fmtLatencySec(ms: number): string {
-  const s = Math.max(1, Math.round(ms / 1000));
-  if (s < 60) return `${s}s`;
-  const m = Math.floor(s / 60);
-  const rem = s % 60;
-  return rem > 0 ? `${m}m ${rem}s` : `${m}m`;
-}
-
-function fmtInterval(ms: number): string {
-  const m = Math.max(1, Math.round(ms / 60_000));
-  if (m < 90) return `${m}m`;
-  const h = Math.round(m / 60);
-  if (h < 36) return `${h}h`;
-  const d = Math.round(h / 24);
-  if (d < 45) return `${d}d`;
-  return `${Math.round(d / 30)}mo`;
-}
 
 export interface MobileProgressReadout {
   time?: string;
@@ -176,7 +93,6 @@ export function ProgressRail(props: {
   overlay: boolean;
   revision: number;
   keepFresh?: boolean;
-  /** True while the full Progress view fills the stage: the rail keeps only its Session section. */
   overviewOpen?: boolean;
   onOpenOverview?: () => void;
   onData?: (data: ProgressResponse | null) => void;
@@ -184,9 +100,7 @@ export function ProgressRail(props: {
 }) {
   const practice = useContext(PracticeContext)!;
   const [data, setData] = createSignal<ProgressResponse | null>(null);
-  const [now, setNow] = createSignal(Date.now());
-  const [target, setTarget] = createSignal<SavedTarget>(readSavedTarget(props.userId));
-  const [topicsOpen, setTopicsOpen] = createSignal(readTopicsOpen(props.userId));
+  const [peeked, setPeeked] = createSignal<Record<string, boolean>>({});
   let railEl: HTMLElement | undefined;
 
   const tz = (() => {
@@ -204,528 +118,380 @@ export function ProgressRail(props: {
     return { unit: null as string | null, exploration: null as string | null };
   });
 
+  // Reset peeked axioms whenever the learner moves to a different unit or thread.
+  createEffect(
+    () => {
+      const f = focusParams();
+      return `${f.unit ?? ""}|${f.exploration ?? ""}`;
+    },
+    () => {
+      setPeeked({});
+    },
+  );
+
   const shouldFetch = () => props.open || Boolean(props.keepFresh);
 
-  // Reactive signature of changes that should refresh /api/progress cleanly.
   const refreshKey = createMemo(() => {
     const f = focusParams();
     const qLen = practice.state.queue.length;
     const completed = Object.keys(practice.state.sittingCompletedIds).length;
     const exp = f.exploration ? practice.state.explorations.find((e) => e.id === f.exploration) : null;
     const expSig = exp ? `${exp.turns.length}:${exp.crystallized_turn_count ?? 0}:${exp.crystallized_units?.length ?? 0}` : "";
-    const sessBeats = f.exploration ? (practice.state.sessions[`explore:${f.exploration}`]?.beats.length ?? 0) : 0;
-    return `${shouldFetch() ? 1 : 0}|${props.open ? 1 : 0}|${props.revision}|${f.unit ?? ""}|${f.exploration ?? ""}|${qLen}|${completed}|${expSig}|${sessBeats}`;
+    const sess = f.unit ? practice.state.sessions[f.unit] : null;
+    const verdictSig = sess?.passedVerdict?.ok ? (sess.passedVerdict.probe_id ?? "ok") : "";
+    return `${props.userId}|${props.revision}|${f.unit ?? ""}|${f.exploration ?? ""}|${qLen}|${completed}|${expSig}|${verdictSig}`;
   });
 
-  // Live debounced fetch whenever open (or keepFresh on mobile) and relevant state changes, plus 60s background refresh.
   createEffect(
-    () => refreshKey(),
-    () => {
-      if (!shouldFetch()) return;
+    () => [shouldFetch(), refreshKey()] as const,
+    ([active]) => {
+      if (!active) return;
       const f = focusParams();
-      let ctrl: AbortController | null = null;
-      const load = async () => {
-        ctrl?.abort();
-        ctrl = new AbortController();
-        try {
-          const res = await fetchProgress({ tz, unit: f.unit, exploration: f.exploration }, ctrl.signal);
+      const ctrl = new AbortController();
+      void fetchProgress({ tz, unit: f.unit, exploration: f.exploration }, ctrl.signal)
+        .then((res) => {
+          if (ctrl.signal.aborted) return;
           setData(res);
           props.onData?.(res);
-          setNow(Date.now());
-        } catch {
-          /* ignore transient or aborted fetch */
-        }
-      };
-      const debounce = setTimeout(() => void load(), 120);
-      const poll = setInterval(() => {
-        if (typeof document === "undefined" || document.visibilityState === "visible") {
-          void load();
-        }
-      }, 60_000);
-      return () => {
-        clearTimeout(debounce);
-        clearInterval(poll);
-        ctrl?.abort();
-      };
+        })
+        .catch(() => {
+          /* keep last valid snapshot */
+        });
+      return () => ctrl.abort();
     },
   );
 
-  // Smooth 1-second local stopwatch tick while the rail is visible.
-  createEffect(
-    () => props.open,
-    (isOpen) => {
-      if (!isOpen) return;
-      setNow(Date.now());
-      const t = setInterval(() => {
-        if (typeof document === "undefined" || document.visibilityState === "visible") {
-          setNow(Date.now());
-        }
-      }, 1000);
-      return () => clearInterval(t);
-    },
-  );
-
-  // Dismiss overlay on Escape or outside click.
+  // Close overlay on Escape.
   onSettled(() => {
+    if (!props.open || !props.overlay) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && props.open && props.overlay) {
+      if (e.key === "Escape") {
+        e.preventDefault();
         props.onCloseOverlay();
       }
     };
-    const onPointerDown = (e: Event) => {
-      if (!props.open || !props.overlay) return;
-      const el = e.target as HTMLElement | null;
-      if (!el) return;
-      if (railEl?.contains(el)) return;
-      if (el.closest("[data-rail-toggle='true']")) return;
-      props.onCloseOverlay();
-    };
     window.addEventListener("keydown", onKey);
-    document.addEventListener("pointerdown", onPointerDown);
-    return () => {
-      window.removeEventListener("keydown", onKey);
-      document.removeEventListener("pointerdown", onPointerDown);
-    };
+    return () => window.removeEventListener("keydown", onKey);
   });
 
-  const chooseTarget = (minutes: TargetChoice) => {
-    const next: SavedTarget = { minutes, startedAt: Date.now() };
-    setTarget(next);
-    writeSavedTarget(props.userId, next);
-  };
-
-  // Compute live elapsed session & today active time (adding wall delta only while actively open, capped at 5m).
-  const liveDeltaMs = createMemo(() => {
-    const d = data();
-    if (!d) return 0;
-    const raw = Math.max(0, now() - d.as_of);
-    return Math.min(raw, 5 * 60_000);
+  const activeUnitId = createMemo(() => {
+    const st = practice.state.stage;
+    return st.kind === "unit" ? st.unitId : null;
   });
 
-  const activeRun = () => data()?.session.run ?? null;
-
-  const targetDurationMs = createMemo(() => {
-    const r = activeRun();
-    if (r) return r.duration_ms;
-    const m = target().minutes;
-    return m ? m * 60_000 : null;
+  const activeSession = createMemo(() => {
+    const id = activeUnitId();
+    return id ? practice.state.sessions[id] ?? null : null;
   });
 
-  const stopwatchMs = createMemo(() => {
-    const r = activeRun();
-    if (r) {
-      return r.paused ? r.elapsed_ms : Math.min(r.duration_ms, r.elapsed_ms + liveDeltaMs());
-    }
-    const t = target();
-    if (t.minutes !== null) {
-      return Math.max(0, now() - t.startedAt);
-    }
-    const base = data()?.session.active_ms ?? 0;
-    return base + liveDeltaMs();
-  });
+  const verdictPassed = createMemo(() => Boolean(activeSession()?.passedVerdict?.ok));
+  const creditedIds = createMemo(() => new Set(activeSession()?.passedVerdict?.credited_unit_ids ?? []));
 
-  const todayMs = createMemo(() => (data()?.session.today_active_ms ?? 0) + liveDeltaMs());
+  const isPeeked = (id: string) => Boolean(peeked()[id]);
+  const togglePeek = (id: string) => setPeeked((p) => ({ ...p, [id]: !p[id] }));
 
-  const targetReached = createMemo(() => {
-    const dur = targetDurationMs();
-    return dur !== null && stopwatchMs() >= dur;
-  });
-
-  const targetPct = createMemo(() => {
-    const dur = targetDurationMs();
-    if (!dur || dur <= 0) return 0;
-    return Math.min(100, Math.round((stopwatchMs() / dur) * 1000) / 10);
-  });
-
-  const isNewLearner = createMemo(() => {
-    const d = data();
-    return Boolean(d && d.mastery.total === 0 && d.session.practiced === 0);
-  });
-
-  // One caption under the clock: today's time, then the sitting's count and first-try count.
-  const sessionSummary = createMemo(() => {
-    const s = data()?.session;
-    const parts: string[] = [];
-    if (todayMs() >= 60_000) parts.push(`${fmtMinutes(todayMs())} today`);
-    if (s && s.practiced > 0) parts.push(`${s.practiced} practiced`, `${s.first_try} first try`);
-    return parts.length > 0 ? parts.join(" · ") : "Nothing practiced yet";
-  });
-
-  // Two captions under "Due now": what the pile costs, then how it splits. Once it is clear,
-  // one caption says what comes next.
-  const dueCaptions = createMemo(() => {
-    const b = data()?.backlog;
-    if (!b) return [];
-    if (b.due.total === 0) return [caughtUpCaption(b)];
-    return [effortCaption(b), dueSplit(b.due)].filter(Boolean);
-  });
-
-  // The days after today, scaled among themselves so today's pile never flattens them.
-  const upcoming = createMemo(() => {
-    const b = data()?.backlog;
-    const counts = b?.forecast_upcoming ?? [];
-    const scale = barScale(counts);
-    const days = b?.forecast_upcoming_days ?? [];
-    return counts.map((count, i) => ({ count, frac: scale[i] ?? 0, day: days[i] ?? `+${i + 1}d` }));
-  });
-  const upcomingTotal = createMemo(() => sum(upcoming().map((u) => u.count)));
-  const upcomingLabel = createMemo(() => {
-    const days = upcoming();
-    return `Due over the next ${days.length} days: ${upcomingTotal()}. ${days.map((u) => `${u.day} ${u.count}`).join(", ")}`;
-  });
-
-  const railTopics = createMemo(() => (data()?.mastery.topics ?? []).slice(0, RAIL_TOPICS));
-  const topicsCount = createMemo(() => {
-    const m = data()?.mastery;
-    const total = Math.max(m?.topics_total ?? 0, m?.topics.length ?? 0);
-    const shown = railTopics().length;
-    return shown < total ? `${shown} of ${total}` : String(total);
-  });
-
-  const toggleTopics = () => {
-    const next = !topicsOpen();
-    setTopicsOpen(next);
-    writeTopicsOpen(props.userId, next);
-  };
-
-  const isSittingDone = () => practice.state.stage.kind === "sitting-done";
-  const isFreshExplore = () => practice.state.stage.kind === "explore";
-
-  const onSelectTopic = (topic: string) => {
-    practice.startTopicSitting(topic);
+  const jumpToUnit = (unitId: string) => {
+    practice.selectUnit(unitId);
     if (props.overlay) props.onCloseOverlay();
   };
 
-  const openOverview = () => {
-    props.onOpenOverview?.();
-    if (props.overlay) props.onCloseOverlay();
+  const renderFoundationRow = (
+    f: DependencyLensNode,
+    idx: number,
+    opts: { showVerdictState: boolean; isLastOverall: boolean },
+  ) => {
+    const refreshed = () => opts.showVerdictState && creditedIds().has(f.unit_id);
+    const effectiveStatus = () => (refreshed() ? "solid" : f.status);
+    const isShaky = () => effectiveStatus() !== "solid";
+    const statusLabel = () => (effectiveStatus() === "solid" ? "solid" : effectiveStatus() === "new" ? "new" : "shaky");
+    const open = () => isPeeked(f.unit_id);
+
+    return (
+      <div
+        class={{
+          "rp-lens-row": true,
+          "is-node": true,
+          "is-first": idx === 0,
+          "is-last": opts.isLastOverall,
+          "is-solid": opts.showVerdictState && !isShaky(),
+          "is-shaky": opts.showVerdictState && isShaky(),
+        }}
+      >
+        <span class="rp-node-dot" aria-hidden="true" />
+        <div class="rp-node-body">
+          <Show
+            when={opts.showVerdictState}
+            fallback={<div class="rp-node-title">{inline(f.title)}</div>}
+          >
+            <Show
+              when={isShaky()}
+              fallback={
+                <div class="rp-node-line">
+                  <span class="rp-node-title">{inline(f.title)}</span>
+                  <span class="rp-node-status">{statusLabel()}</span>
+                </div>
+              }
+            >
+              <button
+                type="button"
+                class="rp-node-line rp-node-jump"
+                data-tip={`Practice ${plainSidebarText(f.title)}`}
+                aria-label={`${plainSidebarText(f.title)}, ${statusLabel()}. Open this unit`}
+                onClick={() => jumpToUnit(f.unit_id)}
+              >
+                <span class="rp-node-title">{inline(f.title)}</span>
+                <span class="rp-node-status">
+                  {statusLabel()}
+                  <JumpIcon />
+                </span>
+              </button>
+            </Show>
+            <Show when={refreshed()}>
+              <div class="rp-node-note">Was due · refreshed by this rep</div>
+            </Show>
+          </Show>
+
+          <Show when={f.axiom && f.axiom.trim().length > 0}>
+            <button
+              type="button"
+              class={{ "rp-quiet-btn": true, "rp-peek": true, "is-open": open() }}
+              aria-expanded={open() ? "true" : "false"}
+              onClick={() => togglePeek(f.unit_id)}
+            >
+              <ChevronIcon />
+              {open() ? "Hide axiom" : "Peek axiom"}
+            </button>
+            <Show when={open()}>
+              <div class="rp-axiom">{inline(f.axiom!)}</div>
+            </Show>
+          </Show>
+        </div>
+      </div>
+    );
   };
 
   return (
-    <Show when={props.open}>
+    <Show when={props.open && !props.overviewOpen}>
+      <Show when={props.overlay}>
+        <div class="v2-rail-scrim" onClick={props.onCloseOverlay} />
+      </Show>
       <aside
         ref={railEl}
-        class={{ "v2-rail": true, "is-overlay": props.overlay }}
-        aria-label="Progress"
+        class={{ "v2-rail": true, "rp-rail": true, "is-overlay": props.overlay }}
+        aria-label="Dependency lens"
       >
-        <Show
-          when={data()}
+        <Switch
           fallback={
             <section class="v2-rail-sec">
               <div class="v2-rail-head">
-                <span class="v2-rail-label">Session</span>
+                <span class="v2-rail-label">Dependency lens</span>
               </div>
-              <div class="v2-rail-clock is-quiet">00:00</div>
-              <div class="v2-rail-cap">Loading…</div>
+              <div class="rp-empty-note">Open a practice card to see what it rests on and unlocks.</div>
             </section>
           }
         >
-          {(d) => (
-            <>
-              {/* 1. Session: the rail's only display figure */}
-              <section class="v2-rail-sec">
-                <div class="v2-rail-head">
-                  <span class="v2-rail-label">Session</span>
-                  <Show when={!activeRun()}>
-                    <div class="v2-rail-target" role="group" aria-label="Session target">
-                      <button
-                        type="button"
-                        class={{ "is-on": target().minutes === null }}
-                        aria-pressed={target().minutes === null ? "true" : "false"}
-                        onClick={() => chooseTarget(null)}
-                      >
-                        Open
-                      </button>
-                      <button
-                        type="button"
-                        class={{ "is-on": target().minutes === 15 }}
-                        aria-pressed={target().minutes === 15 ? "true" : "false"}
-                        onClick={() => chooseTarget(15)}
-                      >
-                        15m
-                      </button>
-                      <button
-                        type="button"
-                        class={{ "is-on": target().minutes === 25 }}
-                        aria-pressed={target().minutes === 25 ? "true" : "false"}
-                        onClick={() => chooseTarget(25)}
-                      >
-                        25m
-                      </button>
-                    </div>
-                  </Show>
-                </div>
-                <div class={{ "v2-rail-clock": true, "is-reached": targetReached() }}>
-                  {fmtClock(stopwatchMs())}
-                  <Show when={targetDurationMs()}>
-                    {(dur) => <small>/ {fmtClock(dur() ?? 0)}</small>}
-                  </Show>
-                </div>
-                <Show when={targetDurationMs() !== null}>
-                  <div class="v2-rail-track" aria-hidden="true">
-                    <i style={{ width: `${targetPct()}%` }} />
-                  </div>
-                </Show>
-                <div class="v2-rail-cap">{sessionSummary()}</div>
-              </section>
+          <Match
+            when={(() => {
+              const f = data()?.focus;
+              return f?.kind === "unit" ? f : null;
+            })()}
+          >
+            {(u) => {
+              const unit = () => u()!;
+              const foundations = () => unit().foundations ?? [];
+              const unlocks = () => unit().unlocks ?? [];
+              const refreshedCount = () => foundations().filter((f) => creditedIds().has(f.unit_id)).length;
+              const hasFoundations = () => foundations().length > 0;
+              const hasUnlocks = () => unlocks().length > 0;
+              const unitLabel = () => {
+                const raw = unit().label?.trim() || unit().topic?.trim();
+                return raw ? plainSidebarText(raw) : "Active concept";
+              };
 
-              {/* While the full Progress view is open the rail is the session clock and nothing else,
-                  so no figure is on screen twice. */}
-              <Show when={!props.overviewOpen}>
-              {/* 2-4. Balance, Due, Mastery (or a calm note for brand-new learners) */}
-              <Show
-                when={!isNewLearner()}
-                fallback={
-                  <section class="v2-rail-sec">
-                    <div class="v2-rail-head">
-                      <span class="v2-rail-label">Progress</span>
-                    </div>
-                    <p class="v2-rail-note">
-                      Backlog and mastery appear here once your first exploration saves a unit.
-                    </p>
-                  </section>
-                }
-              >
-                {/* 2. The read: practice first, balanced, or room to explore */}
-                <section class="v2-rail-sec">
-                  <div class="v2-rail-head">
-                    <span class="v2-rail-lead">{BALANCE_LABEL[d()?.balance.status ?? "balanced"]}</span>
-                    <span
-                      class={{ "v2-rail-pips": true, "is-balance": true, "is-warm": d()?.balance.status === "practice" }}
-                      role="img"
-                      aria-label={`Balance: ${BALANCE_LABEL[d()?.balance.status ?? "balanced"]}`}
-                      data-tip={BALANCE_SCALE}
-                    >
-                      <For each={BALANCE_ORDER}>
-                        {(step) => <i class={{ "is-on": step === (d()?.balance.status ?? "balanced") }} />}
-                      </For>
-                    </span>
-                  </div>
-                  <div class="v2-rail-cap">{d() ? weekCaption(d()!.balance) : ""}</div>
-                </section>
-
-                {/* 3. Due now: the pile, what it costs, how it splits, and what follows it */}
-                <section class="v2-rail-sec">
-                  <div class="v2-rail-head">
-                    <span class="v2-rail-lead">Due now</span>
-                    <span class={{ "v2-rail-value": true, "is-quiet": (d()?.backlog.due.total ?? 0) === 0 }}>
-                      {d()?.backlog.due.total ?? 0}
-                    </span>
-                  </div>
-                  <For each={dueCaptions()}>{(line) => <div class="v2-rail-cap">{line}</div>}</For>
-                  <div class="v2-rail-rows">
-                    <Show when={(d()?.backlog.due.total ?? 0) > 0 && (d()?.backlog.due_later_today ?? 0) > 0}>
-                      <div class="v2-rail-row">
-                        <span>Later today</span>
-                        <span>+{d()?.backlog.due_later_today ?? 0}</span>
-                      </div>
-                    </Show>
-                    <div class="v2-rail-row">
-                      <span>Next {upcoming().length} days</span>
-                      <span class="v2-rail-next" role="img" aria-label={upcomingLabel()}>
-                        <span class="v2-rail-spark" aria-hidden="true">
-                          <For each={upcoming()}>
-                            {(u) => (
-                              <span data-tip={`${u.day}: ${u.count} due`}>
-                                <i
-                                  class={{ "is-zero": u.count === 0 }}
-                                  style={{ height: u.count > 0 ? `${Math.max(3, Math.round(u.frac * 18))}px` : "2px" }}
-                                />
-                              </span>
-                            )}
-                          </For>
+              return (
+                <>
+                  <Show when={verdictPassed()}>
+                    <section class="v2-rail-sec rp-lens-credit">
+                      <div class="rp-credit-line">
+                        <span class="rp-credit-mark">
+                          <CheckIcon />
                         </span>
-                        <b class={{ "is-quiet": upcomingTotal() === 0 }}>{upcomingTotal()}</b>
-                      </span>
-                    </div>
-                  </div>
-                </section>
-
-                {/* 4. Mastery: anchored on the share that is solid */}
-                <section class="v2-rail-sec">
-                  <div class="v2-rail-head">
-                    <span class="v2-rail-lead">Mastery</span>
-                    <span class="v2-rail-value">
-                      {d()?.mastery.solid_pct ?? 0}%<small>solid</small>
-                    </span>
-                  </div>
-                  <Show when={(d()?.mastery.total ?? 0) > 0}>
-                    <div class="v2-rail-seg" aria-hidden="true">
-                      <Show when={(d()?.mastery.solid ?? 0) > 0}>
-                        <i class="is-solid" style={{ flex: d()?.mastery.solid ?? 0 }} />
+                        <span class="v2-rail-lead">Cleared</span>
+                      </div>
+                      <Show when={refreshedCount() > 0}>
+                        <div class="v2-rail-cap">
+                          Also refreshed {refreshedCount()} due foundation{refreshedCount() === 1 ? "" : "s"}
+                        </div>
                       </Show>
-                      <Show when={(d()?.mastery.learning ?? 0) > 0}>
-                        <i class="is-learning" style={{ flex: d()?.mastery.learning ?? 0 }} />
-                      </Show>
-                      <Show when={(d()?.mastery.new ?? 0) > 0}>
-                        <i class="is-new" style={{ flex: d()?.mastery.new ?? 0 }} />
-                      </Show>
-                    </div>
-                    <div class="v2-rail-cap v2-rail-legend">
-                      <span>
-                        <b>{d()?.mastery.solid ?? 0}</b> solid
-                      </span>
-                      <span>
-                        <b>{d()?.mastery.learning ?? 0}</b> learning
-                      </span>
-                      <span>
-                        <b>{d()?.mastery.new ?? 0}</b> new
-                      </span>
-                    </div>
+                    </section>
                   </Show>
-                  <Show when={railTopics().length > 0}>
-                    <button
-                      type="button"
-                      class={{ "v2-rail-fold": true, "is-open": topicsOpen() }}
-                      aria-expanded={topicsOpen() ? "true" : "false"}
-                      aria-controls="v2-rail-topics"
-                      onClick={toggleTopics}
+
+                  <section class="v2-rail-sec">
+                    <div class="rp-lens">
+                      <Show when={hasFoundations()}>
+                        <div class="rp-lens-row is-eyebrow is-top">
+                          <span class="v2-rail-label">Rests on</span>
+                          <span class="rp-count">{foundations().length}</span>
+                        </div>
+                        <For each={foundations()}>
+                          {(f, i) =>
+                            renderFoundationRow(f, i(), {
+                              showVerdictState: verdictPassed(),
+                              isLastOverall: false,
+                            })
+                          }
+                        </For>
+                      </Show>
+
+                      <div class={{ "rp-lens-row": true, "is-eyebrow": true, "is-top": !hasFoundations() }}>
+                        <span class="v2-rail-label">This unit · {unit().depth}</span>
+                      </div>
+                      <div
+                        class={{
+                          "rp-lens-row": true,
+                          "is-node": true,
+                          "is-this": true,
+                          "is-cleared": verdictPassed(),
+                          "is-first": !hasFoundations(),
+                          "is-last": !hasUnlocks(),
+                          "is-only": !hasFoundations() && !hasUnlocks(),
+                        }}
+                      >
+                        <span class="rp-node-dot" aria-hidden="true" />
+                        <div class="rp-node-body">
+                          <div class="rp-node-title">{unitLabel()}</div>
+                          <Show when={!hasFoundations() && !hasUnlocks()}>
+                            <div class="rp-node-note">Standalone concept · no linked neighbors yet</div>
+                          </Show>
+                        </div>
+                      </div>
+
+                      <Show when={hasUnlocks()}>
+                        <div class="rp-lens-row is-eyebrow">
+                          <span class="v2-rail-label">Unlocks</span>
+                          <span class="rp-count">{unlocks().length}</span>
+                        </div>
+                        <For each={unlocks()}>
+                          {(next, i) => (
+                            <div
+                              class={{
+                                "rp-lens-row": true,
+                                "is-node": true,
+                                "is-unlock": true,
+                                "is-ready": verdictPassed(),
+                                "is-last": i() === unlocks().length - 1,
+                              }}
+                            >
+                              <span class="rp-node-dot" aria-hidden="true" />
+                              <div class="rp-node-body">
+                                <Show
+                                  when={verdictPassed()}
+                                  fallback={<div class="rp-node-title">{inline(next.title)}</div>}
+                                >
+                                  <button
+                                    type="button"
+                                    class="rp-node-line rp-node-jump"
+                                    data-tip={`Practice ${plainSidebarText(next.title)}`}
+                                    onClick={() => jumpToUnit(next.unit_id)}
+                                  >
+                                    <span class="rp-node-title">{inline(next.title)}</span>
+                                    <span class="rp-node-status">
+                                      <JumpIcon />
+                                    </span>
+                                  </button>
+                                  <div class="rp-node-note">Now reachable</div>
+                                </Show>
+                              </div>
+                            </div>
+                          )}
+                        </For>
+                      </Show>
+                    </div>
+                  </section>
+                </>
+              );
+            }}
+          </Match>
+
+          <Match
+            when={(() => {
+              const f = data()?.focus;
+              return f?.kind === "exploration" ? f : null;
+            })()}
+          >
+            {(e) => {
+              const exp = () => e()!;
+              const foundations = () => exp().foundations ?? [];
+              const units = () => exp().units ?? [];
+              return (
+                <section class="v2-rail-sec">
+                  <div class="rp-lens">
+                    <Show when={foundations().length > 0}>
+                      <div class="rp-lens-row is-eyebrow is-top">
+                        <span class="v2-rail-label">Rests on</span>
+                        <span class="rp-count">{foundations().length}</span>
+                      </div>
+                      <For each={foundations()}>
+                        {(f, i) =>
+                          renderFoundationRow(f, i(), {
+                            showVerdictState: false,
+                            isLastOverall: units().length === 0 && i() === foundations().length - 1,
+                          })
+                        }
+                      </For>
+                    </Show>
+
+                    <div class={{ "rp-lens-row": true, "is-eyebrow": true, "is-top": foundations().length === 0 }}>
+                      <span class="v2-rail-label">From this thread</span>
+                      <Show when={units().length > 0}>
+                        <span class="rp-count">{units().length}</span>
+                      </Show>
+                    </div>
+                    <Show
+                      when={units().length > 0}
+                      fallback={
+                        <div class="rp-empty-note">
+                          {exp().saving
+                            ? "Distilling new concepts into your graph…"
+                            : "No linked concepts from this thread yet."}
+                        </div>
+                      }
                     >
-                      <span>Topics</span>
-                      <ChevronIcon />
-                      <span>{topicsCount()}</span>
-                    </button>
-                    <Show when={topicsOpen()}>
-                      <div class="v2-rail-rows" id="v2-rail-topics">
-                        <For each={railTopics()}>
-                          {(t) => {
-                            const name = plainSidebarText(t.topic) || t.topic;
-                            return (
+                      <For each={units()}>
+                        {(u, i) => (
+                          <div
+                            class={{
+                              "rp-lens-row": true,
+                              "is-node": true,
+                              "is-this": true,
+                              "is-first": foundations().length === 0 && i() === 0,
+                              "is-last": i() === units().length - 1,
+                              "is-only": foundations().length === 0 && units().length === 1,
+                            }}
+                          >
+                            <span class="rp-node-dot" aria-hidden="true" />
+                            <div class="rp-node-body">
                               <button
                                 type="button"
-                                class="v2-rail-row"
-                                data-tip={t.due > 0 ? `Practice ${name} (${t.due} due)` : `Review ${name}`}
-                                onClick={() => onSelectTopic(t.topic)}
+                                class="rp-node-line rp-node-jump"
+                                onClick={() => jumpToUnit(u.unit_id)}
                               >
-                                <span>{name}</span>
-                                <span>{t.due > 0 ? t.due : ""}</span>
+                                <span class="rp-node-title">{inline(u.title)}</span>
+                                <span class="rp-node-status">
+                                  <JumpIcon />
+                                </span>
                               </button>
-                            );
-                          }}
-                        </For>
-                      </div>
+                            </div>
+                          </div>
+                        )}
+                      </For>
                     </Show>
-                  </Show>
+                  </div>
                 </section>
-
-                {/* The one way into the full Progress view: a footer row under the global sections */}
-                <Show when={props.onOpenOverview}>
-                  <section class="v2-rail-sec v2-rail-foot">
-                    <button type="button" class="v2-rail-row v2-rail-go" onClick={openOverview}>
-                      <span>Overview</span>
-                      <ArrowIcon />
-                    </button>
-                  </section>
-                </Show>
-              </Show>
-
-              {/* 5. Contextual section: This card or This thread (hidden on the sitting-done receipt) */}
-              <Show when={!isSittingDone()}>
-                <Switch>
-                  <Match when={(() => { const f = d()?.focus; return f?.kind === "unit" ? f : null; })()}>
-                    {(u) => {
-                      const unit = () => u() ?? null;
-                      const depth = (): Depth => unit()?.depth ?? "recall";
-                      const depthIdx = () => Math.max(0, DEPTH_STEPS.indexOf(depth()));
-                      const isFirst = () => (unit()?.reviews ?? 0) === 0;
-                      const caption = () => {
-                        const cur = unit();
-                        if (!cur || isFirst()) return "First time · interval is set after this rep";
-                        const reviews = `${cur.reviews} ${cur.reviews === 1 ? "review" : "reviews"}`;
-                        if (cur.last_latency_ms === null) return reviews;
-                        if (cur.first_latency_ms && cur.first_latency_ms !== cur.last_latency_ms) {
-                          return `${reviews} · ${fmtLatencySec(cur.first_latency_ms)} → ${fmtLatencySec(cur.last_latency_ms)}`;
-                        }
-                        return `${reviews} · last answer ${fmtLatencySec(cur.last_latency_ms)}`;
-                      };
-                      const recall = () => {
-                        const p = unit()?.p_imm;
-                        return p === null || p === undefined ? null : `${Math.round(p * 100)}%`;
-                      };
-                      const interval = () => {
-                        const ms = unit()?.interval_ms;
-                        return ms ? fmtInterval(ms) : null;
-                      };
-                      return (
-                        <section class="v2-rail-sec">
-                          <div class="v2-rail-head">
-                            <span class="v2-rail-label">This card</span>
-                            <span
-                              class="v2-rail-depth"
-                              role="img"
-                              aria-label={`Depth: ${depth()}, step ${depthIdx() + 1} of ${DEPTH_STEPS.length}`}
-                              data-tip={DEPTH_STEPS.join(" → ")}
-                            >
-                              <span class="v2-rail-pips" aria-hidden="true">
-                                <For each={DEPTH_STEPS}>
-                                  {(_, idx) => <i class={{ "is-on": idx() <= depthIdx() }} />}
-                                </For>
-                              </span>
-                              {depth()}
-                            </span>
-                          </div>
-                          <div class="v2-rail-title">{plainSidebarText(unit()?.topic ?? "") || "General"}</div>
-                          <div class="v2-rail-cap">{caption()}</div>
-                          <Show when={!isFirst()}>
-                            <div class="v2-rail-rows">
-                              <div class="v2-rail-row">
-                                <span>Recall</span>
-                                <span class={{ "is-quiet": recall() === null }}>{recall() ?? "—"}</span>
-                              </div>
-                              <div class="v2-rail-row">
-                                <span>Interval</span>
-                                <span class={{ "is-quiet": interval() === null }}>{interval() ?? "—"}</span>
-                              </div>
-                            </div>
-                          </Show>
-                        </section>
-                      );
-                    }}
-                  </Match>
-
-                  <Match when={(() => { const f = d()?.focus; return f?.kind === "exploration" ? f : null; })()}>
-                    {(e) => {
-                      const exp = () => e() ?? null;
-                      const summary = () => {
-                        const turns = exp()?.turns ?? 0;
-                        const saved = exp()?.saved_units ?? 0;
-                        const units = saved > 0 ? `${saved} ${saved === 1 ? "unit" : "units"} saved` : "no units yet";
-                        return `${turns} ${turns === 1 ? "turn" : "turns"} · ${units}`;
-                      };
-                      return (
-                        <section class="v2-rail-sec">
-                          <div class="v2-rail-head">
-                            <span class="v2-rail-label">This thread</span>
-                          </div>
-                          <div class="v2-rail-title">{plainSidebarText(exp()?.title ?? "") || "Exploration"}</div>
-                          <div class="v2-rail-cap">{summary()}</div>
-                          <Show when={exp()?.saving || (exp()?.unsaved_turns ?? 0) > 0}>
-                            <div class="v2-rail-cap">
-                              {exp()?.saving
-                                ? "Saving…"
-                                : `${exp()?.unsaved_turns} unsaved ${exp()?.unsaved_turns === 1 ? "turn" : "turns"} · saves on leave`}
-                            </div>
-                          </Show>
-                        </section>
-                      );
-                    }}
-                  </Match>
-
-                  <Match when={isFreshExplore()}>
-                    <section class="v2-rail-sec">
-                      <div class="v2-rail-head">
-                        <span class="v2-rail-label">This thread</span>
-                      </div>
-                      <div class="v2-rail-title">New exploration</div>
-                      <div class="v2-rail-cap">Units save when you leave</div>
-                    </section>
-                  </Match>
-                </Switch>
-              </Show>
-              </Show>
-            </>
-          )}
-        </Show>
+              );
+            }}
+          </Match>
+        </Switch>
       </aside>
     </Show>
   );

@@ -1832,11 +1832,51 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
             ? "explore"
             : "balanced";
 
-    // Contextual focus: never expose unit.text (which is the answer).
+    // Helper to produce a clean, math-safe short node title for the Dependency Lens.
+    const lensNodeTitle = (u: Unit): string => {
+      const clean = u.text.replace(/\s+/g, " ").trim();
+      const firstSentence = clean.split(/(?<=[.!?])\s+/)[0] ?? clean;
+      if (firstSentence.length <= 76) return firstSentence;
+      const clause = firstSentence.split(/[;:—–]/)[0]?.trim() ?? firstSentence;
+      if (clause.length >= 18 && clause.length <= 76) return clause;
+      // Truncate cleanly without splitting an inline $...$ expression.
+      let cut = 72;
+      let inMath = false;
+      for (let i = 0; i < Math.min(firstSentence.length, 76); i++) {
+        if (firstSentence[i] === "$" && firstSentence[i - 1] !== "\\") inMath = !inMath;
+        if (!inMath && firstSentence[i] === " " && i >= 36) cut = i;
+      }
+      if (inMath) {
+        const close = firstSentence.indexOf("$", cut);
+        if (close > cut && close < 96) cut = close + 1;
+      }
+      return `${firstSentence.slice(0, cut).trimEnd()}…`;
+    };
+
+    const nodeStatus = (u: Unit): { status: "solid" | "shaky" | "new"; due: boolean } => {
+      const s = scores.get(u.id);
+      const reviews = s?.reviews ?? 0;
+      const due = reviews === 0 || (s?.next_in_ms != null ? s.next_in_ms <= 0 : (s?.p_imm ?? 0) < 0.85);
+      if (reviews === 0) return { status: "new", due: true };
+      const isSolid = !due && (s?.p_imm ?? 0) >= 0.85;
+      return { status: isSolid ? "solid" : "shaky", due };
+    };
+
+    type LensNodeDto = {
+      unit_id: string;
+      title: string;
+      axiom: string;
+      status: "solid" | "shaky" | "new";
+      due: boolean;
+    };
+
+    // Contextual focus: never expose target unit.text (which is the answer); foundations expose
+    // their own upstream axiom so the learner can peek a prerequisite without spoiling the target.
     let focus:
       | {
           kind: "unit";
           unit_id: string;
+          label: string;
           topic: string | null;
           depth: Depth;
           p_imm: number | null;
@@ -1845,6 +1885,8 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
           last_latency_ms: number | null;
           interval_ms: number | null;
           next_in_ms: number | null;
+          foundations: LensNodeDto[];
+          unlocks: Omit<LensNodeDto, "axiom">[];
         }
       | {
           kind: "exploration";
@@ -1854,6 +1896,8 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
           saved_units: number;
           unsaved_turns: number;
           saving: boolean;
+          foundations: LensNodeDto[];
+          units: { unit_id: string; title: string }[];
         }
       | null = null;
 
@@ -1862,9 +1906,38 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
       if (u && u.status === "active") {
         const s = scores.get(u.id);
         const trend = latencyTrend(state, u);
+        const foundations: LensNodeDto[] = [];
+        const seenFound = new Set<string>();
+        for (const pid of u.rests_on) {
+          if (seenFound.has(pid) || pid === u.id) continue;
+          const p = state.units[pid];
+          if (!p || p.status !== "active" || p.observe_only) continue;
+          seenFound.add(pid);
+          const st = nodeStatus(p);
+          foundations.push({
+            unit_id: p.id,
+            title: lensNodeTitle(p),
+            axiom: p.text,
+            status: st.status,
+            due: st.due,
+          });
+        }
+        const unlocks: Omit<LensNodeDto, "axiom">[] = [];
+        for (const cand of activeUnits) {
+          if (cand.id === u.id || !cand.rests_on.includes(u.id)) continue;
+          const st = nodeStatus(cand);
+          unlocks.push({
+            unit_id: cand.id,
+            title: lensNodeTitle(cand),
+            status: st.status,
+            due: st.due,
+          });
+          if (unlocks.length >= 6) break;
+        }
         focus = {
           kind: "unit",
           unit_id: u.id,
+          label: u.topic?.trim() || "Active concept",
           topic: u.topic,
           depth: pickDrillDepth(u, state),
           p_imm: s && s.reviews > 0 ? s.p_imm : null,
@@ -1873,6 +1946,8 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
           last_latency_ms: trend.prev_ms,
           interval_ms: s?.scheduled_interval_ms ?? null,
           next_in_ms: s?.next_in_ms ?? null,
+          foundations,
+          unlocks,
         };
       }
     } else if (focusExpId) {
@@ -1882,6 +1957,29 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
         const turns = decorated.total_turns ?? decorated.turns.length;
         const savedUnits = decorated.crystallized_units?.length ?? 0;
         const unsavedTurns = Math.max(0, turns - (decorated.crystallized_turn_count ?? 0));
+        const expUnits: { unit_id: string; title: string }[] = [];
+        const expFoundations: LensNodeDto[] = [];
+        const seenExpFound = new Set<string>();
+        const savedIds = new Set((decorated.crystallized_units ?? []).map((cu) => cu.unit_id));
+        for (const cu of decorated.crystallized_units ?? []) {
+          const u = state.units[cu.unit_id];
+          if (!u || u.status !== "active" || u.observe_only) continue;
+          expUnits.push({ unit_id: u.id, title: lensNodeTitle(u) });
+          for (const pid of u.rests_on) {
+            if (seenExpFound.has(pid) || savedIds.has(pid)) continue;
+            const p = state.units[pid];
+            if (!p || p.status !== "active" || p.observe_only) continue;
+            seenExpFound.add(pid);
+            const st = nodeStatus(p);
+            expFoundations.push({
+              unit_id: p.id,
+              title: lensNodeTitle(p),
+              axiom: p.text,
+              status: st.status,
+              due: st.due,
+            });
+          }
+        }
         focus = {
           kind: "exploration",
           exploration_id: decorated.id,
@@ -1890,6 +1988,8 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
           saved_units: savedUnits,
           unsaved_turns: unsavedTurns,
           saving: inFlightCrystallizations.has(scopeExpKey(user.id, decorated.id)),
+          foundations: expFoundations.slice(0, 5),
+          units: expUnits.slice(0, 5),
         };
       }
     }

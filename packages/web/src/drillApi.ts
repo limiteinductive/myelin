@@ -346,9 +346,18 @@ async function reqStream<T>(
   return donePayload;
 }
 
+export interface DependencyLensNode {
+  unit_id: string;
+  title: string;
+  axiom?: string;
+  status: "solid" | "shaky" | "new";
+  due: boolean;
+}
+
 export interface ProgressFocusUnit {
   kind: "unit";
   unit_id: string;
+  label?: string;
   topic: string | null;
   depth: Depth;
   p_imm: number | null;
@@ -357,6 +366,8 @@ export interface ProgressFocusUnit {
   last_latency_ms: number | null;
   interval_ms: number | null;
   next_in_ms: number | null;
+  foundations?: DependencyLensNode[];
+  unlocks?: DependencyLensNode[];
 }
 
 export interface ProgressFocusExploration {
@@ -367,6 +378,8 @@ export interface ProgressFocusExploration {
   saved_units: number;
   unsaved_turns: number;
   saving: boolean;
+  foundations?: DependencyLensNode[];
+  units?: { unit_id: string; title: string }[];
 }
 
 export interface ProgressTopic {
