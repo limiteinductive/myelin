@@ -31,6 +31,7 @@ import {
   summarizeExerciseCrux,
   synthesizeLegacyExerciseV2,
   validateExerciseV2,
+  validateUnitAtomicity,
   type AttemptState,
   type ExerciseV2,
   type LearnerSpeechAct,
@@ -4023,19 +4024,19 @@ Answer directly with ZERO tool calls. Return ONLY valid JSON: {"title": string}`
     if (!this.apiKey && !this.isAgy) return { suggested_units: [], failed: true };
     if (input.turns.length === 0) return { suggested_units: [] };
 
-    const sys = `You are Myelin's thread-level knowledge consolidator (like Dreaming for one settled Exploration).
-You read the ENTIRE exploration transcript and decide which 0 to 2 durable knowledge units (if any) deserve spaced-repetition review later.
+    const sys = `You are Myelin's thread-level knowledge consolidator for one settled Exploration.
+You read the ENTIRE exploration transcript and decide which 0 to 2 durable, independently gradable knowledge units (if any) deserve spaced-repetition review later.
 
 Rules:
-- ASK THE ONE TEST THAT MATTERS: "What future problem or debugging task becomes easier if the learner can retrieve this?"
-- COHESIVE TAKEAWAYS, NEVER MICRO-SLICES: Consolidate a multi-turn derivation into AT MOST 1-2 clean, self-contained concepts (1-2 sentences each, with TeX math or short code if helpful). Leave intermediate algebraic steps, notation Q&A, or scaffolding in the transcript—do NOT make a separate card per turn.
-- ZERO DUPLICATES OR OVERLAPS: Never emit anything already covered by "Already crystallized from this thread" or "Existing units in Map". If two candidate ideas test the same underlying mechanism, merge them into one.
+- ONE INDEPENDENTLY GRADABLE CLAIM PER UNIT (CRITICAL): Each unit must express ONE cognitive pivot (one causal mechanism, invariant, boundary condition, contrast, or code pattern) that can be tested cleanly by ONE single-focus question and ONE acceptance criterion. Keep any assumption required for the claim to be true (e.g. $\\epsilon \\to 0$), but leave secondary examples, analogies, intermediate algebraic steps, and scaffolding in the transcript—never pack a mini-essay or example list into "text".
+- BUDGET 0–2 UNITS: Emit at most 2 crisp units (typically 1 sentence each, <= ~220 chars unless an equation genuinely needs more). Never create a separate card per turn.
+- SELF-CHECK EACH CANDIDATE: For every candidate unit, also include "check_question" (ONE single-focus retrieval question testing that unit, no stacked "Why X, and what Y?") and "check_accepts" (ONE atomic acceptance criterion, no " AND " joining two obligations). If you cannot test the unit with one clean question and one criterion, tighten "text" to the single core claim.
+- ZERO DUPLICATES OR OVERLAPS: Never emit anything already covered by "Already crystallized from this thread" or "Existing units in Map".
 - ZERO UNITS IS A GREAT ANSWER: Return "suggested_units": [] if the thread was pure notation/clarification chat, already covered by existing units, or didn't land a durable new insight.
-- STATE REAL ASSUMPTIONS ACCURATELY: Do not overclaim approximate identities as exact (e.g. note $\\epsilon \\to 0$ when a scaling/sphere identity relies on it).
 - LINK REAL PREREQUISITES: If a suggested unit genuinely builds on 1-3 existing Map units listed with \`[id]\`, include their exact IDs in "rests_on" (otherwise []). Only link true conceptual prerequisites, never unrelated units.
 - Set "told": true if the coach explained/corrected it, false if the learner reconstructed it themselves. Set observe_only=true ONLY for a meta-cognitive Thinking Move.
 - Answer directly with ZERO tool calls. Return ONLY valid JSON:
-{"title": string|null, "suggested_units": [{"text": string, "kind": string, "observe_only": boolean, "told": boolean, "rests_on": string[]}]}`;
+{"title": string|null, "suggested_units": [{"text": string, "kind": string, "observe_only": boolean, "told": boolean, "rests_on": string[], "check_question": string, "check_accepts": string}]}`;
 
     const transcript = input.turns
       .slice(-36)
@@ -4061,22 +4062,22 @@ Rules:
     let agyTrace: AgyTurnTrace | undefined;
     let workerKind: PerfWorker = this.sidecarWorker ? (this.acpClient && !this.acpClient.isUnsupported ? "acp" : "sidecar") : "openrouter";
     try {
-      let raw = "";
-      if (this.sidecarWorker) {
-        const res = await this.askAgy({
-          fallbackWorker: this.sidecarWorker,
-          fallbackWorkerName: "sidecar",
-          modelId: this.sidecarSlug,
-          systemPrompt: sys,
-          userPrompt: user,
-          timeoutMs: 40_000,
-          onTrace: (t) => {
-            agyTrace = t;
-          },
-        });
-        raw = res.raw;
-        workerKind = res.worker;
-      } else {
+      const fetchCrystallize = async (userMessage: string): Promise<string> => {
+        if (this.sidecarWorker) {
+          const res = await this.askAgy({
+            fallbackWorker: this.sidecarWorker,
+            fallbackWorkerName: "sidecar",
+            modelId: this.sidecarSlug,
+            systemPrompt: sys,
+            userPrompt: userMessage,
+            timeoutMs: 40_000,
+            onTrace: (t) => {
+              agyTrace = t;
+            },
+          });
+          workerKind = res.worker;
+          return res.raw;
+        }
         const res = await this.fetchFn(CHAT_URL, {
           method: "POST",
           headers: {
@@ -4091,44 +4092,66 @@ Rules:
             response_format: { type: "json_object" },
             messages: [
               { role: "system", content: sys },
-              { role: "user", content: user },
+              { role: "user", content: userMessage },
             ],
           }),
         });
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const data = (await res.json()) as { choices?: { message?: { content?: string } }[] };
-        raw = data.choices?.[0]?.message?.content ?? "";
-      }
-      const parsed = parseJudgeJson<{
-        title?: string | null;
-        suggested_units?: { text?: string; kind?: string; observe_only?: boolean; told?: boolean; rests_on?: unknown }[];
-      }>(raw);
-      if (!parsed || !Array.isArray(parsed.suggested_units)) {
+        return data.choices?.[0]?.message?.content ?? "";
+      };
+
+      const validIds = new Set(existingUnits.map((u) => u.id));
+      const parseCrystallize = (rawJson: string) => {
+        const parsed = parseJudgeJson<{
+          title?: string | null;
+          suggested_units?: {
+            text?: string;
+            kind?: string;
+            observe_only?: boolean;
+            told?: boolean;
+            rests_on?: unknown;
+            check_question?: unknown;
+            check_accepts?: unknown;
+          }[];
+        }>(rawJson);
+        if (!parsed || !Array.isArray(parsed.suggested_units)) return null;
+        const seenTexts = new Set<string>();
+        const checked = parsed.suggested_units
+          .slice(0, 2)
+          .map((u) => validateUnitAtomicity(u, { validPrereqIds: validIds, defaultKind: "move" }))
+          .filter((r) => {
+            if (!r.valid || !r.unit) return false;
+            const norm = r.unit.text.toLowerCase().replace(/\s+/g, " ");
+            if (seenTexts.has(norm)) return false;
+            seenTexts.add(norm);
+            return true;
+          });
+        const title = typeof parsed.title === "string" && parsed.title.trim() ? parsed.title.trim().slice(0, 60) : undefined;
+        return { title, checked };
+      };
+
+      let raw = await fetchCrystallize(user);
+      let candidate = parseCrystallize(raw);
+      if (!candidate) {
         throw new Error(`invalid crystallization JSON (raw=${raw.slice(0, 120)})`);
       }
-      const validIds = new Set(existingUnits.map((u) => u.id));
-      const suggested = parsed.suggested_units
-        .filter(
-          (u): u is { text: string; kind?: string; observe_only?: boolean; told?: boolean; rests_on?: unknown } =>
-            typeof u?.text === "string" && u.text.trim().length > 4,
-        )
-        .slice(0, 2)
-        .map((u) => {
-          const restsOnIds = Array.isArray(u.rests_on)
-            ? u.rests_on
-                .filter((id): id is string => typeof id === "string" && validIds.has(id.trim()))
-                .map((id) => id.trim())
-                .slice(0, 3)
-            : [];
-          return {
-            text: u.text.trim(),
-            kind: typeof u.kind === "string" && u.kind.trim() ? u.kind.trim() : u.observe_only ? "thinking move" : "move",
-            observe_only: Boolean(u.observe_only),
-            told: Boolean(u.told),
-            ...(restsOnIds.length > 0 ? { rests_on: restsOnIds } : {}),
-          };
-        });
-      const title = typeof parsed.title === "string" && parsed.title.trim() ? parsed.title.trim().slice(0, 60) : undefined;
+
+      // 1-shot tightening rewrite if any candidate is bloated (>260 chars), bulleted, or fails the single-question/single-criterion self-check.
+      const flagged = candidate.checked.filter((c) => c.needsRewrite);
+      if (flagged.length > 0) {
+        const reasonSummary = flagged.map((f) => `"${f.unit!.text.slice(0, 100)}…" (${f.reasons.join(", ")})`).join("; ");
+        const rewriteUser = `${user}\n\nIMPORTANT TIGHTENING PASS: Your previous candidate(s) flagged atomicity review: ${reasonSummary}. Tighten each unit to ONE concise, independently gradable claim (strip non-essential example lists or secondary clauses; keep only assumptions needed for truth) so its check_question asks ONE focused thing and check_accepts states ONE criterion without " AND ". Stay within 0–2 total units.`;
+        const retryRaw = await fetchCrystallize(rewriteUser).catch(() => "");
+        const retried = retryRaw ? parseCrystallize(retryRaw) : null;
+        if (retried && retried.checked.length > 0) {
+          raw = retryRaw;
+          candidate = { title: retried.title ?? candidate.title, checked: retried.checked };
+        }
+      }
+
+      const suggested = candidate.checked.map((r) => r.unit!);
+      const title = candidate.title;
       this.perf?.record(
         this.buildPerf(t0, "sidecar", this.sidecarModel, workerKind, true, {
           background: true,
@@ -5485,8 +5508,8 @@ Rules:
 - If the learner asks to be tested ("Test me" or "quiz me"):
   - Pick ONE untested crux below and ask ONE consequential, source-grounded task (predict what breaks under a changed assumption, trace an edge case, or explain a core tradeoff in plain English). If they get stuck, show one concrete worked step and let them finish the next.
   - When the learner genuinely demonstrates a crux in their own words, set "demonstrated_crux_index" to its 0-based index (otherwise null), confirm cleanly, and move to the next untested crux (or wrap up naturally once all are covered).
-- suggested_units: ONLY when a genuinely reusable, concrete unit of understanding clearly crystallizes from what the learner just demonstrated or unpacked, include 1 (at most 2) crisp self-contained one-sentence unit(s). Most clarification turns should return []. Set observe_only=true ONLY for a meta-cognitive Thinking Move; false for knowledge/skill units.
-- Return ONLY valid JSON with "message" FIRST: {"message": string, "demonstrated_crux_index": number|null, "suggested_units": [{"text": string, "kind": string, "observe_only": boolean}]}`;
+- suggested_units: ONLY when a genuinely reusable, concrete unit of understanding clearly crystallizes from what the learner just demonstrated or unpacked, include 1 (at most 2) crisp, single-claim one-sentence unit(s) — each independently gradable with ONE question and ONE acceptance criterion (no example lists or multi-fact paragraphs). Most clarification turns should return []. Set observe_only=true ONLY for a meta-cognitive Thinking Move; false for knowledge/skill units.
+- Return ONLY valid JSON with "message" FIRST: {"message": string, "demonstrated_crux_index": number|null, "suggested_units": [{"text": string, "kind": string, "observe_only": boolean, "check_question": string, "check_accepts": string}]}`;
 
     const thread = input.turns
       .slice(-20)
@@ -5577,17 +5600,24 @@ Rules:
       const parsed = parseJudgeJson<{
         message?: string;
         demonstrated_crux_index?: number | null;
-        suggested_units?: { text?: string; kind?: string; observe_only?: boolean }[];
+        suggested_units?: {
+          text?: string;
+          kind?: string;
+          observe_only?: boolean;
+          check_question?: unknown;
+          check_accepts?: unknown;
+        }[];
       }>(raw);
       if (parsed && typeof parsed.message === "string" && parsed.message.trim()) {
         const suggested = Array.isArray(parsed.suggested_units)
           ? parsed.suggested_units
-              .filter((u): u is { text: string; kind?: string; observe_only?: boolean } => typeof u?.text === "string" && u.text.trim().length > 4)
               .slice(0, 2)
-              .map((u) => ({
-                text: u.text.trim(),
-                kind: typeof u.kind === "string" && u.kind.trim() ? u.kind.trim() : u.observe_only ? "thinking move" : "result",
-                observe_only: Boolean(u.observe_only),
+              .map((u) => validateUnitAtomicity(u, { defaultKind: "result" }))
+              .filter((r) => r.valid && r.unit)
+              .map((r) => ({
+                text: r.unit!.text,
+                kind: r.unit!.kind,
+                observe_only: r.unit!.observe_only,
               }))
           : [];
         const demoIdx =

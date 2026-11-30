@@ -234,6 +234,102 @@ export function hasCompoundQuestionDemand(text: string): boolean {
   return false;
 }
 
+export interface UnitAtomicityInput {
+  text?: unknown;
+  kind?: unknown;
+  observe_only?: unknown;
+  told?: unknown;
+  rests_on?: unknown;
+  check_question?: unknown;
+  check_accepts?: unknown;
+}
+
+export interface ValidatedAtomicUnit {
+  text: string;
+  kind: string;
+  observe_only: boolean;
+  told: boolean;
+  rests_on?: string[] | undefined;
+}
+
+export interface UnitAtomicityResult {
+  valid: boolean;
+  unit?: ValidatedAtomicUnit | undefined;
+  needsRewrite: boolean;
+  reasons: string[];
+}
+
+/**
+ * Validates the shape, prerequisite links, and atomicity signals of a candidate unit at birth.
+ * Length/list/compound-check flags set `needsRewrite: true` so the generator can run a 1-shot
+ * tightening rewrite rather than hard-rejecting legitimate formulas or contrasts.
+ */
+export function validateUnitAtomicity(
+  raw: UnitAtomicityInput | null | undefined,
+  opts?: { validPrereqIds?: ReadonlySet<string>; defaultKind?: string },
+): UnitAtomicityResult {
+  if (!raw || typeof raw.text !== "string") {
+    return { valid: false, needsRewrite: false, reasons: ["missing text"] };
+  }
+  const text = raw.text.trim();
+  if (text.length <= 4) {
+    return { valid: false, needsRewrite: false, reasons: ["text too short"] };
+  }
+
+  const observe_only = Boolean(raw.observe_only);
+  const defaultKind = opts?.defaultKind ?? "move";
+  const kind =
+    typeof raw.kind === "string" && raw.kind.trim()
+      ? raw.kind.trim()
+      : observe_only
+        ? "thinking move"
+        : defaultKind;
+  const told = Boolean(raw.told);
+
+  let rests_on: string[] | undefined;
+  if (!observe_only && Array.isArray(raw.rests_on)) {
+    const seen = new Set<string>();
+    const filtered: string[] = [];
+    for (const entry of raw.rests_on) {
+      if (typeof entry !== "string") continue;
+      const id = entry.trim();
+      if (!id || seen.has(id)) continue;
+      if (opts?.validPrereqIds && !opts.validPrereqIds.has(id)) continue;
+      seen.add(id);
+      filtered.push(id);
+      if (filtered.length >= 3) break;
+    }
+    if (filtered.length > 0) rests_on = filtered;
+  }
+
+  const reasons: string[] = [];
+  if (text.length > 260) {
+    reasons.push(`text exceeds 260 chars (${text.length})`);
+  }
+  if (/^\s*(?:[-*•]|\d+[.)])\s+/m.test(text)) {
+    reasons.push("text contains bullet/list items");
+  }
+  if (typeof raw.check_question === "string" && raw.check_question.trim() && hasCompoundQuestionDemand(raw.check_question)) {
+    reasons.push("check_question asks multiple things");
+  }
+  if (typeof raw.check_accepts === "string" && /\s+AND\s+/.test(raw.check_accepts)) {
+    reasons.push("check_accepts joins multiple criteria with AND");
+  }
+
+  return {
+    valid: true,
+    unit: {
+      text,
+      kind,
+      observe_only,
+      told,
+      ...(rests_on ? { rests_on } : {}),
+    },
+    needsRewrite: reasons.length > 0,
+    reasons,
+  };
+}
+
 /**
  * Maximum request/criterion counts allowed by contract policy:
  * - Synthesis (multi-unit): up to 2 requests, 3 criteria

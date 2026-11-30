@@ -1304,59 +1304,61 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
           learnerMemory?: string;
         }[] = [];
         const warmMem = learnerMemoryOf(store);
-        for (const [idx, u] of meta.suggested_units.entries()) {
-          if (isNearDuplicate(u.text, currentActiveTexts)) continue;
-          currentActiveTexts.push(u.text);
-          const unit_id = uuidv7(now + idx);
-          const validRestsOn = u.observe_only
-            ? []
-            : Array.from(
-                new Set(
-                  (u.rests_on ?? []).filter((pid) => {
-                    const target = store.state.units[pid];
-                    return Boolean(target && target.status === "active" && !target.observe_only && pid !== unit_id);
-                  }),
-                ),
-              ).slice(0, 3);
-          const unitTopic = meta.title || liveBeforeCommit.title;
-          store.append([
-            makeEvent(
-              "unit.found",
-              {
-                unit_id,
-                text: u.text,
-                kind: u.kind || (u.observe_only ? "thinking move" : "move"),
-                topic: unitTopic,
-                rests_on: validRestsOn,
-                origin: u.observe_only ? "observed" : "need",
-                told: Boolean(u.told),
-                observe_only: u.observe_only,
-                message_id: null,
-              },
-              { id: uuidv7(now + idx), device_id: DRILL_DEVICE, ts: now + idx },
-            ),
-          ]);
-          added_units.push({ unit_id, text: u.text, kind: u.kind, observe_only: u.observe_only });
-          if (!u.observe_only) {
-            warmQueue.push({
-              userId,
-              unit: { id: unit_id, text: u.text, kind: u.kind, topic: unitTopic },
-              restsOn: validRestsOn.map((pid) => store.state.units[pid]?.text ?? pid),
-              depth: validRestsOn.length > 0 ? "rebuild" : "recall",
-              learnerMemory: warmMem,
-            });
+        const updated = store.runInTransaction(() => {
+          for (const [idx, u] of meta.suggested_units.entries()) {
+            if (isNearDuplicate(u.text, currentActiveTexts)) continue;
+            currentActiveTexts.push(u.text);
+            const unit_id = uuidv7(now + idx);
+            const validRestsOn = u.observe_only
+              ? []
+              : Array.from(
+                  new Set(
+                    (u.rests_on ?? []).filter((pid) => {
+                      const target = store.state.units[pid];
+                      return Boolean(target && target.status === "active" && !target.observe_only && pid !== unit_id);
+                    }),
+                  ),
+                ).slice(0, 3);
+            const unitTopic = meta.title || liveBeforeCommit.title;
+            store.append([
+              makeEvent(
+                "unit.found",
+                {
+                  unit_id,
+                  text: u.text,
+                  kind: u.kind || (u.observe_only ? "thinking move" : "move"),
+                  topic: unitTopic,
+                  rests_on: validRestsOn,
+                  origin: u.observe_only ? "observed" : "need",
+                  told: Boolean(u.told),
+                  observe_only: u.observe_only,
+                  message_id: null,
+                },
+                { id: uuidv7(now + idx), device_id: DRILL_DEVICE, ts: now + idx },
+              ),
+            ]);
+            added_units.push({ unit_id, text: u.text, kind: u.kind, observe_only: u.observe_only });
+            if (!u.observe_only) {
+              warmQueue.push({
+                userId,
+                unit: { id: unit_id, text: u.text, kind: u.kind, topic: unitTopic },
+                restsOn: validRestsOn.map((pid) => store.state.units[pid]?.text ?? pid),
+                depth: validRestsOn.length > 0 ? "rebuild" : "recall",
+                learnerMemory: warmMem,
+              });
+            }
           }
-        }
+          return store.updateExplorationCrystallization(
+            explorationId,
+            totalTurnsSnapshot,
+            added_units,
+            null,
+            now,
+          );
+        });
         if (warmQueue.length > 0) {
           judge.warmPrompts(warmQueue);
         }
-        const updated = store.updateExplorationCrystallization(
-          explorationId,
-          totalTurnsSnapshot,
-          added_units,
-          null,
-          now,
-        );
         // If newer turns arrived while crystallizing, re-arm idle settle so they are never skipped.
         const latestTotal = updated ? (updated.total_turns ?? updated.turns.length) : 0;
         if (updated && latestTotal > totalTurnsSnapshot) {
@@ -5580,29 +5582,44 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
           .map((u) => u.text);
         const added_units: { unit_id: string; text: string; kind: string; observe_only: boolean }[] = [];
         const now = Date.now();
-        for (const [idx, u] of res.suggested_units.entries()) {
-          if (isNearDuplicate(u.text, activeUnitTexts)) continue;
-          activeUnitTexts.push(u.text);
-          const unit_id = uuidv7(now + idx);
-          store.append([
-            makeEvent(
-              "unit.found",
-              {
-                unit_id,
-                text: u.text,
-                kind: u.kind || (u.observe_only ? "thinking move" : "result"),
-                topic: frontier.title,
-                rests_on: [],
-                origin: u.observe_only ? "observed" : "need",
-                told: !Boolean(body?.test_me) && res.demonstrated_crux_index == null,
-                observe_only: u.observe_only,
-                message_id: null,
-              },
-              { id: uuidv7(now + idx), device_id: DRILL_DEVICE, ts: now + idx },
-            ),
-          ]);
-          added_units.push({ unit_id, text: u.text, kind: u.kind, observe_only: u.observe_only });
-        }
+        const nextDemo = new Set(frontier.demonstrated_cruxes);
+        if (typeof res.demonstrated_crux_index === "number") nextDemo.add(res.demonstrated_crux_index);
+        store.runInTransaction(() => {
+          for (const [idx, u] of res.suggested_units.entries()) {
+            if (isNearDuplicate(u.text, activeUnitTexts)) continue;
+            activeUnitTexts.push(u.text);
+            const unit_id = uuidv7(now + idx);
+            store.append([
+              makeEvent(
+                "unit.found",
+                {
+                  unit_id,
+                  text: u.text,
+                  kind: u.kind || (u.observe_only ? "thinking move" : "result"),
+                  topic: frontier.title,
+                  rests_on: [],
+                  origin: u.observe_only ? "observed" : "need",
+                  told: !Boolean(body?.test_me) && res.demonstrated_crux_index == null,
+                  observe_only: u.observe_only,
+                  message_id: null,
+                },
+                { id: uuidv7(now + idx), device_id: DRILL_DEVICE, ts: now + idx },
+              ),
+            ]);
+            added_units.push({ unit_id, text: u.text, kind: u.kind, observe_only: u.observe_only });
+          }
+          const nextTurns = res.failed
+            ? frontier.turns
+            : [
+                ...frontier.turns,
+                {
+                  user: body?.test_me ? "Test me" : reply,
+                  coach: res.message,
+                  ...(added_units.length > 0 ? { added: added_units } : {}),
+                },
+              ].slice(-40);
+          store.updateBriefingProgress(frontier.id, nextTurns, [...nextDemo].sort((a, b) => a - b), now);
+        });
         if (added_units.length > 0) {
           const briefingMem = learnerMemoryOf(store);
           judge.warmPrompts(
@@ -5611,20 +5628,6 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
               .map((u) => ({ userId: user.id, unit: { id: u.unit_id, text: u.text, kind: u.kind, topic: frontier.title }, restsOn: [], depth: "recall" as Depth, learnerMemory: briefingMem })),
           );
         }
-
-        const nextDemo = new Set(frontier.demonstrated_cruxes);
-        if (typeof res.demonstrated_crux_index === "number") nextDemo.add(res.demonstrated_crux_index);
-        const nextTurns = res.failed
-          ? frontier.turns
-          : [
-              ...frontier.turns,
-              {
-                user: body?.test_me ? "Test me" : reply,
-                coach: res.message,
-                ...(added_units.length > 0 ? { added: added_units } : {}),
-              },
-            ].slice(-40);
-        store.updateBriefingProgress(frontier.id, nextTurns, [...nextDemo].sort((a, b) => a - b), now);
 
         return {
           message: res.message,

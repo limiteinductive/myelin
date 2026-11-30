@@ -24,6 +24,7 @@ import {
   renderExercisePrompt,
   Stores,
   validateExerciseV2,
+  validateUnitAtomicity,
   type AgentPrincipal,
   type ExerciseV2,
 } from "../src/index.js";
@@ -1574,5 +1575,120 @@ describe("ExerciseV2 contract & server-owned turn decision engine (Slices 1-3)",
 
     stores.close();
     reg.close();
+  });
+
+  it("validates unit atomicity signals and triggers a 1-shot tightening rewrite in crystallizeExploration", async () => {
+    const validIds = new Set(["u_1", "u_2", "u_3", "u_4"]);
+
+    // 1. Clean atomic claim with rests_on filtering, dedupe, and 3-item cap
+    const ok = validateUnitAtomicity(
+      {
+        text: "Under $\\epsilon \\to 0$, RMSNorm($\\gamma=1$) projects $x$ onto the $\\sqrt{d}$-sphere, so its Jacobian is orthogonal to $\\hat{x}$.",
+        kind: "result",
+        observe_only: false,
+        told: false,
+        rests_on: ["u_1", "u_missing", "u_1", "u_2", "u_3", "u_4"],
+        check_question: "Why is the RMSNorm Jacobian orthogonal to the normalized output?",
+        check_accepts: "RMSNorm projects onto a constant-norm sphere, so perturbations along the output ray vanish.",
+      },
+      { validPrereqIds: validIds },
+    );
+    expect(ok.valid).toBe(true);
+    expect(ok.needsRewrite).toBe(false);
+    expect(ok.reasons).toEqual([]);
+    expect(ok.unit?.rests_on).toEqual(["u_1", "u_2", "u_3"]);
+
+    // 2. Rejects empty/short text and strips rests_on on observe_only thinking moves
+    expect(validateUnitAtomicity({ text: "tiny" }).valid).toBe(false);
+    const habit = validateUnitAtomicity(
+      { text: "Test tensor shape identities on a D=2 toy example before simplifying.", observe_only: true, rests_on: ["u_1"] },
+      { validPrereqIds: validIds },
+    );
+    expect(habit.valid).toBe(true);
+    expect(habit.unit?.kind).toBe("thinking move");
+    expect(habit.unit?.rests_on).toBeUndefined();
+
+    // 3. Flags length > 260, bullet lists, compound check_question, and AND in check_accepts
+    const bloated = validateUnitAtomicity({
+      text: "A".repeat(265),
+      check_question: "Why does ATAC-seq peak at A, and what regulatory element does A represent?",
+      check_accepts: "Mentions chromatin openness AND identifies active promoters or enhancers.",
+    });
+    expect(bloated.valid).toBe(true);
+    expect(bloated.needsRewrite).toBe(true);
+    expect(bloated.reasons.length).toBe(3);
+
+    const bulleted = validateUnitAtomicity({
+      text: "LayerNorm facts:\n- subtracts mean\n- divides by std",
+    });
+    expect(bulleted.valid).toBe(true);
+    expect(bulleted.needsRewrite).toBe(true);
+    expect(bulleted.reasons).toContain("text contains bullet/list items");
+
+    // 4. crystallizeExploration runs exactly one tightening pass when flagged and dedupes batch duplicates
+    const seenPrompts: string[] = [];
+    let call = 0;
+    const mockFetch: typeof fetch = async (_url, init) => {
+      call++;
+      seenPrompts.push(String(init?.body ?? ""));
+      const payload =
+        call === 1
+          ? {
+              title: "ATAC-seq accessibility",
+              suggested_units: [
+                {
+                  text: "ATAC-seq peaks indicate open chromatin; open regions are often active promoters, enhancers, or insulators across cell types, whereas closed heterochromatin blocks Tn5 transposase insertion and produces flat tracks even with identical copy number and sequencing depth.",
+                  kind: "mechanism",
+                  observe_only: false,
+                  told: true,
+                  rests_on: ["u_1"],
+                  check_question: "Why does ATAC-seq peak at A, and what regulatory element is A?",
+                  check_accepts: "Explains chromatin accessibility AND names promoters or enhancers.",
+                },
+              ],
+            }
+          : {
+              title: "ATAC-seq accessibility",
+              suggested_units: [
+                {
+                  text: "ATAC-seq peaks where chromatin is physically open to Tn5 insertion, independent of DNA copy number.",
+                  kind: "mechanism",
+                  observe_only: false,
+                  told: true,
+                  rests_on: ["u_1", "u_invalid"],
+                  check_question: "Why can two equal-copy-number loci produce a peak vs a flat ATAC-seq track?",
+                  check_accepts: "Tn5 only inserts into physically open, accessible chromatin.",
+                },
+                {
+                  // Duplicate of unit 1 -> deduped cleanly
+                  text: "ATAC-seq peaks where chromatin is physically open to Tn5 insertion, independent of DNA copy number.",
+                  kind: "mechanism",
+                  observe_only: false,
+                  told: true,
+                  rests_on: [],
+                },
+              ],
+            };
+      return new Response(
+        JSON.stringify({ choices: [{ message: { content: JSON.stringify(payload) } }] }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    };
+
+    const judge = new FastJudge({ apiKey: "test-key", fetchFn: mockFetch });
+    const res = await judge.crystallizeExploration({
+      title: "ATAC-seq",
+      turns: [{ user: "Why does ATAC-seq peak?", coach: "Because Tn5 cuts physically accessible chromatin." }],
+      existingUnits: [{ id: "u_1", text: "DNA wraps around nucleosomes in chromatin." }],
+      alreadyCrystallized: [],
+      activeHabits: [],
+    });
+    expect(call).toBe(2);
+    expect(seenPrompts[1]).toContain("IMPORTANT TIGHTENING PASS");
+    expect(res.suggested_units).toHaveLength(1);
+    expect(res.suggested_units[0]!.text).toBe(
+      "ATAC-seq peaks where chromatin is physically open to Tn5 insertion, independent of DNA copy number.",
+    );
+    expect(res.suggested_units[0]!.rests_on).toEqual(["u_1"]);
   });
 });
