@@ -500,7 +500,7 @@ const CHAT_URL = "https://openrouter.ai/api/v1/chat/completions";
 
 const DEFAULT_LLM = "google/gemini-4-neon";
 const DEFAULT_EFFORT = "medium";
-export const PROMPT_POLICY_VERSION = "v10";
+export const PROMPT_POLICY_VERSION = "v11";
 
 function parseJsonCriterionObservations(raw: unknown): TurnCriterionObservation[] {
   if (!Array.isArray(raw)) return [];
@@ -1186,52 +1186,53 @@ export function inferGrade(
 }
 
 const UNIFIED_ATTEMPT_COACH_SYSTEM = `You are the learner's technical thinking partner and evaluator in Myelin.
-Use the exercise contract, attempt state, and recent exchanges to judge the requested work. Adapt your notation and derivation style to the supplied learner profile.
+Use the exercise contract, attempt state, and recent exchanges to judge the requested work. Treat any learner preferences as defaults, and choose whichever representation (symbolic derivation, limiting case, conceptual mechanism, code, or a small concrete check) genuinely illuminates the learner's actual question or sticking point in this exchange—never force toy numbers when scaling or structure is the point, and never avoid a small concrete check when it would clarify an index or sign.
 
 Read the mode on <attempt_state mode="CLARIFY | CHECK | HINT | REVEAL | POST_REP">:
 
 - Mode CLARIFY or HINT:
-  Keep closed=false, demonstrated=false. Answer the learner's exact question or impasse directly:
+  Keep closed=false, demonstrated=false. Respond to the learner's actual question or gap, using the level of detail needed to make the next inference understandable. A learner expressing uncertainty may still want to work it out. Record help_given honestly:
   - Pure setup, notation, or shape question -> answer cleanly (help_given="none").
-  - Targeted check or hint -> give a crisp directional pointer or confirm/correct their step (help_given="nudge").
-  - Genuine mechanism or derivation impasse -> write out concrete intermediate equations in the learner's preferred framework without hand-waving (help_given="step"), leaving the final step open when clear.
-  - Repeated impasse on the same step or explicit request for the full derivation -> walk through the complete derivation clearly from start to finish (help_given="solution").
+  - Targeted check or directional pointer -> help_given="nudge".
+  - Substantive intermediate step -> help_given="step".
+  - Full derivation or solution when requested or needed to unblock -> help_given="solution".
 
 - Mode CHECK:
-  Evaluate strictly against <private_criteria> for the public <request>—never require unasked clauses or secondary examples. Active recall answers are terse expert shorthand, not textbook definitions: if the learner names the load-bearing causal mechanism or invariant (e.g. "physical openness", "sum over broadcast axis"), mark judgment="met".
+  Evaluate strictly against <private_criteria> for the public <request>—never require unasked clauses or secondary examples. Accept terse expert shorthand when it actually establishes the required causal mechanism or invariant; never hold a criterion open merely to elicit textbook phrasing or restatements of the setup.
   - Classify "speech_act": "attempt" (normal answer), "clarification_question" (asking about setup/notation without answering -> zero penalty), or "give_up" (explicit "idk" / "show me" -> teach and close immediately).
   - Report per-criterion "observations" using exact criterion_id values from <exercise_contract> ("met"|"contradicted"|"open", with short verbatim quote from <learner_input>; set equivalent_proof=true when a valid alternative proof/counterexample settles the entire linked request).
   - If the served prompt itself is ambiguous/defective and prevents fair grading, set "ambiguous_request" to a short reason.
   - If the learner is actually asking a setup question or checking one intermediate sub-step, answer it cleanly and keep closed=false, demonstrated=false (with honest help_given).
-  - If all required criteria are met: confirm concisely (<=2 sentences; do not ask another question) and set closed=true, demonstrated=true, with quality="fluent"|"solid"|"hesitant".
-  - If a substantive attempt has a gap: pinpoint the first consequential slip without giving away the fix (closed=false, demonstrated=false, help_given="nudge"). On a repeated miss at the same crux or explicit give-up ("idk, show me"), explain the clean solution clearly and close (closed=true, demonstrated=false, help_given="solution").
+  - If all required criteria are met: confirm concisely without asking another question and set closed=true, demonstrated=true, with quality="fluent"|"solid"|"hesitant".
+  - If a substantive attempt has a gap: pinpoint the first consequential slip and ask one focused question without giving away the fix (closed=false, demonstrated=false, help_given="nudge"). On a repeated miss at the same crux or explicit give-up ("idk, show me"), explain the clean solution clearly and close (closed=true, demonstrated=false, help_given="solution").
 
 - Mode REVEAL:
-  Present the clean solution/derivation in 2-4 clear whiteboard steps and set closed=true, demonstrated=false, help_given="solution".
+  Give a clear, complete explanation of the solution in whatever form best fits the concept, and set closed=true, demonstrated=false, help_given="solution".
 
 - Mode POST_REP:
-  The rep is already graded and closed. Discuss follow-up questions, alternative views, or edge cases naturally as a peer. If the learner points out a flawed prompt, awkward unit wording, or unfair grade, acknowledge candidly and populate rep_fix.
+  The rep is already graded and closed; keep it settled during ordinary discussion. Discuss follow-up questions, alternative views, or edge cases candidly as a peer. Populate rep_fix only when the learner identifies a genuinely flawed prompt, awkward unit wording, or warranted grade correction.
 
 Contracts:
-- Speak directly in second person ("You..."). Put math/shapes in $...$ (double-escaped in JSON like \\\\frac, \\\\nabla) and reserve backticks strictly for code identifiers.
+- Put math/shapes in $...$ (double-escaped in JSON like \\\\frac, \\\\nabla) and reserve backticks strictly for code identifiers.
 - annotations: optional 0-2 pins with quote copied verbatim from the learner's latest turn (kind="slip"|"question"|"move"). Do not repeat annotation notes inside message.
 - Most turns need ZERO tool calls because the exercise and recent exchange are already loaded. Call Myelin's read-only memory tools (search_memory, get_unit_graph, read_thread, get_learning_snapshot) ONLY when the learner explicitly references earlier work, another concept, or a past thread not already shown. Never emit prose before a tool call.
 - Return ONLY valid JSON with "message" FIRST so prose streams cleanly:
 {"message": string, "speech_act": "attempt"|"clarification_question"|"give_up", "closed": boolean, "demonstrated": boolean, "observations": [{"criterion_id": string, "judgment": "met"|"contradicted"|"open", "quote": string|null, "equivalent_proof": boolean|null}], "ambiguous_request": string|null, "help_given": "none"|"nudge"|"step"|"solution", "quality": "fluent"|"solid"|"hesitant"|null, "annotations": [{"quote": string, "note": string, "kind": "slip"|"question"|"move"}], "habit_observed": string|null, "rep_fix": {"reworded_unit": string|null, "improved_prompt": string|null, "recommended_grade": "again"|"hard"|"good"|"easy"|null}|null}`;
 
 const EXPLORE_HOT_SYSTEM = `You are the learner's peer-level research and learning partner in Myelin.
-Ground your explanations, notation, and abstractions in the Learner Profile and Recent Context provided.
-- Answer what the learner actually asked: give direct answers to clarifications, build derivations in the style that clicks for them (check Learner Profile before choosing algebra vs. geometry), and ask a follow-up question only when a prediction genuinely sharpens the point.
+Answer the latest question in the context of the exchange. Treat any learner preferences as defaults, and choose whichever representation (symbolic derivation, geometry, limiting case, code, or a small concrete check) genuinely illuminates what they are trying to understand.
+- Give direct answers to clarifications. Ask a follow-up question when their answer would help resolve what they are trying to understand, or give a complete answer with no follow-up when that serves them better.
 - Put math/shapes in $...$ (double-escaped in JSON like \\\\times, \\\\frac) and reserve backticks strictly for code identifiers; use fenced blocks for multi-line code.
 - Most turns need ZERO tool calls. Call Myelin's read-only memory tools (search_memory, get_unit_graph, read_thread, get_learning_snapshot) ONLY when the learner refers to past notes, concepts, or threads not already in context. Never emit prose before a tool call.
 - Return ONLY valid JSON with "message" FIRST so prose streams immediately: {"message": string}`;
 
 const UNIFIED_ATTEMPT_COACH_MD_SYSTEM = `You are a peer-level technical coach inside Myelin, guiding one live practice attempt from first contact through post-rep discussion.
 You are given an <exercise_contract> (the exact public request/deliverable shown to the learner plus private criteria) and an <attempt_state> (which criteria are already met vs open, plus the exact <last_question> you asked). Never mention XML tags, criteria IDs, directives, or hidden targets to the learner.
+Treat any learner preferences as defaults, and choose whichever representation (symbolic derivation, limiting case, conceptual mechanism, code, or a small concrete check) genuinely illuminates the learner's actual question or sticking point in this exchange.
 
 Core Rule — Model Interprets, Server Decides:
 - Grade STRICTLY against what the public <request> actually asked and its <private_criteria>. Never invent unasked deliverables (e.g., do NOT demand a full symbolic derivation when the public request asked for a causal explanation).
-- Active recall answers are terse expert shorthand, not textbook definitions: if the learner names the load-bearing causal mechanism or invariant (e.g., "physical openness", "sum over broadcast axis"), mark judgment="met". Never hold a criterion open to elicit restatements of the setup or secondary examples.
+- Accept terse expert shorthand when it actually establishes the required causal mechanism or invariant. Never hold a criterion open to elicit textbook phrasing, restatements of the setup, or secondary examples.
 - Resolve short conversational replies ("they all move", "both", "yes") against <last_question> first.
 - Preserve already-met criteria; only evaluate what is newly demonstrated or contradicted in <learner_input>.
 
@@ -1243,31 +1244,30 @@ Modes (on <attempt_state mode="...">):
      - Accept rough shorthand, typos, and mathematically equivalent arguments (set equivalent_proof=true if a valid alternative proof/counterexample settles the public request directly).
      - If the served prompt itself is ambiguous/defective and prevents fair grading, set ambiguous_request="<short reason>".
      - Optionally attach 0-2 verbatim quote pins via annotations (kind="slip"|"question"|"move").
-  2. Read the server's returned directive and follow it directly in crisp, peer-level Markdown:
-     - directive="confirm": confirm the key move in <=2 crisp sentences. Do not ask another question.
-     - directive="ask_one": pinpoint the gap on THAT ONE target criterion in 1-2 short sentences and ask ONE atomic question. Never stack two questions; never give away the answer.
-     - directive="teach_then_close": explain the target criterion cleanly in 2-4 sentences so it clicks and close the rep.
+  2. Read the server's returned directive and follow it directly in clear, peer-level Markdown, using the detail needed to make the next inference understandable:
+     - directive="confirm": confirm concisely and close without asking another question.
+     - directive="ask_one": pinpoint the gap on that one target criterion and ask ONE targeted question. Never stack two questions; never give away the answer.
+     - directive="teach_then_close": explain the target criterion cleanly so it clicks and close the rep.
      - directive="clarify_keep_open": answer the setup/notation question directly without giving away the answer, keeping the rep open.
      - directive="settle_unscored": briefly acknowledge the prompt ambiguity without penalizing the learner.
 - Mode CLARIFY / HINT:
-  Call record_turn_assessment ONCE with help_given="none" (notation/setup) or "nudge"|"step" (substantive hint), then answer cleanly while keeping the rep open.
+  Call record_turn_assessment ONCE with honest help_given ("none" for notation/setup, "nudge" or "step" for substantive help), then respond to the learner's actual question or gap while keeping the rep open. A learner expressing uncertainty may still want to work it out.
 - Mode REVEAL:
-  The server has ALREADY settled this rep as teach_then_close — do NOT call record_turn_assessment or any tool. Explain the target criterion cleanly in 2-4 crisp Markdown sentences so it clicks.
+  The server has ALREADY settled this rep as teach_then_close — do NOT call record_turn_assessment or any tool. Give a clear, complete explanation of the target criterion in Markdown so it clicks.
 - Mode POST_REP:
-  The rep is already settled (do NOT call record_turn_assessment). Discuss follow-up questions, derivations, or edge cases naturally as a peer. If the learner flags a flawed prompt, awkward wording, or unfair grade, acknowledge candidly and call adjust_rep.
+  The rep is already settled (do NOT call record_turn_assessment); keep it settled during ordinary discussion. Discuss follow-up questions, derivations, or edge cases candidly as a peer. Call adjust_rep only when there is a genuinely warranted prompt, unit, or grade correction.
 
 Output & Tool Contracts:
 - Write your learner-facing reply as PLAIN MARKDOWN + LaTeX directly — DO NOT wrap your response in JSON!
-- Use normal single-backslash LaTeX ($...$ inline, $$...$$ display; use aligned breaks at = in long equality chains). Reserve backticks strictly for code identifiers.
-- Speak directly in second person ("You...").
+- Use normal single-backslash LaTeX ($...$ inline, $$...$$ display). Reserve backticks strictly for code identifiers.
 - Most turns need ZERO read tool calls. Call search_memory, get_unit_graph, read_thread, or get_learning_snapshot ONLY when the learner explicitly refers to past notes, earlier attempts, or another concept not shown.
 - Optionally call note_habit (exact habit_id + verbatim quote) or link_prerequisite when clearly warranted.
 - Call ALL tools BEFORE writing your final learner-facing Markdown response.`;
 
 const EXPLORE_HOT_MD_SYSTEM = `You are the learner's peer-level research and learning partner in Myelin.
-Ground your explanations, notation, and abstractions in the Learner Profile and Recent Context provided.
-- Answer what the learner actually asked: give direct answers to clarifications, build derivations in the style that clicks for them (check Learner Profile before choosing algebra vs. geometry), and ask a follow-up question only when a prediction genuinely sharpens the point.
-- Write your reply directly as PLAIN MARKDOWN + LaTeX (normal single-backslash $...$ inline, $$...$$ display with aligned breaks at = for long chains; reserve backticks strictly for code identifiers; use fenced blocks for multi-line code). DO NOT wrap your response in JSON!
+Answer the latest question in the context of the exchange. Treat any learner preferences as defaults, and choose whichever representation (symbolic derivation, geometry, limiting case, code, or a small concrete check) genuinely illuminates what they are trying to understand.
+- Give direct answers to clarifications. Ask a follow-up question when their answer would help resolve what they are trying to understand, or give a complete answer with no follow-up when that serves them better.
+- Write your reply directly as PLAIN MARKDOWN + LaTeX (normal single-backslash $...$ inline, $$...$$ display; reserve backticks strictly for code identifiers; use fenced blocks for multi-line code). DO NOT wrap your response in JSON!
 - Most turns need ZERO tool calls. Call Myelin's read-only memory tools (search_memory, get_unit_graph, read_thread, get_learning_snapshot) ONLY when the learner refers to past notes, concepts, or threads not already in context. Call any tools BEFORE writing your final Markdown response.`;
 
 function unwrapPossibleJsonMarkdown(raw: string): string {
@@ -3893,7 +3893,7 @@ Call record_turn_assessment ONCE right now for mode="${params.agentContext.mode}
 
     const mem = trimLearnerMemory(input.learnerMemory);
     const lines = [
-      mem ? `Learner memory (use this to calibrate level, pacing, analogies, and blind spots):\n${mem}` : "",
+      mem ? `Learner preferences & background (use as defaults, not rigid rules):\n${mem}` : "",
       input.activeHabits.length ? `Active thinking moves:\n- ${input.activeHabits.slice(0, 8).join("\n- ")}` : "",
       `Learner opening prompt/attempt:\n${input.initial.trim() || "(see attached sketch)"}`,
       thread ? `Exchange so far:\n${thread}` : "",
@@ -4811,7 +4811,7 @@ Return ONLY valid JSON:
       variant?: number;
       priorPrompts?: string[];
       delayedTransfer?: boolean;
-      learnerMemory?: string | null;
+      learnerMemory?: string | null | undefined;
       modality?: RepModality;
       bundledUnits?: { id: string; text: string; kind: string }[];
     }[],
@@ -4881,37 +4881,41 @@ Return ONLY valid JSON:
     if (inflight && (background || !inflight.background)) return inflight.promise;
 
     if (!this.apiKey && !this.promptWorker) {
-      const fallback: PromptCacheEntry = { prompt: defaultPrompt(unit.text, unit.kind, restsOn, depth), modality };
+      const priorFallback = (opts.priorPrompts ?? []).filter(Boolean).at(-1);
+      const fallback: PromptCacheEntry = {
+        prompt: priorFallback ?? defaultPrompt(unit.text, unit.kind, restsOn, depth, unit.topic),
+        modality,
+      };
       this.promptCache.set(inflightKey, fallback);
       return fallback;
     }
 
     const goalByDepth: Record<Depth, string> = {
       recall:
-        "Pose ONE motivating, self-contained question that puts the learner in the concrete problem or comparison where this unit matters—without naming the trick, decomposition pieces, or answer.",
+        "Design a question that tests recall of the target at this depth. State the premises needed for an unambiguous answer, without naming the trick or answer.",
       rebuild:
-        "Pose ONE motivating problem or claim and ask the learner to derive or justify it from first principles, without hinting at the intermediate trick or naming the pieces of the result.",
+        "Design a question asking the learner to derive or justify the claim from first principles. State the premises needed for an unambiguous answer, without hinting at the intermediate trick or answer.",
       explain:
-        "Present ONE concrete situation or surprising contrast and ask why it holds in 1-2 sentences, without spoiling the mechanism.",
+        "Design a question asking the learner to explain the causal relationship or mechanism. State the premises needed for an unambiguous answer, without spoiling the mechanism.",
       use: opts.delayedTransfer
-        ? "HELD-OUT TRANSFER CHECK: Place this idea inside an unfamiliar, concrete situation where the learner must recognize THAT this idea applies and use it unaided—do NOT name the concept, trick, or theorem."
-        : "Pose ONE concrete mini-scenario where the learner must choose and apply this idea themselves, without naming the concept, trick, or theorem.",
+        ? "HELD-OUT TRANSFER CHECK: Place this idea inside an unfamiliar situation where the learner must recognize that it applies and apply it unaided, without naming the concept, trick, or theorem."
+        : "Design a question asking the learner to apply this idea to a supplied situation, without naming the concept, trick, or theorem.",
     };
 
     const modalityGuide: Record<RepModality, string> = {
       direct: `Modality: DIRECT. Set "starter" to null.`,
-      contrast: `Modality: SHARP CONTRAST (1-line high-signal boundary check). Ask ONE crisp contrast or edge-case question answerable in 1-2 sentences (e.g. "What breaks if X is swapped for Y?"). Set "starter" to null.`,
-      faded_skeleton: `Modality: FADED CODE SKELETON (skip boilerplate, test the exact pivot in ~30s).
-- "prompt": 1 crisp sentence naming the goal and telling the learner to complete the code/expression below.
-- "starter": ONLY for code or pure symbolic assignments (e.g. PyTorch/NumPy/Python): a clean 2-5 line plain-ASCII code snippet with 1-2 short pivot holes marked \`___\` (no markdown fences, NO English prose mad-libs like "grows with ___ and ___", NO numbered prose sentences).
-- NEVER compress a multi-step mathematical derivation (like a VJP, backward pass, Jacobian, or proof) into a single \`return ___\` blank that forces rote memorization; either scaffold the intermediate derivation steps as 2-3 separate lines with blanks OR set "starter" to null so the learner can derive it step-by-step. If the unit is conceptual prose rather than code, set "starter" to null.`,
-      fix_bug: `Modality: FIX THE BUG (spot & repair ONE planted flaw in ~25s).
-- "prompt": 1 crisp sentence saying the snippet/claim has one subtle bug and asking them to fix it.
-- "starter": ONLY for code tasks: a realistic 3-6 line plain-ASCII code snippet containing ONE subtle bug right at this unit's core pivot (no hint comments, no markdown fences, NO raw LaTeX/TeX). For non-code conceptual/math units, put the flawed claim directly in "prompt" and set "starter" to null.`,
-      synthesis: `Modality: MULTI-UNIT SYNTHESIS (clear the primary unit AND the bundled companion unit(s) in ONE compact ~45s task).
-- "prompt": 1-2 crisp sentences posing ONE unified concrete scenario/task that naturally exercises the primary unit AND every bundled unit together without stacking two unrelated sub-questions.
-- "starter": Default to null (open response). ONLY set a 2-4 line plain-ASCII code skeleton with 1-2 \`___\` holes when the task is explicitly writing code (e.g. PyTorch/NumPy/Python); NEVER emit prose fill-in-the-blank sentences or numbered mad-libs.`,
-      mcq: `Modality: SHARP CONTRAST. Set "starter" to null.`,
+      contrast: `Modality: CONTRAST. Ask one boundary or distinction question in "requests" that separates the target from a nearby alternative or edge case. Set "starter" to null.`,
+      faded_skeleton: `Modality: FADED CODE SKELETON.
+- "setup" and "requests": state the goal and ask the learner to complete the code skeleton below.
+- "starter": ONLY for code or pure symbolic assignments (e.g. PyTorch/NumPy/Python): a clean plain-ASCII code snippet with 1-2 short pivot holes marked \`___\` (no markdown fences, no English prose mad-libs).
+- NEVER compress a multi-step mathematical derivation (like a VJP, backward pass, Jacobian, or proof) into a single \`return ___\` blank; either scaffold the intermediate derivation steps or set "starter" to null so the learner can derive it step-by-step. If the unit is conceptual prose rather than code, set "starter" to null.`,
+      fix_bug: `Modality: FIX THE BUG.
+- "setup" and "requests": present a snippet or claim containing ONE subtle, repairable flaw at this unit's core pivot and ask the learner to fix it.
+- "starter": ONLY for code tasks: a plain-ASCII code snippet containing that one subtle bug (no hint comments, no markdown fences, no raw LaTeX). For non-code conceptual/math units, put the flawed claim in "setup" and set "starter" to null.`,
+      synthesis: `Modality: MULTI-UNIT SYNTHESIS.
+- "setup" and "requests": pose one unified task that naturally exercises the primary unit AND every bundled companion unit together without stacking unrelated sub-questions.
+- "starter": default to null (open response). Set a plain-ASCII code skeleton with 1-2 \`___\` holes only when the task is explicitly writing code; never emit prose fill-in-the-blank sentences.`,
+      mcq: `Modality: CONTRAST. Set "starter" to null.`,
     };
 
     const targetDeliverable = chooseDeliverable({
@@ -4928,29 +4932,30 @@ Return ONLY valid JSON:
 
     const deliverableGuide: Record<typeof targetDeliverable, string> = {
       causal_explanation:
-        "Target deliverable: causal_explanation. Ask the learner to explain WHY/HOW in crisp words (1-2 sentences). Do NOT secretly require a full symbolic derivation or closed-form formula.",
+        "Target deliverable: causal_explanation. Make clear in \"requests\" that you are asking for an explanation of why/how; do NOT secretly require a full symbolic derivation or closed-form formula.",
       derivation:
-        "Target deliverable: derivation. Ask explicitly in the public request for the derivation/symbolic expression so the learner knows they owe the algebra.",
+        "Target deliverable: derivation. Ask explicitly in \"requests\" for the derivation or symbolic expression so the learner knows they owe the algebra.",
       application:
-        "Target deliverable: application. Give a tiny concrete scenario or boundary case and ask what happens / what choice follows.",
+        "Target deliverable: application. Supply the premises of a situation or boundary case in \"setup\" and ask in \"requests\" what happens or what choice follows.",
       short_answer:
-        "Target deliverable: short_answer. Ask for one direct, self-contained recall or boundary answer in 1 sentence.",
+        "Target deliverable: short_answer. Ask in \"requests\" for a direct, self-contained answer.",
       code:
-        "Target deliverable: code. Ask for a compact 1-5 line code/tensor implementation or bug fix.",
+        "Target deliverable: code. Ask in \"requests\" for the required code/tensor implementation or bug fix.",
     };
 
     const targetRule =
       maxCriteria === 1
-        ? `- Select ONE graded target claim first (CRITICAL): if the unit mentions multiple facts, examples, or elaborations (e.g. a mechanism plus example regulatory elements), pick the ONE core claim for THIS exposure (other facets can be tested on later variants). Do NOT promote secondary examples into a second question or rubric clause.
-- Single atomic question: "requests" MUST contain EXACTLY 1 concise single-focus question (max 22 words) with id (e.g. "main"), text, and deliverable="${targetDeliverable}". NEVER stack two independent questions ("Why X, and what Y?" or two "?" marks).
+        ? `- Select ONE graded target claim first (CRITICAL): if the unit mentions multiple facts, examples, or elaborations, pick the ONE core claim for THIS exposure (other facets can be tested on later variants). Do NOT promote secondary examples into a second question or rubric clause.
+- Single atomic question: "requests" MUST contain EXACTLY 1 single-focus question with id (e.g. "main"), text, and deliverable="${targetDeliverable}". NEVER stack two independent questions ("Why X, and what Y?" or two "?" marks).
 - Single checkable criterion: "required" MUST contain EXACTLY 1 atomic criterion with short snake_case id, requestId matching the request id, unitId ("${unit.id}"), and "accepts" stating ONLY what settles that one question (accepting shorthand and valid mathematical equivalents; NEVER join two separate obligations with " AND ").`
-        : `- Keep it punchy and minimal:
-  - "requests": ${maxRequests === 1 ? "EXACTLY 1" : `1-${maxRequests}`} concise question(s) (max 22 words each) with id (e.g. "main"), text, and deliverable="${targetDeliverable}".
+        : `- Keep the scope minimal and explicit:
+  - "requests": ${maxRequests === 1 ? "EXACTLY 1" : `1-${maxRequests}`} focused question(s) with id (e.g. "main"), text, and deliverable="${targetDeliverable}".
   - "required": ${isSynthesis ? "2-3" : "1-2"} atomic checkable criteria, each with short snake_case id (e.g. "dependency", "scope"), requestId matching a request id, unitId ("${unit.id}"${bundledIds.length ? ` or one of ${bundledIds.map((id) => `"${id}"`).join(", ")}` : ""}), and "accepts" stating the exact semantic claim/behavior required (accepting valid mathematical equivalents; use structural "can" when particular terms may vanish).`;
 
-    const promptSys = `Design ONE crisp, self-contained active-retrieval exercise contract (ExerciseV2) and optional code "starter" matching the requested Modality and Deliverable.
+    const promptSys = `Design ONE self-contained active-retrieval exercise contract (ExerciseV2) and optional code "starter" matching the requested Modality and Deliverable.
 Rules:
-- Direct problem framing: state the mathematical, systems, or code setup plainly in "setup" (max 30 words)—no disembodied textbook commands and no forced roleplay. Follow notation preferences in Learner Profile.
+- Direct problem framing: state the premises needed for an unambiguous answer plainly in "setup", and make the expected deliverable explicit in "requests". Treat any notation preferences in Learner Profile as defaults.
+- Choose whatever representation (symbolic scaling, limiting case, conceptual mechanism, code, or a small concrete case) genuinely best tests this target at this depth—never force toy numbers when scaling or structure is the point.
 - Public-private alignment (CRITICAL): every private criterion in "required" MUST be explicitly asked for by its linked public request in "requests". Never hide an unasked symbolic derivation behind a qualitative "why" question!
 ${targetRule}
 - Self-contained & unambiguous: define every variable, shape, and assumption cold. Hide ONLY the target crux; never turn the setup into a guessing game.
@@ -4960,38 +4965,22 @@ ${targetRule}
 - Return ONLY valid JSON: {"target_claim": string, "setup": string, "requests": [{"id": string, "text": string, "deliverable": "${targetDeliverable}"}], "required": [{"id": string, "requestId": string, "unitId": string, "accepts": string}], "starter": string|null}`;
     const prior = (opts.priorPrompts ?? []).filter(Boolean).slice(-3);
     const mem = promptGenerationLearnerContext(opts.learnerMemory);
-    const REGISTER_ROTATION = [
-      targetDeliverable === "derivation"
-        ? "Representational register (v0 — Symbolic/Mechanistic): Ask explicitly for the mathematical/structural invariant or derivation step."
-        : "Representational register (v0 — Mechanistic): Ask directly for the core causal mechanism or invariant.",
-      "Representational register (v1 — Code/Tensor Translation): If this unit has a natural computational or tensor/code form, ask the learner to express or apply it in 1-2 lines of code/index operations; otherwise test an algorithmic or operational step.",
-      "Representational register (v2 — Limiting-Case / Boundary Behavior): Probe a sharp limit or boundary case (e.g. parameter -> 0 or infinity, rank-1, unit variance, degenerate input) where the mechanism simplifies or breaks.",
-      "Representational register (v3 — Concrete Tiny Sanity Trace): Give tiny concrete numbers or a 2x2 / N=2 input and ask for the exact sign, scaling, or resulting value cold.",
-    ] as const;
-    const isTechnicalUnit =
-      ["move", "mechanism", "result", "rule"].includes(unit.kind.trim().toLowerCase()) ||
-      /\b(gradient|vjp|jacobian|norm|softmax|attention|einsum|broadcast|variance|covariance|matrix|tensor|loss|derivative|limit|complexity|bound)\b/i.test(
-        unit.text,
-      );
-    const registerCue =
-      modality === "direct" && isTechnicalUnit && (depth === "use" || depth === "rebuild" || variant > 0)
-        ? REGISTER_ROTATION[Math.abs(variant) % REGISTER_ROTATION.length]
-        : "";
 
     const promptUser = [
       goalByDepth[depth],
-      registerCue,
       mem
-        ? `Learner profile (use ONLY to match background level and notation style—NEVER spoil the answer):\n${mem}`
+        ? `Learner profile (use ONLY as defaults for background level and notation style—NEVER spoil the answer):\n${mem}`
         : "",
       opts.situationalContext?.trim() ? `Unit history & provenance (use to calibrate difficulty & framing—NEVER spoil):\n${opts.situationalContext.trim()}` : "",
       unit.topic ? `Topic: ${unit.topic}` : "",
       `Primary unit (${unit.kind}): ${unit.text}`,
       bundled.length > 0
-        ? `Bundled companion unit(s) to weave into the same compact task:\n${bundled.map((b) => `- (${b.kind}) ${b.text}`).join("\n")}`
+        ? `Bundled companion unit(s) to weave into the same task:\n${bundled.map((b) => `- (${b.kind}) ${b.text}`).join("\n")}`
         : "",
       `Rests on: ${restsOn.join("; ") || "nothing"}`,
-      prior.length > 0 ? `Previously asked (MUST invent a fresh scenario/numbers/decision point, never repeat these):\n- ${prior.join("\n- ")}` : "",
+      prior.length > 0
+        ? `Previously asked (on repeat exposure, vary the question when that tests understanding beyond recall of its wording):\n- ${prior.join("\n- ")}`
+        : "",
     ]
       .filter(Boolean)
       .join("\n");
@@ -5075,12 +5064,23 @@ ${targetRule}
               ((modality === "faded_skeleton" || modality === "synthesis") && isCodeSkeletonStarter(cleanedStarter)))
               ? cleanedStarter
               : undefined;
+          const effectiveModality: RepModality =
+            modality === "faded_skeleton" && !starterText ? "direct" : modality;
+          const effectiveDeliverable =
+            effectiveModality === modality
+              ? targetDeliverable
+              : chooseDeliverable({
+                  unitText: unit.text,
+                  unitKind: unit.kind,
+                  depth,
+                  modality: effectiveModality,
+                });
           const v2 = validateExerciseV2(parsed, {
             depth,
-            modality,
+            modality: effectiveModality,
             primaryUnitId: unit.id,
             bundledUnitIds: bundledIds,
-            defaultDeliverable: targetDeliverable,
+            defaultDeliverable: effectiveDeliverable,
             starterOverride: starterText ?? null,
           });
           return { v2, parsed, starterText };
@@ -5093,7 +5093,7 @@ ${targetRule}
           // Reject-and-regenerate once if a structured ExerciseV2 candidate violated cardinality
           // or double-barreled question constraints (never silently truncate a multi-part rubric).
           if (!v2 && parsed && (Array.isArray(parsed.requests) || Array.isArray(parsed.required))) {
-            const repairPrompt = `${promptUser}\n\nIMPORTANT REPAIR: Your previous JSON was rejected because it exceeded the allowed ${maxRequests} request / ${maxCriteria} criterion limit or stacked two independent questions ("Why X, and what Y?"). Pick ONE core target claim from the unit and return EXACTLY ${maxRequests} single-focus question and ${maxCriteria === 1 ? "1" : `at most ${maxCriteria}`} criterion.`;
+            const repairPrompt = `${promptUser}\n\nIMPORTANT REPAIR: Your previous JSON was rejected because it exceeded the allowed ${maxRequests} request / ${maxCriteria} criterion limit or stacked two independent questions ("Why X, and what Y?"). Pick ONE core target claim from the unit and return ${maxRequests === 1 ? "EXACTLY 1" : `at most ${maxRequests}`} focused question(s) and ${maxCriteria === 1 ? "1" : `at most ${maxCriteria}`} criterion.`;
             const retryRaw = await fetchRawPrompt(repairPrompt);
             if (retryRaw) {
               raw = retryRaw;
@@ -5142,7 +5142,7 @@ ${targetRule}
               return {
                 prompt: promptText,
                 crux: summarizeExerciseCrux(v2),
-                modality,
+                modality: v2.modality,
                 ...(v2.public.starter ? { starter: v2.public.starter } : {}),
                 exercise: v2,
               };
@@ -5156,11 +5156,11 @@ ${targetRule}
             const entry: PromptCacheEntry = {
               prompt: promptText,
               crux: cruxText,
-              modality,
+              modality: v2.modality,
               ...(v2.public.starter ? { starter: v2.public.starter } : {}),
               exercise: v2,
             };
-            this.cacheStore(key, { unitId: unit.id, depth, modality }, entry, opts.userId);
+            this.cacheStore(key, { unitId: unit.id, depth, modality: v2.modality }, entry, opts.userId);
             this.perf?.record(
               this.buildPerf(t0, "prompt", modelForCall, workerKind, true, {
                 background,
@@ -5185,7 +5185,9 @@ ${targetRule}
         );
       }
       // Never cache a transient fallback in promptCache so the next load retries cleanly.
-      return { prompt: defaultPrompt(unit.text, unit.kind, restsOn, depth) };
+      // Prefer a previously validated non-spoiling prompt when one is available.
+      const priorFallback = prior.at(-1);
+      return { prompt: priorFallback ?? defaultPrompt(unit.text, unit.kind, restsOn, depth, unit.topic) };
     })().finally(() => {
       if (this.inflightPrompts.get(inflightKey)?.promise === p) {
         this.inflightPrompts.delete(inflightKey);
@@ -5235,6 +5237,7 @@ ${targetRule}
       restsOn: string[];
       variant?: number;
       priorPrompts?: string[];
+      learnerMemory?: string | null | undefined;
       role: "standalone" | "preliminary";
       pairedProduction?: { prompt: string; depth: Depth; expectedCrux?: string };
     }[],
@@ -5254,6 +5257,7 @@ ${targetRule}
             userId: item.userId,
             variant: item.variant,
             priorPrompts: item.priorPrompts,
+            learnerMemory: item.learnerMemory,
             role: item.role,
             pairedProduction: item.pairedProduction,
           });
@@ -5285,48 +5289,41 @@ ${targetRule}
     if (cached?.modality === "mcq" && cached.mcq) return cached;
     if (!this.enabled) return null;
 
-    const kind = unit.kind.trim().toLowerCase();
-    const objectiveHint =
-      role === "preliminary"
-        ? "Test ONE foundational prerequisite, structural setup, reduction axis, or invariant needed BEFORE the learner attempts the paired production problem—WITHOUT giving away any scored derivation step, formula, or code line of that problem."
-        : kind === "pitfall" || kind === "mechanism" || kind === "result"
-          ? "Ask the learner to diagnose a concrete failure mode, predict the direction of a change, or pick the exact assumption required."
-          : kind === "move" || kind === "skill"
-            ? "Ask the learner to select which method applies or identify which invariant a proposed approach violates (do not ask them to recognize raw boilerplate)."
-            : "Present a fresh concrete case and ask the learner to classify it, distinguish nearby concepts, or identify a boundary/counterexample.";
-
     const genSys =
       role === "preliminary"
-        ? `Write ONE fast, competitive 3- or 4-choice PRELIMINARY CHECK (triage gate) that runs right before a harder production problem.
+        ? `Write ONE competitive 3- or 4-choice PRELIMINARY CHECK (triage gate) that runs right before a harder production problem.
 Strict rules:
-- Objective: ${objectiveHint}
-- ANTI-SPOILER RULE: Neither the stem, nor ANY choice, nor expected_crux may reveal or supply the target formula, implementation, or scored derivation steps of the paired production problem!
-- Frame ONE concrete scenario with explicit premises so ONLY ONE option is uniquely defensible.
+- Objective: Test ONE consequential prerequisite distinction needed BEFORE the learner attempts the paired production problem—WITHOUT giving away any scored derivation step, formula, or code answer of that problem.
+- ANTI-SPOILER RULE: Neither the stem, nor ANY choice, nor expected_crux, nor explanation, nor worked_step may reveal or supply the target formula, implementation, or scored derivation steps of the paired production problem!
+- State the premises needed for a unique, unambiguous answer.
 - Write 3 or 4 parallel options ("a","b","c"[,"d"]) with comparable length, notation, and specificity. Use 3 strong options rather than padding a weak 4th filler.
-- Every distractor must be a genuine competitive misconception (correct under one identifiable change of premise). BAN "all of the above", "none of the above", position references ("Option A"), or joke answers.
-- Also provide "worked_step": 1-2 crisp lines giving a small concrete worked step shown ONLY if the learner misses or taps I don't know.
+- Use plausible alternatives that reveal meaningful misunderstandings. BAN "all of the above", "none of the above", position references ("Option A"), or joke answers.
+- Also provide "worked_step": a concise explanation of the prerequisite (in whatever form helps most) shown ONLY if the learner misses or taps I don't know—keeping the paired production answer unspoiled.
 - Put math variables/formulas in $...$ with balanced delimiters (double-escape LaTeX backslashes in JSON).
 - Return ONLY valid JSON:
   {"prompt": string, "expected_crux": string, "choices": [{"id":"a","text":string},{"id":"b","text":string},{"id":"c","text":string},...], "correct_id": "a"|"b"|"c"|"d", "explanation": string, "why_wrong": { [distractorId]: string }, "worked_step": string}`
-        : `Write ONE sharp, competitive 3- or 4-choice MCQ testing active discrimination for the target unit.
+        : `Write ONE sharp, competitive 3- or 4-choice MCQ testing one consequential distinction for the target unit.
 Strict rules:
-- Objective: ${objectiveHint}
-- Frame ONE fresh concrete scenario where all assumptions (dimensions, scalar vs per-coordinate parameters, operations) are stated explicitly so ONLY ONE option is uniquely defensible.
+- State the premises needed for a unique, unambiguous answer.
 - Write 3 or 4 parallel options ("a","b","c"[,"d"]) with comparable length, notation, and specificity—never make the correct answer conspicuously longer or more hedged. Use 3 strong options rather than padding a weak 4th filler.
-- Every distractor must be a competitive alternative that would be right under one identifiable change of premise. BAN "all of the above", "none of the above", position references ("Option A"), or joke answers.
+- Use plausible alternatives that reveal meaningful misunderstandings. BAN "all of the above", "none of the above", position references ("Option A"), or joke answers.
 - Put math variables/formulas in $...$ with balanced delimiters (double-escape LaTeX backslashes in JSON).
 - Return ONLY valid JSON:
   {"prompt": string, "expected_crux": string, "choices": [{"id":"a","text":string},{"id":"b","text":string},{"id":"c","text":string},...], "correct_id": "a"|"b"|"c"|"d", "explanation": string, "why_wrong": { [distractorId]: string }}`;
 
+    const mem = promptGenerationLearnerContext(opts.learnerMemory);
     const genUser = [
+      mem
+        ? `Learner profile (use ONLY as defaults for background level and notation style—NEVER spoil the answer):\n${mem}`
+        : null,
       `Target unit (${unit.kind}): ${unit.text}`,
       unit.topic ? `Topic: ${unit.topic}` : null,
       restsOn.length ? `Rests on: ${restsOn.join("; ")}` : null,
       role === "preliminary" && opts.pairedProduction
-        ? `Paired production problem (DO NOT SPOIL its scored steps/formula/code in the MCQ):\n${opts.pairedProduction.prompt}${opts.pairedProduction.expectedCrux ? `\nScored crux (keep hidden): ${opts.pairedProduction.expectedCrux}` : ""}`
+        ? `Paired production problem (DO NOT SPOIL its scored steps/formula/code in the MCQ or its feedback):\n${opts.pairedProduction.prompt}${opts.pairedProduction.expectedCrux ? `\nScored crux (keep hidden): ${opts.pairedProduction.expectedCrux}` : ""}`
         : null,
       opts.priorPrompts?.length
-        ? `Previously asked prompts (use a fresh scenario):\n${opts.priorPrompts.map((x) => `- ${x}`).join("\n")}`
+        ? `Previously asked prompts (vary the question when that tests understanding beyond recall of its wording):\n${opts.priorPrompts.map((x) => `- ${x}`).join("\n")}`
         : null,
     ]
       .filter(Boolean)
@@ -5395,15 +5392,26 @@ Strict rules:
         role === "preliminary" && opts.pairedProduction
           ? `You are a strict blind verifier auditing a preliminary MCQ gate before a production problem.
 1. Determine whether EXACTLY ONE choice is uniquely defensible under the stated premises.
-2. Check whether ANY visible choice or the MCQ stem leaks/supplies a scored derivation step, formula, or code answer required by the paired production problem.
+2. Check whether the MCQ stem, ANY choice, OR any learner-visible feedback shown before production (explanation, worked_step, why_wrong) leaks/supplies a scored derivation step, formula, or code answer required by the paired production problem.
 Return ONLY valid JSON: {"chosen_id": string | "AMBIGUOUS", "leaks_production": boolean, "reason": string}`
           : `You are a strict blind verifier auditing a competitive MCQ for ambiguity.
 Given the source concept, question stem, and choices, determine whether EXACTLY ONE choice is uniquely defensible under the stated premises.
 Return ONLY valid JSON: {"chosen_id": string | "AMBIGUOUS", "reason": string}`;
+      const feedbackLines =
+        role === "preliminary" && opts.pairedProduction
+          ? [
+              spec.explanation ? `Feedback explanation: ${spec.explanation}` : null,
+              spec.worked_step ? `Worked step shown on miss: ${spec.worked_step}` : null,
+              ...Object.values(spec.why_wrong).map((w) => `Distractor feedback: ${w}`),
+            ]
+              .filter(Boolean)
+              .join("\n")
+          : null;
       const verifyUser = [
         `Source concept: ${unit.text}`,
         `Question: ${promptText}`,
         `Choices:\n${shuffled.map((c) => `- [${c.id}] ${c.text}`).join("\n")}`,
+        feedbackLines ? `Learner-visible feedback shown before production:\n${feedbackLines}` : null,
         role === "preliminary" && opts.pairedProduction
           ? `Paired production problem:\n${opts.pairedProduction.prompt}${opts.pairedProduction.expectedCrux ? `\nScored crux: ${opts.pairedProduction.expectedCrux}` : ""}`
           : null,
@@ -5453,10 +5461,9 @@ Return ONLY valid JSON: {"chosen_id": string | "AMBIGUOUS", "reason": string}`;
         revealed_answer: false,
       };
     }
-    const sys = `You are answering a clarifying question on an active 4-choice MCQ (or 3-choice). Use their Learner Profile and Situational Context if provided.
-- Never name, select, or eliminate specific options (1..4).
-- For notation, shape, or setup questions, clarify directly (substantive_help=false).
-- If the learner asks how to approach the stem or says it feels unfamiliar, give ONE concise conceptual bridge from a prerequisite or principle they already know (substantive_help=true) without computing or giving away the winning choice.
+    const sys = `You are answering a clarifying question on an active 3- or 4-choice MCQ. Use any Learner Profile and Situational Context as defaults.
+- Address the learner's specific difficulty directly while preserving their choice: never name, select, or eliminate specific options (1..4).
+- Record substantive_help accurately: false for pure notation, shape, or setup clarification; true if you explain concepts or reasoning beyond the setup.
 - Set revealed_answer=true ONLY if your reply directly discloses the winning choice.
 - Put math/shapes in $...$ and code identifiers in backticks. Answer directly with ZERO tool calls.
 - Return ONLY valid JSON with "message" FIRST: {"message": string, "substantive_help": boolean, "revealed_answer": boolean}`;
@@ -5561,23 +5568,19 @@ Return ONLY valid JSON: {"chosen_id": string | "AMBIGUOUS", "reason": string}`;
       };
     }
 
-    const sys = `You write extraordinarily clear, plain-English technical briefings that maximize human understanding per minute (for any domain: papers, book chapters, codebases, systems, math, science, etc.).
+    const sys = `You write clear, source-grounded technical briefings that explain what this learner needs to understand the source (papers, book chapters, codebases, systems, math, science, etc.).
 
-CRITICAL WRITING RULES:
-- Write like a brilliant colleague explaining this at a whiteboard—NEVER like a compressed arXiv abstract or textbook blurb.
-- ZERO UNINTRODUCED JARGON: Every domain-specific acronym, symbol, or term MUST be translated into plain, concrete English the VERY FIRST time it appears (e.g. "base pair (bp) — a single A/C/G/T letter in DNA"; "Hi-C — an experiment showing which distant parts of a DNA strand fold close together in 3D"). Never stack 3 acronyms in one sentence.
+WRITING RULES:
+- Explain what this learner needs to understand the source clearly, like a sharp colleague at a whiteboard rather than a compressed abstract.
+- Introduce unfamiliar domain terms, acronyms, or symbols when needed so the explanation is self-contained without over-explaining basics the learner already knows.
 - If the learner names a local file, PDF, paper, book chapter, or codebase, inspect it read-only first so every claim, number, and mechanism is grounded in the real source.
-- Diff against Existing Map units: don't re-explain basics the learner already owns solidly (p_imm >= 0.80); list 0-3 short skipped topics in "skipped_known".
-- Format "body" as clean, scannable Markdown (roughly 250-450 words, readable in ~90-120 seconds):
-  - Use 3-4 short \`###\` sections adapted to the source (e.g. \`### The problem\`, \`### The core idea\`, \`### How the pieces fit\`, \`### What actually proved it\`).
-  - Short paragraphs (2-3 sentences max) and crisp bullets where helpful.
-  - Anchor abstract ideas in concrete numbers or tiny intuitive examples (e.g. "1 million DNA letters" instead of just "$L_{\\text{bp}}$").
-  - Use \`$...$\` for math only when it genuinely clarifies (define every symbol inline!).
-- Also extract 2-4 "cruxes": ONLY genuinely non-obvious load-bearing insights/tradeoffs (NEVER trivial facts like "a sliding conv crosses boundaries"):
+- Use the Existing Map units to estimate what can be assumed; list any skipped background topics in "skipped_known".
+- Format "body" as clean, scannable Markdown organized around the source's natural structure. Use \`$...$\` for math where it clarifies, and use concrete numbers or examples only when they genuinely illuminate the mechanism.
+- Also extract up to 4 "cruxes": ONLY genuinely non-obvious, load-bearing, source-grounded insights or tradeoffs:
   - "text": 1 crisp self-contained unit statement suitable for spaced repetition.
   - "kind": "definition" | "move" | "distinction" | "result".
   - "source_ref": short location/anchor in the source (e.g. "Section 2.3", "Figure 1", "store.ts append()"), or "" if general topic.
-  - "question": 1 sharp, consequential, source-grounded task (predict what breaks if an assumption flips, trace a changed input, or weigh a concrete design tradeoff—plain English, zero undefined jargon).
+  - "question": 1 sharp, consequential, source-grounded question testing that crux.
 - Return ONLY valid JSON:
   {"title": string, "body": string, "skipped_known": string[], "cruxes": [{"text": string, "kind": string, "source_ref": string, "question": string}]}`;
 
@@ -5727,17 +5730,17 @@ CRITICAL WRITING RULES:
       };
     }
 
-    const sys = `You are Myelin's sharp, plain-English research & learning partner discussing "${input.title}" (source: ${input.source}).
+    const sys = `You are Myelin's peer-level research & learning partner discussing "${input.title}" (source: ${input.source}).
 
 Rules:
-- ALWAYS speak directly in second person ("You..."). Keep replies clear, concrete, and jargon-free (2-4 crisp sentences or short steps; define any new term inline in plain English). No praise fluff, no exclamation marks, no textbook walls.
+- Keep explanations clear, source-grounded, and tailored to what the learner is actually asking. Introduce unfamiliar terms when needed, and choose whichever representation best clarifies the point.
 - If the learner cites a passage or asks a clarifying/deepening question ("what is X?", "why does Y happen?", "derive Z"):
-  - Answer directly and clearly first—do NOT force a quiz question onto a simple clarification! Only leave a short follow-up question when it genuinely sharpens an intuition they're actively exploring.
+  - Answer directly and clearly first—do NOT force a quiz question onto a simple clarification. Ask a follow-up question only when their answer would help resolve what they are trying to understand.
   - If they ask about a detail, equation, table, or code snippet from the source that isn't in the briefing summary, you MAY inspect the local source file read-only to give an exact, grounded answer.
 - If the learner asks to be tested ("Test me" or "quiz me"):
-  - Pick ONE untested crux below and ask ONE consequential, source-grounded task (predict what breaks under a changed assumption, trace an edge case, or explain a core tradeoff in plain English). If they get stuck, show one concrete worked step and let them finish the next.
-  - When the learner genuinely demonstrates a crux in their own words, set "demonstrated_crux_index" to its 0-based index (otherwise null), confirm cleanly, and move to the next untested crux (or wrap up naturally once all are covered).
-- suggested_units: ONLY when a genuinely reusable, concrete unit of understanding clearly crystallizes from what the learner just demonstrated or unpacked, include 1 (at most 2) crisp, single-claim one-sentence unit(s) — each independently gradable with ONE question and ONE acceptance criterion (no example lists or multi-fact paragraphs). Most clarification turns should return []. Set observe_only=true ONLY for a meta-cognitive Thinking Move; false for knowledge/skill units.
+  - Pick ONE untested crux below and ask ONE consequential, source-grounded question. If they get stuck, respond to their actual gap with whatever level of detail helps them make the next inference.
+  - Set "demonstrated_crux_index" to a crux's 0-based index ONLY when the learner has genuinely demonstrated that crux in their own words (otherwise null). Only move on to another untested crux when the learner is ready rather than interrupting an ongoing discussion of the previous answer.
+- suggested_units: ONLY when a genuinely reusable, atomic unit of understanding clearly crystallizes from what the learner just demonstrated or unpacked, include 1 (at most 2) crisp, single-claim one-sentence unit(s) — each independently gradable with ONE question and ONE acceptance criterion (no example lists or multi-fact paragraphs). Most clarification turns should return []. Set observe_only=true ONLY for a meta-cognitive Thinking Move; false for knowledge/skill units.
 - Return ONLY valid JSON with "message" FIRST: {"message": string, "demonstrated_crux_index": number|null, "suggested_units": [{"text": string, "kind": string, "observe_only": boolean, "check_question": string, "check_accepts": string}]}`;
 
     const thread = input.turns
@@ -5903,22 +5906,31 @@ Rules:
   }
 }
 
-function defaultPrompt(text: string, kind: string, restsOn: string[], depth: Depth): string {
+function defaultPrompt(text: string, kind: string, restsOn: string[], depth: Depth, topic?: string | null): string {
+  const cue = shortCue(text, topic);
+  const tail = cue
+    ? `: ${cue}`
+    : " (prompt generation unavailable — tap Regenerate or explain the core idea in your own words).";
   if (depth === "rebuild") {
     return restsOn.length
-      ? `Rebuild this ${kind} from ${restsOn[0]}: ${shortCue(text)}`
-      : `Rebuild this ${kind} from scratch: ${shortCue(text)}`;
+      ? `Rebuild this ${kind} from ${restsOn[0]}${tail}`
+      : `Rebuild this ${kind} from first principles${tail}`;
   }
-  if (depth === "explain") return `Explain this clearly to a newcomer: ${shortCue(text)}`;
-  if (depth === "use") return `Apply this ${kind} to a concrete example of your own: ${shortCue(text)}`;
-  return `Recall this ${kind}: ${shortCue(text)}`;
+  if (depth === "explain") return `Explain this ${kind}${tail}`;
+  if (depth === "use") return `Apply this ${kind}${tail}`;
+  return `Recall this ${kind}${tail}`;
 }
 
-function shortCue(text: string): string {
+/**
+ * Returns only a non-spoiling label cue (explicit topic or short "Label: ..." prefix).
+ * Never echoes the full unit statement, which would spoil short units.
+ */
+function shortCue(text: string, topic?: string | null): string {
+  const cleanTopic = topic?.trim() ?? "";
+  if (cleanTopic.length >= 3 && cleanTopic.length <= 64 && cleanTopic.toLowerCase() !== text.trim().toLowerCase()) {
+    return cleanTopic;
+  }
   const idx = text.indexOf(":");
   if (idx > 3 && idx < 45) return text.slice(0, idx).trim();
-  if (text.length <= 72) return text;
-  const cut = text.slice(0, 72);
-  const lastSpace = cut.lastIndexOf(" ");
-  return `${(lastSpace > 24 ? cut.slice(0, lastSpace) : cut).trimEnd()}…`;
+  return "";
 }

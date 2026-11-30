@@ -870,12 +870,20 @@ for await (const line of rl) {
     const judge = new FastJudge({ apiKey: "test-key", fetchFn: mockFetch });
     const unit = { id: "u_reg", text: "RMSNorm backward projects grad_x_hat onto x_hat via mean(-1).", kind: "mechanism" };
     for (let v = 0; v < 4; v++) {
-      await judge.promptEntryFor(unit, [], "use", { variant: v, modality: "direct" });
+      await judge.promptEntryFor(unit, [], "use", {
+        variant: v,
+        modality: "direct",
+        priorPrompts: v > 0 ? [`Prior prompt ${v - 1}`] : [],
+      });
     }
-    expect(promptBodies[0]).toContain("v0 —");
-    expect(promptBodies[1]).toContain("Code/Tensor Translation");
-    expect(promptBodies[2]).toContain("Limiting-Case");
-    expect(promptBodies[3]).toContain("Concrete Tiny Sanity Trace");
+    // Variants still produce separate cache misses without forcing rigid register rotation or toy-number traces.
+    expect(promptBodies).toHaveLength(4);
+    for (const body of promptBodies) {
+      expect(body).not.toContain("Representational register");
+      expect(body).not.toContain("Concrete Tiny Sanity Trace");
+      expect(body).not.toContain("MUST invent a fresh scenario/numbers");
+    }
+    expect(promptBodies[1]).toContain("vary the question when that tests understanding beyond recall of its wording");
 
     const cryst = await judge.crystallizeExploration({
       title: "Welford",
@@ -886,5 +894,94 @@ for await (const line of rl) {
     });
     expect(cryst.suggested_units).toHaveLength(1);
     expect(cryst.suggested_units[0]!.rests_on).toEqual(["u_mean_shift"]);
+  });
+
+  it("never leaks short unit answers in defaultPrompt and prefers prior validated prompts on fallback", async () => {
+    const failingFetch: typeof fetch = async () => new Response("upstream 503", { status: 503 });
+    const judge = new FastJudge({ apiKey: "test-key", fetchFn: failingFetch });
+    const unit = { id: "u_short", text: "Sample variance divides by n - 1 rather than n", kind: "distinction" };
+    const noPrior = await judge.promptFor(unit, [], "explain", { variant: 0 });
+    expect(noPrior).not.toContain("n - 1");
+    expect(noPrior).not.toContain("newcomer");
+
+    const withPrior = await judge.promptFor(unit, [], "explain", {
+      variant: 1,
+      priorPrompts: ["Why does the unbiased sample variance divide by n - 1 instead of n?"],
+    });
+    expect(withPrior).toBe("Why does the unbiased sample variance divide by n - 1 instead of n?");
+  });
+
+  it("passes scoped learner profile to MCQ generation and audits preliminary feedback for production spoilers", async () => {
+    const bodies: string[] = [];
+    let call = 0;
+    const mockFetch: typeof fetch = async (_url, init) => {
+      call++;
+      bodies.push(String(init?.body ?? ""));
+      if (call === 1) {
+        return new Response(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  content: JSON.stringify({
+                    prompt: "Which axes are reduced when computing mean per token?",
+                    expected_crux: "Feature axis D is reduced.",
+                    choices: [
+                      { id: "a", text: "Feature axis D" },
+                      { id: "b", text: "Batch axis B" },
+                      { id: "c", text: "Sequence axis T" },
+                    ],
+                    correct_id: "a",
+                    explanation: "LayerNorm reduces over the feature dimension.",
+                    why_wrong: {
+                      b: "BatchNorm reduces over batch, not LayerNorm.",
+                      c: "Sequence tokens are normalized independently.",
+                    },
+                    worked_step: "Take mean over the last dimension D.",
+                  }),
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          choices: [
+            {
+              message: {
+                content: JSON.stringify({
+                  chosen_id: "a",
+                  leaks_production: true,
+                  reason: "worked_step reveals the reduction axis needed in production.",
+                }),
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    };
+
+    const judge = new FastJudge({ apiKey: "test-key", fetchFn: mockFetch });
+    const entry = await judge.generateMcqEntry(
+      { id: "u_ln", text: "LayerNorm normalizes over the feature dimension.", kind: "mechanism" },
+      [],
+      {
+        role: "preliminary",
+        learnerMemory: "## Notation & Explanation Style\n- Prefer grad_x notation.\n\n## Cross-Cutting Habits\n- Should not leak here.",
+        pairedProduction: {
+          prompt: "Derive the LayerNorm backward pass.",
+          depth: "rebuild",
+          expectedCrux: "Reduce over D.",
+        },
+      },
+    );
+    expect(entry).toBeNull();
+    expect(bodies[0]).toContain("Prefer grad_x notation");
+    expect(bodies[0]).not.toContain("Should not leak here");
+    expect(bodies[1]).toContain("Worked step shown on miss: Take mean over the last dimension D.");
+    expect(bodies[1]).toContain("Feedback explanation: LayerNorm reduces over the feature dimension.");
   });
 });

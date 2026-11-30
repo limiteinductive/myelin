@@ -359,7 +359,7 @@ describe("MCQ validation, scheduling isolation, and HTTP lifecycle", () => {
           { status: 200, headers: { "content-type": "application/json" } },
         );
       }
-      if (bodyStr.includes("clarifying question on an active 4-choice MCQ")) {
+      if (bodyStr.includes("clarifying question on an active 3- or 4-choice MCQ")) {
         return new Response(
           JSON.stringify({
             choices: [

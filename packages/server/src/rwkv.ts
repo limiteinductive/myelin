@@ -1372,26 +1372,13 @@ const CONCEPTUAL_KINDS = new Set(["concept", "pitfall", "fact", "intuition", "kn
 const FORMULA_CUE_RE =
   /(\\frac|\\sum|\\prod|\\partial|\\nabla|\\int|\bO\(|[A-Za-z0-9_)\]]\s*=\s*[^=])/i;
 
-const STRUCTURAL_CUE_RE =
-  /(\$|\\[a-z]+|=|def\s|torch\.|np\.|shape|matrix|tensor|variance|gradient|softmax|kernel|sum_|log|O\(|complexity|recurrence|algorithm|equation|proof|step)/i;
-
-function stableBucket(id: string, mod: number): number {
-  let h = 2166136261;
-  for (let i = 0; i < id.length; i++) {
-    h ^= id.charCodeAt(i);
-    h = Math.imul(h, 16777619);
-  }
-  return (h >>> 0) % mod;
-}
-
 /**
- * Selects the highest-leverage rep modality for unit `u`:
- * - `synthesis`: when 1-2 related due units are bundled into one compact multi-unit task
- * - `contrast`: sharp 1-line boundary/distinction check for definitions & distinctions
- * - `faded_skeleton`: code/formula scaffold ONLY for genuine code or a bounded fraction of
- *   symbolic formula first-contact/relearn units (never prose mad-libs on conceptual explanations)
- * - `fix_bug`: compact 3-6 line snippet/derivation with ONE planted subtle bug on transfer/rebuild reps
- * - `direct`: standard concise generative prompt
+ * Selects the rep modality for unit `u` based on concept kind and learner stage:
+ * - `synthesis`: when companion due units are bundled into one unified task
+ * - `contrast`: boundary/distinction check for `distinction` units
+ * - `faded_skeleton`: code scaffold ONLY on acquisition/post-lapse when code implementation is the skill
+ * - `fix_bug`: diagnostic bug-fix ONLY for `pitfall` units at mature transfer (`use`/`rebuild`)
+ * - `direct`: default open-response retrieval whenever there is no concept-specific reason for a special format
  */
 export function pickRepModality(
   u: Unit,
@@ -1401,11 +1388,7 @@ export function pickRepModality(
 ): RepModality {
   if (bundledUnits.length > 0) return "synthesis";
   const kind = u.kind.trim().toLowerCase();
-  if (kind === "distinction" || kind === "definition") return "contrast";
-
-  const structural =
-    STRUCTURAL_CUE_RE.test(u.text) || kind === "move" || kind === "mechanism" || kind === "result";
-  if (!structural) return "direct";
+  if (kind === "distinction") return "contrast";
 
   const probes = state
     ? u.evidence
@@ -1417,27 +1400,13 @@ export function pickRepModality(
   const lastGrade = probes.at(-1)?.grade ?? null;
 
   if (passes === 0 || lastGrade === "again") {
-    // Acquisition / post-lapse: backward-faded scaffold for code (and 1/3 of symbolic formula moves),
-    // keeping conceptual explanations open-response (never coerced into cryptic code blanks).
+    // Acquisition / post-lapse: code skeleton ONLY when code implementation is actually the skill.
     if (!CONCEPTUAL_KINDS.has(kind) && CODE_CUE_RE.test(u.text)) return "faded_skeleton";
-    if (
-      FORMULA_CUE_RE.test(u.text) &&
-      (kind === "move" || kind === "mechanism" || kind === "rule" || kind === "result") &&
-      stableBucket(u.id, 3) === 0
-    ) {
-      return "faded_skeleton";
-    }
     return "direct";
   }
-  // Consolidation (passes === 1): unassisted blank-pad retrieval (no scaffold, no forced bug-fixing).
-  if (passes === 1) return "direct";
-  // Mature transfer (passes >= 2): escape the expertise-reversal fix_bug lock — 70% blank-pad direct
-  // held-out transfer, 20% diagnostic fix_bug, 10% boundary contrast, rotated across exposures.
-  if (depth === "use" || depth === "rebuild") {
-    const bucket = stableBucket(`${u.id}:${probes.length}`, 10);
-    if (bucket < 7) return "direct";
-    if (bucket < 9) return "fix_bug";
-    return "contrast";
+  // Mature transfer on pitfall units can exercise diagnostic bug-finding; otherwise keep open-response direct.
+  if (passes >= 2 && kind === "pitfall" && (depth === "use" || depth === "rebuild")) {
+    return "fix_bug";
   }
   return "direct";
 }

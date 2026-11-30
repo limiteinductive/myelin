@@ -170,10 +170,11 @@ print(json.dumps(out))
     expect(cal.get(uUntestedBase)!.reviews).toBe(0);
     expect(cal.get(uUntestedBase)!.next_in_ms).toBe(0);
 
-    // Adaptive modality selection: synthesis when bundled, contrast for definitions,
-    // direct on consolidation (passes === 1), faded_skeleton for code units on acquisition.
+    // Adaptive modality selection: synthesis when bundled, contrast for distinctions (not all definitions),
+    // direct by default, faded_skeleton ONLY for genuine code units on acquisition/relearn.
     expect(pickRepModality(state.units[uDerived]!, state, "use", [state.units[uBase]!])).toBe("synthesis");
-    expect(pickRepModality(state.units[uDef]!, state, "recall", [])).toBe("contrast");
+    expect(pickRepModality(state.units[uDef]!, state, "recall", [])).toBe("direct");
+    expect(pickRepModality({ ...state.units[uDef]!, kind: "distinction" }, state, "recall", [])).toBe("contrast");
     expect(pickRepModality(state.units[uSibling]!, state, "recall", [])).toBe("direct");
     expect(
       pickRepModality(
@@ -183,23 +184,29 @@ print(json.dumps(out))
         [],
       ),
     ).toBe("faded_skeleton");
+    // Symbolic formula units without code stay direct on acquisition (never hash-bucketed into code skeletons)
+    for (let i = 0; i < 12; i++) {
+      expect(
+        pickRepModality(
+          { ...state.units[uSibling]!, id: `sym-${i}`, kind: "move", text: "In μP, Adam hidden-layer LR scales as $\\eta \\propto 1/D$." },
+          state,
+          "rebuild",
+          [],
+        ),
+      ).toBe("direct");
+    }
     // Consolidation (passes === 1) stays on blank-pad direct (never forced into fix_bug)
     expect(pickRepModality(state.units[uDerived]!, state, "use", [])).toBe("direct");
 
-    // Mature transfer (passes >= 2) rotates across direct (70%), fix_bug (20%), and contrast (10%) instead of 100% fix_bug!
+    // Mature transfer (passes >= 2) defaults to direct unless the unit itself is a pitfall.
     const matureEvs = [
       ...events,
       makeEvent("unit.probed", { unit_id: uDerived, depth: "explain", slot: "seam", prompt: "Why S_t?", answer_message_id: null, grade: "good", corrected_grade: null, hints: 0, latency_ms: 15_000, scheduler: "rwkv", predicted_recall: 0.7 }, { id: uuidv7(t0 + 8 * 3_600_000), device_id: "server:drill", ts: t0 + 8 * 3_600_000, seq: 9 }),
     ];
     const matureState = replay(matureEvs, fsrsScheduler(), emptyState(fsrsScheduler()));
     expect(pickDrillDepth(matureState.units[uDerived]!, matureState)).toBe("use");
-    const counts = { direct: 0, fix_bug: 0, contrast: 0 };
-    for (let i = 0; i < 40; i++) {
-      const m = pickRepModality({ ...matureState.units[uDerived]!, id: `unit-${i}` }, matureState, "use", []);
-      if (m === "direct" || m === "fix_bug" || m === "contrast") counts[m]++;
-    }
-    expect(counts.direct).toBeGreaterThan(counts.fix_bug);
-    expect(counts.fix_bug).toBeGreaterThan(0);
+    expect(pickRepModality(matureState.units[uDerived]!, matureState, "use", [])).toBe("direct");
+    expect(pickRepModality({ ...matureState.units[uDerived]!, kind: "pitfall" }, matureState, "use", [])).toBe("fix_bug");
 
     // Lapse-aware depth step-down: an `"again"` lapse on a mature `use` unit demotes to `rebuild` (or `explain`) for 1 clean rep
     const lapsedState = replay(

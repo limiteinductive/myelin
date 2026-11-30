@@ -2238,7 +2238,15 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
         const d = pickDrillDepth(u, state);
         const ro = u.rests_on.map((id) => state.units[id]?.text ?? id);
         const st = unitExposureStats(state, u.id, d, now);
-        return { userId: user.id, unit: u, restsOn: ro, variant: st.depthExposures, priorPrompts: st.priorPrompts, role: "standalone" as const };
+        return {
+          userId: user.id,
+          unit: u,
+          restsOn: ro,
+          variant: st.depthExposures,
+          priorPrompts: st.priorPrompts,
+          learnerMemory: learnerMemoryOf(store),
+          role: "standalone" as const,
+        };
       });
     if (mcqWarmItems.length > 0) judge.warmMcqs(mcqWarmItems);
     return c.json({
@@ -3183,6 +3191,7 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
                   restsOn,
                   variant: stats.depthExposures,
                   priorPrompts: stats.priorPrompts,
+                  learnerMemory: learnerMemoryOf(store),
                   role: "preliminary",
                   pairedProduction: {
                     prompt: cachedProdEntry.prompt,
@@ -3231,6 +3240,7 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
                 restsOn,
                 variant: stats.depthExposures,
                 priorPrompts: stats.priorPrompts,
+                learnerMemory: learnerMemoryOf(store),
                 role: "standalone",
               },
             ]);
@@ -3493,7 +3503,15 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
       if (sittingId) {
         const sUsed = store.countMcqIssuances(sittingId, "standalone");
         const pUsed = store.countMcqIssuances(sittingId, "preliminary");
-        const mcqWarm: { userId: string; unit: Unit; restsOn: string[]; variant: number; priorPrompts: string[]; role: "standalone" | "preliminary" }[] = [];
+        const mcqWarm: {
+          userId: string;
+          unit: Unit;
+          restsOn: string[];
+          variant: number;
+          priorPrompts: string[];
+          learnerMemory?: string | null | undefined;
+          role: "standalone" | "preliminary";
+        }[] = [];
         for (const u of upcoming) {
           if (mcqWarm.length >= 2 || !dueIds.has(u.id)) continue;
           const d = pickDrillDepth(u, state);
@@ -3508,7 +3526,15 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
           if (dec.role === "standalone") {
             const ro = u.rests_on.map((id) => state.units[id]?.text ?? id);
             const st = unitExposureStats(state, u.id, d, now);
-            mcqWarm.push({ userId: user.id, unit: u, restsOn: ro, variant: st.depthExposures, priorPrompts: st.priorPrompts, role: "standalone" });
+            mcqWarm.push({
+              userId: user.id,
+              unit: u,
+              restsOn: ro,
+              variant: st.depthExposures,
+              priorPrompts: st.priorPrompts,
+              learnerMemory: nextLearnerMem,
+              role: "standalone",
+            });
           }
         }
         if (mcqWarm.length > 0) judge.warmMcqs(mcqWarm);

@@ -156,7 +156,7 @@ export function chooseDeliverable(args: {
       text,
     ) || /\\frac|\\sum|=/.test(text);
 
-  if (args.modality === "faded_skeleton" || (args.modality === "fix_bug" && looksCode)) {
+  if ((args.modality === "faded_skeleton" || args.modality === "fix_bug") && looksCode) {
     return "code";
   }
   if (args.modality === "contrast") {
@@ -1157,9 +1157,11 @@ export function buildCanonicalTurnPacket(args: {
   const habits = (args.activeHabits ?? []).slice(0, 5);
   if (pref || habits.length > 0) {
     const lines: string[] = [];
-    if (pref) lines.push(pref);
+    if (pref) lines.push(`Defaults (adapt when context calls for it):\n${pref}`);
     if (habits.length > 0) {
-      lines.push(`Active habits: ${habits.map((h) => `[habit:${h.id}] ${h.text}`).join("; ")}`);
+      lines.push(
+        `Observed habits (reference only when evidenced in this turn): ${habits.map((h) => `[habit:${h.id}] ${h.text}`).join("; ")}`,
+      );
     }
     prefixParts.push(`<learner_preferences>\n${lines.join("\n")}\n</learner_preferences>`);
   }
