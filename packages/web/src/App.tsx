@@ -133,7 +133,20 @@ export function App(props: { screen: Screen; go: (s: Screen) => void }) {
     <Switch>
       <Match when={signin()}>{(s) => <SignIn error={s().error} go={props.go} />}</Match>
       <Match when={session()} keyed>
-        {(me) => <Workspace session={me} go={props.go} />}
+        {(me) => (
+          <Errored
+            fallback={(_err, reset) => (
+              <main class="myl-signin">
+                <h1 class="v2-prompt">Something interrupted the workspace.</h1>
+                <button type="button" class="v2-btn-primary" onClick={reset}>
+                  Reload workspace
+                </button>
+              </main>
+            )}
+          >
+            <Workspace session={me} go={props.go} />
+          </Errored>
+        )}
       </Match>
     </Switch>
   );

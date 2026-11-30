@@ -72,6 +72,8 @@ export interface AttemptState {
   phase: AttemptPhase;
   criteria: CriterionState[];
   lastQuestion: AttemptLastQuestion | null;
+  /** Durable count of graded `ask_one` follow-up questions issued in this attempt (clarifications excluded). */
+  probesIssued?: number;
 }
 
 export interface TurnCriterionObservation {
@@ -504,6 +506,7 @@ export function initAttemptState(exercise: ExerciseV2, revision = 0): AttemptSta
       probesWithoutProgress: 0,
     })),
     lastQuestion: null,
+    probesIssued: 0,
   };
 }
 
@@ -542,6 +545,7 @@ export function normalizeAttemptState(
     phase: existing.phase ?? "active",
     criteria,
     lastQuestion: existing.lastQuestion ? { ...existing.lastQuestion } : null,
+    probesIssued: Math.max(0, existing.probesIssued ?? 0),
   };
 }
 
@@ -702,6 +706,7 @@ export function decideAttemptTurn(input: DecideTurnInput): ServerTurnDecision {
       phase: "revealed",
       criteria: nextCriteria,
       lastQuestion: null,
+      probesIssued: Math.max(0, input.prevState.probesIssued ?? 0),
     };
     return {
       nextState,
@@ -744,6 +749,7 @@ export function decideAttemptTurn(input: DecideTurnInput): ServerTurnDecision {
       phase: "active",
       criteria: nextCriteria,
       lastQuestion: input.prevState.lastQuestion,
+      probesIssued: Math.max(0, input.prevState.probesIssued ?? 0),
     };
     return {
       nextState,
@@ -844,6 +850,7 @@ export function decideAttemptTurn(input: DecideTurnInput): ServerTurnDecision {
       phase,
       criteria: nextCriteria,
       lastQuestion: null,
+      probesIssued: Math.max(0, input.prevState.probesIssued ?? 0),
     };
     return {
       nextState,
@@ -869,10 +876,13 @@ export function decideAttemptTurn(input: DecideTurnInput): ServerTurnDecision {
   const targetDef = critDefById.get(target.id)!;
   const targetReq = reqById.get(targetDef.requestId) ?? input.exercise.public.requests[0]!;
 
-  // Convergence guard: cap follow-ups both per-criterion AND globally across the attempt
+  // Convergence guard: cap total `ask_one` follow-up questions issued across the attempt
   // (1 follow-up max on recall/explain/contrast; 2 global max on rebuild/use/synthesis).
+  // Clarifications do not increment `probesIssued`, so they remain free.
+  const prevProbesIssued = Math.max(0, input.prevState.probesIssued ?? 0);
   const totalProbesWithoutProgress = nextCriteria.reduce((sum, c) => sum + c.probesWithoutProgress, 0);
   if (
+    prevProbesIssued >= maxProbes ||
     target.probesWithoutProgress >= maxProbes ||
     totalProbesWithoutProgress >= maxProbes ||
     (input.legacyClosed && !input.legacyDemonstrated)
@@ -884,6 +894,7 @@ export function decideAttemptTurn(input: DecideTurnInput): ServerTurnDecision {
       phase: "revealed",
       criteria: nextCriteria,
       lastQuestion: null,
+      probesIssued: prevProbesIssued,
     };
     return {
       nextState,
@@ -922,6 +933,7 @@ export function decideAttemptTurn(input: DecideTurnInput): ServerTurnDecision {
       criterionId: target.id,
       text: "",
     },
+    probesIssued: prevProbesIssued + 1,
   };
 
   return {

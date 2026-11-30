@@ -159,10 +159,10 @@ export function formatMobileProgressReadout(args: {
     }
     return { due: "Progress", label: "Toggle progress" };
   }
-  const todayMs = Math.max(data.session.today_active_ms, data.session.active_ms);
+  const todayMs = Math.max(data.session?.today_active_ms ?? 0, data.session?.active_ms ?? 0);
   const time = !hasTimedRun && todayMs >= 60_000 ? fmtMinutes(todayMs) : undefined;
-  const dueTotal = data.backlog.due.total;
-  const due = dueTotal > 0 ? `${dueTotal} due` : data.mastery.total > 0 ? "Caught up" : undefined;
+  const dueTotal = data.backlog?.due?.total ?? fallbackDueCount;
+  const due = dueTotal > 0 ? `${dueTotal} due` : (data.mastery?.total ?? 0) > 0 ? "Caught up" : undefined;
   if (!time && !due) {
     return { due: "Progress", label: "Toggle progress" };
   }

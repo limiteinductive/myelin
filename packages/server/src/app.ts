@@ -858,7 +858,14 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
       if (!clientMayWrite(ev)) return c.json({ error: `event ${i}: a device may not append ${String(ev.type)}` }, 403);
     }
     try {
-      return c.json({ results: stores.get(user.id).append(events) });
+      const results = stores.get(user.id).append(events);
+      for (let i = 0; i < events.length; i++) {
+        const ev = events[i] as { type?: unknown; payload?: { unit_id?: unknown } } | undefined;
+        if (ev?.type === "unit.reworded" && typeof ev.payload?.unit_id === "string" && ev.payload.unit_id.trim()) {
+          judge.invalidateUnitCache(ev.payload.unit_id.trim(), user.id);
+        }
+      }
+      return c.json({ results });
     } catch (e) {
       if (e instanceof ConflictError) return c.json({ error: e.message }, 409);
       if (e instanceof StaleError) return c.json({ error: e.message, stale: true }, 409);
@@ -1130,76 +1137,6 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
     return false;
   };
 
-  function autoAddPrereqs(
-    store: ReturnType<Stores["get"]>,
-    targetUnit: Unit,
-    prereqs: { text: string; kind: string; observe_only: boolean }[] | undefined,
-    now: number,
-  ): { unit_id: string; text: string; kind: string; observe_only: boolean }[] {
-    if (!prereqs || prereqs.length === 0) return [];
-    const state = store.state;
-    const byNorm = new Map<string, Unit>();
-    const activeTexts: string[] = [];
-    for (const u of Object.values(state.units)) {
-      if (u.status === "active") {
-        byNorm.set(normUnitText(u.text), u);
-        activeTexts.push(u.text);
-      }
-    }
-    const added: { unit_id: string; text: string; kind: string; observe_only: boolean }[] = [];
-    const nextRestsOn = new Set(targetUnit.rests_on);
-    let linkedChanged = false;
-    for (const [idx, p] of prereqs.entries()) {
-      const key = normUnitText(p.text);
-      if (!key || key === normUnitText(targetUnit.text)) continue;
-      const existing = byNorm.get(key);
-      if (existing) {
-        if (existing.id !== targetUnit.id && !existing.observe_only && !nextRestsOn.has(existing.id)) {
-          nextRestsOn.add(existing.id);
-          linkedChanged = true;
-        }
-        continue;
-      }
-      if (isNearDuplicate(p.text, activeTexts)) continue;
-      const unit_id = uuidv7(now + 10 + idx);
-      const ev = makeEvent(
-        "unit.found",
-        {
-          unit_id,
-          text: p.text,
-          kind: p.kind || "definition",
-          topic: targetUnit.topic,
-          rests_on: [],
-          origin: "need",
-          told: false,
-          observe_only: false,
-          message_id: null,
-        },
-        { id: uuidv7(now + 10 + idx), device_id: DRILL_DEVICE, ts: now + 10 + idx },
-      );
-      store.append([ev]);
-      const created = store.state.units[unit_id];
-      if (created) byNorm.set(key, created);
-      activeTexts.push(p.text);
-      nextRestsOn.add(unit_id);
-      linkedChanged = true;
-      added.push({ unit_id, text: p.text, kind: p.kind || "definition", observe_only: false });
-    }
-    if (linkedChanged) {
-      store.append([
-        makeEvent(
-          "unit.linked",
-          { unit_id: targetUnit.id, rests_on: [...nextRestsOn] },
-          { id: uuidv7(now + 20), device_id: DRILL_DEVICE, ts: now + 20 },
-        ),
-      ]);
-    }
-    if (added.length > 0) {
-      judge.warmPrompts(added.map((u) => ({ unit: { id: u.unit_id, text: u.text, kind: u.kind }, restsOn: [], depth: "recall" as Depth })));
-    }
-    return added;
-  }
-
   const migratedFrontierUsers = new Set<string>();
   function ensureBriefingsMigrated(userId: string, store: ReturnType<Stores["get"]>): void {
     if (migratedFrontierUsers.has(userId)) return;
@@ -1359,7 +1296,14 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
           .filter((u) => u.status === "active")
           .map((u) => u.text);
         const added_units: { unit_id: string; text: string; kind: string; observe_only: boolean }[] = [];
-        const warmQueue: { userId: string; unit: { id: string; text: string; kind: string; topic: string }; restsOn: string[]; depth: Depth }[] = [];
+        const warmQueue: {
+          userId: string;
+          unit: { id: string; text: string; kind: string; topic: string };
+          restsOn: string[];
+          depth: Depth;
+          learnerMemory?: string;
+        }[] = [];
+        const warmMem = learnerMemoryOf(store);
         for (const [idx, u] of meta.suggested_units.entries()) {
           if (isNearDuplicate(u.text, currentActiveTexts)) continue;
           currentActiveTexts.push(u.text);
@@ -1399,6 +1343,7 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
               unit: { id: unit_id, text: u.text, kind: u.kind, topic: unitTopic },
               restsOn: validRestsOn.map((pid) => store.state.units[pid]?.text ?? pid),
               depth: validRestsOn.length > 0 ? "rebuild" : "recall",
+              learnerMemory: warmMem,
             });
           }
         }
@@ -2038,6 +1983,7 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
       }
     }
 
+    const queueLearnerMem = learnerMemoryOf(store);
     const buildWarmItem = (u: Unit) => {
       const depth = pickDrillDepth(u, state);
       const restsOn = u.rests_on.map((id) => state.units[id]?.text ?? id);
@@ -2051,6 +1997,7 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
         variant: stats.depthExposures,
         priorPrompts: stats.priorPrompts,
         delayedTransfer: stats.passes >= 1 && stats.daysSinceLastExposure >= 5,
+        learnerMemory: queueLearnerMem,
         modality,
       };
     };
@@ -2758,6 +2705,7 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
         const refreshed = store.state.units[repUnit.id] ?? repUnit;
         const restsOn = refreshed.rests_on.map((id) => store.state.units[id]?.text ?? id);
         const nextDepth = pickDrillDepth(refreshed, store.state);
+        const nextModality = pickRepModality(refreshed, store.state, nextDepth);
         const stats = unitExposureStats(store.state, repUnit.id, nextDepth, fixNow + 4);
         judge.overrideCachedPrompt(
           { id: repUnit.id, text: effectiveText, kind: refreshed.kind },
@@ -2767,6 +2715,7 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
           res.rep_fix.improved_prompt,
           undefined,
           user.id,
+          nextModality,
         );
       }
       if (changes.length > 0) {
@@ -3259,6 +3208,7 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
       }
     }
     if (upcoming.length > 0) {
+      const nextLearnerMem = learnerMemoryOf(store);
       judge.warmPrompts(
         upcoming.map((u) => {
           const d = pickDrillDepth(u, state);
@@ -3273,6 +3223,7 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
             variant: st.depthExposures,
             priorPrompts: st.priorPrompts,
             delayedTransfer: st.passes >= 1 && st.daysSinceLastExposure >= 5,
+            learnerMemory: nextLearnerMem,
             modality: m,
           };
         }),
@@ -4146,6 +4097,7 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
           after.scores,
         ).slice(0, 4);
         const warmTargets = [...postCandidates, refreshedU];
+        const postLearnerMem = learnerMemoryOf(store);
         judge.warmPrompts(
           warmTargets.map((item) => {
             const d = pickDrillDepth(item, postState);
@@ -4160,6 +4112,7 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
               variant: st.depthExposures,
               priorPrompts: st.priorPrompts,
               delayedTransfer: st.passes >= 1 && st.daysSinceLastExposure >= 5,
+              learnerMemory: postLearnerMem,
               modality: m,
             };
           }),
@@ -4843,6 +4796,7 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
           after.scores,
         ).slice(0, 4);
         const warmTargets = [...postCandidates, refreshedU];
+        const postLearnerMem = learnerMemoryOf(store);
         judge.warmPrompts(
           warmTargets.map((item) => {
             const d = pickDrillDepth(item, postState);
@@ -4857,6 +4811,7 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
               variant: st.depthExposures,
               priorPrompts: st.priorPrompts,
               delayedTransfer: st.passes >= 1 && st.daysSinceLastExposure >= 5,
+              learnerMemory: postLearnerMem,
               modality: m,
             };
           }),
@@ -5472,7 +5427,7 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
     );
     store.append([ev]);
     if (!observe_only) {
-      judge.warmPrompts([{ userId: user.id, unit: { id: unit_id, text, kind, topic }, restsOn: [], depth: "recall" as Depth }]);
+      judge.warmPrompts([{ userId: user.id, unit: { id: unit_id, text, kind, topic }, restsOn: [], depth: "recall" as Depth, learnerMemory: learnerMemoryOf(store) }]);
     }
     return c.json({ unit_id, text, observe_only });
   });
@@ -5649,10 +5604,11 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
           added_units.push({ unit_id, text: u.text, kind: u.kind, observe_only: u.observe_only });
         }
         if (added_units.length > 0) {
+          const briefingMem = learnerMemoryOf(store);
           judge.warmPrompts(
             added_units
               .filter((u) => !u.observe_only)
-              .map((u) => ({ userId: user.id, unit: { id: u.unit_id, text: u.text, kind: u.kind, topic: frontier.title }, restsOn: [], depth: "recall" as Depth })),
+              .map((u) => ({ userId: user.id, unit: { id: u.unit_id, text: u.text, kind: u.kind, topic: frontier.title }, restsOn: [], depth: "recall" as Depth, learnerMemory: briefingMem })),
           );
         }
 

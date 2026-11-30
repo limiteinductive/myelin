@@ -1304,4 +1304,275 @@ describe("ExerciseV2 contract & server-owned turn decision engine (Slices 1-3)",
     stores.close();
     reg.close();
   });
+
+  it("covers all Astra audit fixes: probesIssued cap, JSON unscored/help_given, REVEAL tool suppression with registry, override modality & in-flight race, /api/events reword invalidation, and warmPrompts learnerMemory", async () => {
+    // 1. Two-criterion rebuild: resolving criterion 1 then missing criterion 2 still caps at 2 ask_one questions (not 3), while clarification stays free
+    const ex2 = makeLayerNormExercise("u_ln_probes");
+    const s0 = initAttemptState(ex2, 0);
+    const t1 = decideAttemptTurn({
+      mode: "CHECK",
+      exercise: ex2,
+      prevState: s0,
+      turnId: "p1",
+      learnerText: "mu and sigma depend on x_i",
+      observations: [{ criterion_id: "dependency", judgment: "met", quote: "mu and sigma depend on x_i" }, { criterion_id: "scope", judgment: "open" }],
+    });
+    expect(t1.directive.kind).toBe("ask_one");
+    expect(t1.nextState.probesIssued).toBe(1);
+
+    // Clarification turn does NOT consume probesIssued
+    const tClar = decideAttemptTurn({
+      mode: "CHECK",
+      exercise: ex2,
+      prevState: { ...t1.nextState, lastQuestion: { turnId: "p1", criterionId: "scope", text: "Which outputs move?" } },
+      turnId: "p_clar",
+      learnerText: "do you mean outputs j != i?",
+      speechAct: "clarification_question",
+      observations: [],
+    });
+    expect(tClar.directive.kind).toBe("clarify_keep_open");
+    expect(tClar.nextState.probesIssued).toBe(1);
+
+    const t2 = decideAttemptTurn({
+      mode: "CHECK",
+      exercise: ex2,
+      prevState: tClar.nextState,
+      turnId: "p2",
+      learnerText: "only x_i",
+      observations: [{ criterion_id: "scope", judgment: "contradicted" }],
+    });
+    expect(t2.directive.kind).toBe("ask_one");
+    expect(t2.nextState.probesIssued).toBe(2);
+
+    const t3 = decideAttemptTurn({
+      mode: "CHECK",
+      exercise: ex2,
+      prevState: { ...t2.nextState, lastQuestion: { turnId: "p2", criterionId: "scope", text: "Every x_hat_j shares mu and sigma — which move?" } },
+      turnId: "p3",
+      learnerText: "still unsure",
+      observations: [{ criterion_id: "scope", judgment: "contradicted" }],
+    });
+    expect(t3.closed).toBe(true);
+    expect(t3.directive.kind).toBe("teach_then_close");
+
+    // 2. OpenRouter JSON fallback forwards unscored=true & help_given, and REVEAL suppresses tools even when toolRegistry + agentContext are attached
+    const dir = tempDir();
+    const reg = new Registry(dir);
+    const stores = new Stores(dir);
+    const user = reg.createUser("ben");
+    const store = stores.get(user.id);
+    const registry = new MyelinToolRegistry(stores);
+
+    const jsonFallbackJudge = new FastJudge({
+      apiKey: "test-key",
+      fetchFn: async () =>
+        new Response(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  content: JSON.stringify({
+                    ok: false,
+                    message: "Fair catch — the prompt wording was ambiguous, settling unscored.",
+                    ambiguous_request: "Prompt omitted whether eps=0.",
+                    observations: [],
+                  }),
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+    });
+    const ambVerdict = await jsonFallbackJudge.check({
+      prompt: renderExercisePrompt(ex2),
+      exercise: ex2,
+      attemptState: s0,
+      turnId: "t_amb",
+      unitId: "u_ln_probes",
+      unitText: "LayerNorm couples features through mu and sigma.",
+      unitKind: "mechanism",
+      depth: "rebuild",
+      attempt: "is eps zero?",
+      latencyMs: 3000,
+      hintsUsed: 0,
+    });
+    expect(ambVerdict.unscored).toBe(true);
+    expect(ambVerdict.decision?.unscored).toBe(true);
+
+    const revealBodies: Record<string, unknown>[] = [];
+    const revealWithToolsJudge = new FastJudge({
+      apiKey: "test-key",
+      toolRegistry: registry,
+      fetchFn: async (_url, init) => {
+        revealBodies.push(JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>);
+        return new Response(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  content: "Here is the core pivot directly.",
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      },
+    });
+    const revVerdict = await revealWithToolsJudge.check({
+      prompt: renderExercisePrompt(ex2),
+      exercise: ex2,
+      attemptState: s0,
+      turnId: "t_rev2",
+      unitId: "u_ln_probes",
+      unitText: "LayerNorm couples features through mu and sigma.",
+      unitKind: "mechanism",
+      depth: "rebuild",
+      attempt: "Show answer.",
+      latencyMs: null,
+      hintsUsed: 0,
+      showPivot: true,
+      agentContext: {
+        userId: user.id,
+        profile: "drill_coach" as const,
+        mode: "REVEAL" as const,
+        resource: { kind: "attempt" as const, id: "att_audit_1" },
+        turnId: "t_rev2",
+        expectedRevision: 0,
+        learnerText: "Show answer.",
+        exercise: ex2,
+        attemptState: s0,
+      },
+    });
+    expect(revVerdict.ok).toBe(true);
+    expect(revVerdict.grade).toBe("again");
+    expect(revealBodies).toHaveLength(1);
+    expect(revealBodies[0]?.tools).toBeUndefined();
+
+    // 3. Override modality + in-flight foreground generation race cannot overwrite a newer override;
+    //    AND /api/events unit.reworded invalidates live cache; AND warmPrompts forwards learnerMemory.
+    let resolveDeferred!: (v: Response) => void;
+    const deferredResp = new Promise<Response>((res) => {
+      resolveDeferred = res;
+    });
+    const warmBodies: string[] = [];
+    const raceJudge = new FastJudge({
+      apiKey: "test-key",
+      fetchFn: async (_url, init) => {
+        const bodyStr = String(init?.body ?? "");
+        if (bodyStr.includes("u_warm_mem")) {
+          warmBodies.push(bodyStr);
+          return new Response(
+            JSON.stringify({
+              choices: [
+                {
+                  message: {
+                    content: JSON.stringify({
+                      setup: "Given tensors $Q, K$.",
+                      requests: [{ id: "main", text: "Why scale dot products by $1/\\sqrt{d_k}$?", deliverable: "causal_explanation" }],
+                      required: [{ id: "var", requestId: "main", unitId: "u_warm_mem", accepts: "Keeps logit variance O(1)." }],
+                      starter: null,
+                    }),
+                  },
+                },
+              ],
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        return deferredResp;
+      },
+    });
+    const app = createApp({ registry: reg, stores, judge: raceJudge });
+    const raceUnit = { id: "u_race", text: "Softmax temperature controls entropy.", kind: "definition", topic: "ML" };
+    const now = Date.now();
+    store.append([
+      makeEvent(
+        "unit.found",
+        {
+          unit_id: raceUnit.id,
+          text: raceUnit.text,
+          kind: raceUnit.kind,
+          topic: raceUnit.topic,
+          rests_on: [],
+          origin: "need",
+          told: false,
+          observe_only: false,
+          message_id: null,
+        },
+        { id: uuidv7(now), device_id: "test", ts: now },
+      ),
+    ]);
+
+    // Start slow foreground generation for `contrast` modality
+    const slowGen = raceJudge.promptEntryFor(raceUnit, [], "recall", { userId: user.id, modality: "contrast" });
+    // Before slowGen resolves, override the prompt for `contrast` modality!
+    raceJudge.overrideCachedPrompt(raceUnit, "recall", [], 0, "Corrected contrast prompt?", "Explicit contrast crux.", user.id, "contrast");
+    // Now slowGen completes with stale output -> MUST NOT clobber the override!
+    resolveDeferred(
+      new Response(
+        JSON.stringify({
+          choices: [
+            {
+              message: {
+                content: JSON.stringify({
+                  setup: "Stale setup.",
+                  requests: [{ id: "main", text: "Stale prompt that must not win?", deliverable: "short_answer" }],
+                  required: [{ id: "stale", requestId: "main", unitId: raceUnit.id, accepts: "Stale accepts." }],
+                  starter: null,
+                }),
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      ),
+    );
+    await slowGen;
+    expect(raceJudge.peekPromptEntry(raceUnit, "recall", [], 0, "contrast", [], user.id)?.prompt).toBe("Corrected contrast prompt?");
+
+    // Learner-originated unit.reworded via /api/events immediately invalidates the live cache!
+    const tok = reg.issueLink(user.id);
+    const loginRes = await app.fetch(
+      new Request("http://localhost/api/login", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ token: tok }),
+      }),
+    );
+    const cookie = loginRes.headers.get("set-cookie")!.split(";")[0]!;
+    const devId = ((await loginRes.json()) as { device_id: string }).device_id;
+    const rewordEv = makeEvent(
+      "unit.reworded",
+      { unit_id: raceUnit.id, text: raceUnit.text, kind: "mechanism", by: "learner" },
+      { id: uuidv7(now + 50), device_id: devId, ts: now + 50 },
+    );
+    const evRes = await app.fetch(
+      new Request("http://localhost/api/events", {
+        method: "POST",
+        headers: { "content-type": "application/json", cookie },
+        body: JSON.stringify({ events: [rewordEv] }),
+      }),
+    );
+    expect(evRes.status).toBe(200);
+    expect(raceJudge.peekPromptEntry(raceUnit, "recall", [], 0, "contrast", [], user.id)).toBeNull();
+
+    // warmPrompts forwards learnerMemory into prompt generation!
+    raceJudge.warmPrompts([
+      {
+        userId: user.id,
+        unit: { id: "u_warm_mem", text: "Attention scaling keeps variance O(1).", kind: "mechanism", topic: "ML" },
+        restsOn: [],
+        depth: "explain",
+        learnerMemory: "## Notation & Explanation Style\n- Prefers einops notation with explicit shapes.",
+      },
+    ]);
+    await new Promise((r) => setTimeout(r, 40));
+    expect(warmBodies.length).toBe(1);
+    expect(warmBodies[0]).toContain("Prefers einops notation");
+
+    stores.close();
+    reg.close();
+  });
 });

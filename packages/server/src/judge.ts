@@ -1290,6 +1290,7 @@ export class FastJudge {
   private readonly fetchFn: typeof fetch;
   private readonly promptCache = new Map<string, PromptCacheEntry>();
   private readonly inflightPrompts = new Map<string, { promise: Promise<PromptCacheEntry>; background: boolean }>();
+  private readonly unitCacheVersion = new Map<string, number>();
   private activeForegroundCalls = 0;
 
   constructor(opts: JudgeOptions = {}) {
@@ -1402,14 +1403,24 @@ export class FastJudge {
     }
   }
 
+  private unitVersionKey(unitId: string, userId?: string): string {
+    return `${userId ?? "*"}::${unitId}`;
+  }
+
   /** Evicts all in-memory and SQLite-persisted prompt/MCQ cache entries for a unit (used on reword/override). */
   invalidateUnitCache(unitId: string, userId?: string): void {
     if (!unitId) return;
+    const vKey = this.unitVersionKey(unitId, userId);
+    this.unitCacheVersion.set(vKey, (this.unitCacheVersion.get(vKey) ?? 0) + 1);
     const prefix = userId ? `${userId}::` : "";
     const unitSegment = `:${unitId}:`;
     for (const memKey of [...this.promptCache.keys()]) {
       if (prefix && !memKey.startsWith(prefix)) continue;
       if (memKey.includes(unitSegment)) this.promptCache.delete(memKey);
+    }
+    for (const inflightKey of [...this.inflightPrompts.keys()]) {
+      if (prefix && !inflightKey.startsWith(prefix)) continue;
+      if (inflightKey.includes(unitSegment)) this.inflightPrompts.delete(inflightKey);
     }
     if (userId && this.promptCacheStore?.supersedeUnit) {
       this.promptCacheStore.supersedeUnit(userId, unitId);
@@ -1623,6 +1634,7 @@ export class FastJudge {
     sessionKey?: string | undefined;
     expectedPriorTurns?: number | undefined;
     agentContext?: JudgeAgentContext | undefined;
+    disableTools?: boolean | undefined;
     sketchDataUrl?: string | null | undefined;
     timeoutMs?: number | undefined;
     signal?: AbortSignal | undefined;
@@ -1641,7 +1653,7 @@ export class FastJudge {
       let leaseTurnId: string | undefined;
       let activePlan: StagedTurnPlan = emptyStagedTurnPlan();
 
-      if (params.agentContext && this.mcpServer?.url && this.toolRegistry) {
+      if (!params.disableTools && params.agentContext && this.mcpServer?.url && this.toolRegistry) {
         const principal: AgentPrincipal = {
           userId: params.agentContext.userId,
           clientId: "internal:acp",
@@ -1731,6 +1743,7 @@ export class FastJudge {
     sessionKey?: string | undefined;
     expectedPriorTurns?: number | undefined;
     agentContext?: JudgeAgentContext | undefined;
+    disableTools?: boolean | undefined;
     sketchDataUrl?: string | null | undefined;
     timeoutMs?: number | undefined;
     signal?: AbortSignal | undefined;
@@ -1753,6 +1766,7 @@ export class FastJudge {
       sessionKey: params.sessionKey,
       expectedPriorTurns: params.expectedPriorTurns,
       agentContext: params.agentContext,
+      disableTools: params.disableTools,
       sketchDataUrl: params.sketchDataUrl,
       timeoutMs: params.timeoutMs,
       signal: params.signal,
@@ -1805,6 +1819,7 @@ export class FastJudge {
     systemPrompt: string;
     userContent: unknown;
     agentContext?: JudgeAgentContext | undefined;
+    disableTools?: boolean | undefined;
     signal?: AbortSignal | undefined;
     onStatus?: ((label: string | null) => void) | undefined;
     onTextReset?: (() => void) | undefined;
@@ -1813,7 +1828,7 @@ export class FastJudge {
       { role: "system", content: params.systemPrompt },
       { role: "user", content: params.userContent },
     ];
-    const registry = params.agentContext ? this.toolRegistry : undefined;
+    const registry = !params.disableTools && params.agentContext ? this.toolRegistry : undefined;
     const principal: AgentPrincipal | undefined = params.agentContext
       ? {
           userId: params.agentContext.userId,
@@ -1925,6 +1940,7 @@ export class FastJudge {
     sessionKey?: string | undefined;
     expectedPriorTurns?: number | undefined;
     agentContext: JudgeAgentContext;
+    disableTools?: boolean | undefined;
     sketchDataUrl?: string | null | undefined;
     timeoutMs?: number | undefined;
     signal?: AbortSignal | undefined;
@@ -1953,6 +1969,7 @@ export class FastJudge {
       sessionKey: params.sessionKey,
       expectedPriorTurns: params.expectedPriorTurns,
       agentContext: params.agentContext,
+      disableTools: params.disableTools,
       sketchDataUrl: params.sketchDataUrl,
       timeoutMs: params.timeoutMs,
       signal: params.signal,
@@ -2324,6 +2341,7 @@ Call record_turn_assessment ONCE right now for mode="${params.agentContext.mode}
             sessionKey: input.sessionKey,
             expectedPriorTurns: hasPrior ? input.expectedPriorTurns : undefined,
             agentContext: ctxWithText,
+            disableTools: turnMode === "REVEAL",
             sketchDataUrl: input.sketchDataUrl,
             signal,
             onText,
@@ -2450,6 +2468,7 @@ Call record_turn_assessment ONCE right now for mode="${params.agentContext.mode}
           sessionKey: input.sessionKey,
           expectedPriorTurns: hasPrior ? input.expectedPriorTurns : undefined,
           agentContext: input.agentContext,
+          disableTools: turnMode === "REVEAL",
           sketchDataUrl: input.sketchDataUrl,
           signal,
           onText,
@@ -2471,6 +2490,7 @@ Call record_turn_assessment ONCE right now for mode="${params.agentContext.mode}
           systemPrompt: UNIFIED_ATTEMPT_COACH_SYSTEM,
           userContent,
           agentContext: input.agentContext,
+          disableTools: turnMode === "REVEAL",
           signal,
           onStatus: callbacks?.onStatus,
           onTextReset: callbacks?.onTextReset,
@@ -2478,6 +2498,7 @@ Call record_turn_assessment ONCE right now for mode="${params.agentContext.mode}
       }
       const parsed = parseJudgeJson<{
         speech_act?: LearnerSpeechAct;
+        help_given?: "none" | "nudge" | "step" | "solution";
         closed?: boolean;
         demonstrated?: boolean;
         observations?: unknown;
@@ -2533,6 +2554,13 @@ Call record_turn_assessment ONCE right now for mode="${params.agentContext.mode}
         parsed.speech_act === "attempt" || parsed.speech_act === "clarification_question" || parsed.speech_act === "give_up"
           ? parsed.speech_act
           : undefined;
+      const helpGiven =
+        parsed.help_given === "none" ||
+        parsed.help_given === "nudge" ||
+        parsed.help_given === "step" ||
+        parsed.help_given === "solution"
+          ? parsed.help_given
+          : undefined;
       const ambiguousRequest =
         typeof parsed.ambiguous_request === "string" && parsed.ambiguous_request.trim()
           ? parsed.ambiguous_request.trim()
@@ -2544,6 +2572,7 @@ Call record_turn_assessment ONCE right now for mode="${params.agentContext.mode}
         turnId,
         learnerText: input.attempt,
         ...(speechAct ? { speechAct } : {}),
+        ...(helpGiven ? { helpGiven } : {}),
         ...(observations.length > 0 ? { observations } : {}),
         ...(ambiguousRequest ? { ambiguousRequest } : {}),
         legacyClosed: finalOk,
@@ -2574,6 +2603,7 @@ Call record_turn_assessment ONCE right now for mode="${params.agentContext.mode}
         habit_observed: parsed.habit_observed ?? null,
         ...(missingPrereqs.length > 0 ? { missing_prereqs: missingPrereqs } : {}),
         decision: jsonDecision,
+        ...(jsonDecision.unscored ? { unscored: true } : {}),
       };
     } catch (err) {
       if (isAbortError(err) || signal?.aborted) {
@@ -2762,6 +2792,7 @@ Call record_turn_assessment ONCE right now for mode="${params.agentContext.mode}
             sessionKey: input.sessionKey,
             expectedPriorTurns,
             agentContext: ctxWithText,
+            disableTools: turnMode === "REVEAL",
             sketchDataUrl: input.sketchDataUrl,
             signal,
             onText,
@@ -2885,6 +2916,7 @@ Call record_turn_assessment ONCE right now for mode="${params.agentContext.mode}
           sessionKey: input.sessionKey,
           expectedPriorTurns,
           agentContext: input.agentContext,
+          disableTools: turnMode === "REVEAL",
           sketchDataUrl: input.sketchDataUrl,
           signal,
           onText,
@@ -2906,6 +2938,7 @@ Call record_turn_assessment ONCE right now for mode="${params.agentContext.mode}
           systemPrompt: UNIFIED_ATTEMPT_COACH_SYSTEM,
           userContent,
           agentContext: input.agentContext,
+          disableTools: turnMode === "REVEAL",
           signal,
           onStatus: callbacks?.onStatus,
           onTextReset: callbacks?.onTextReset,
@@ -2913,6 +2946,7 @@ Call record_turn_assessment ONCE right now for mode="${params.agentContext.mode}
       }
       const parsed = parseJudgeJson<{
         speech_act?: LearnerSpeechAct;
+        help_given?: "none" | "nudge" | "step" | "solution";
         closed?: boolean;
         demonstrated?: boolean;
         observations?: unknown;
@@ -2959,6 +2993,13 @@ Call record_turn_assessment ONCE right now for mode="${params.agentContext.mode}
           parsed.speech_act === "attempt" || parsed.speech_act === "clarification_question" || parsed.speech_act === "give_up"
             ? parsed.speech_act
             : undefined;
+        const helpGiven =
+          parsed.help_given === "none" ||
+          parsed.help_given === "nudge" ||
+          parsed.help_given === "step" ||
+          parsed.help_given === "solution"
+            ? parsed.help_given
+            : undefined;
         const ambiguousRequest =
           typeof parsed.ambiguous_request === "string" && parsed.ambiguous_request.trim()
             ? parsed.ambiguous_request.trim()
@@ -2970,6 +3011,7 @@ Call record_turn_assessment ONCE right now for mode="${params.agentContext.mode}
           turnId,
           learnerText: input.reply,
           ...(speechAct ? { speechAct } : {}),
+          ...(helpGiven ? { helpGiven } : {}),
           ...(observations.length > 0 ? { observations } : {}),
           ...(ambiguousRequest ? { ambiguousRequest } : {}),
           legacyClosed: finalOk,
@@ -2998,6 +3040,7 @@ Call record_turn_assessment ONCE right now for mode="${params.agentContext.mode}
           ...(annotations.length > 0 ? { annotations } : {}),
           ...(parsed.habit_observed ? { habit_observed: parsed.habit_observed } : {}),
           decision: jsonDecision,
+          ...(jsonDecision.unscored ? { unscored: true } : {}),
         };
       }
       console.error("[judge] continueRep invalid JSON:", raw.slice(0, 180));
@@ -4196,7 +4239,7 @@ STRICT RULES:
     return { text: out, changed: out !== raw };
   }
 
-  /** Overrides a cached prompt for a specific unit/depth/variant and persists a complete ExerciseV2 version. */
+  /** Overrides a cached prompt for a specific unit/depth/variant/modality and persists a complete ExerciseV2 version. */
   overrideCachedPrompt(
     unit: { id: string; text: string; kind?: string },
     depth: Depth,
@@ -4205,14 +4248,15 @@ STRICT RULES:
     prompt: string,
     crux?: string,
     userId?: string,
+    modality: RepModality = "direct",
   ): void {
     const clean = prompt.trim();
     if (!clean) return;
-    const key = this.promptKey(unit, depth, restsOn, variant);
+    const key = this.promptKey(unit, depth, restsOn, variant, modality);
     const prev = this.cacheLookup(key, userId);
     const samePrompt = prev?.prompt.trim() === clean;
     const resolvedCrux = crux?.trim() || (samePrompt ? prev?.crux : undefined);
-    const resolvedModality = prev?.modality ?? "direct";
+    const resolvedModality = modality;
     const v2 =
       samePrompt && prev?.exercise && !crux?.trim()
         ? prev.exercise
@@ -4515,6 +4559,7 @@ Return ONLY valid JSON:
       variant?: number;
       priorPrompts?: string[];
       delayedTransfer?: boolean;
+      learnerMemory?: string | null;
       modality?: RepModality;
       bundledUnits?: { id: string; text: string; kind: string }[];
     }[],
@@ -4547,6 +4592,7 @@ Return ONLY valid JSON:
               variant: item.variant,
               priorPrompts: item.priorPrompts,
               delayedTransfer: item.delayedTransfer,
+              learnerMemory: item.learnerMemory,
               modality: item.modality,
               bundledUnits: item.bundledUnits,
             },
@@ -4707,6 +4753,8 @@ ${targetRule}
 
     if (!background) this.activeForegroundCalls++;
     const t0 = Date.now();
+    const versionKey = this.unitVersionKey(unit.id, opts.userId);
+    const startVersion = this.unitCacheVersion.get(versionKey) ?? 0;
     const p = (async (): Promise<PromptCacheEntry> => {
       let agyTrace: AgyTurnTrace | undefined;
       let workerKind: PerfWorker = fallbackWorkerForCall
@@ -4833,6 +4881,20 @@ ${targetRule}
           }
 
           if (v2) {
+            // Never let a stale in-flight generation overwrite an explicit override or unit reword!
+            const currentVersion = this.unitCacheVersion.get(versionKey) ?? 0;
+            if (currentVersion !== startVersion) {
+              const newer = this.cacheLookup(key, opts.userId);
+              if (newer) return newer;
+              const promptText = renderExercisePrompt(v2);
+              return {
+                prompt: promptText,
+                crux: summarizeExerciseCrux(v2),
+                modality,
+                ...(v2.public.starter ? { starter: v2.public.starter } : {}),
+                exercise: v2,
+              };
+            }
             if (background) {
               const existing = this.cacheLookup(key, opts.userId);
               if (existing) return existing;
