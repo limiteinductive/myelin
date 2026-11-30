@@ -2033,7 +2033,129 @@ export class FastJudge {
   }
 
   /**
-   * Phase 3 raw Markdown + staged typed action tool loop for OpenRouter parity.
+   * Parses an OpenRouter SSE (`text/event-stream`) or JSON response for one chat completion round,
+   * assembling fragmented `delta.tool_calls` by call `index` and optionally streaming live `delta.content`
+   * when prose is safe to expose (e.g. after assessment directive is established or on ungraded turns).
+   */
+  private async readOpenRouterCompletionRound(
+    res: Response,
+    opts: { allowLiveProse: boolean; onText?: ((partial: string) => void) | undefined; signal?: AbortSignal | undefined },
+  ): Promise<{
+    content: string;
+    toolCalls: { id?: string; type?: string; function?: { name?: string; arguments?: string } }[];
+    streamedLive: boolean;
+  }> {
+    const ct = (res.headers.get("content-type") ?? "").toLowerCase();
+    if (!ct.includes("text/event-stream") || !res.body) {
+      const data = (await res.json()) as {
+        choices?: {
+          message?: {
+            content?: string | null;
+            tool_calls?: { id?: string; type?: string; function?: { name?: string; arguments?: string } }[];
+          };
+        }[];
+      };
+      const msg = data.choices?.[0]?.message;
+      return {
+        content: typeof msg?.content === "string" ? msg.content : "",
+        toolCalls: Array.isArray(msg?.tool_calls) ? msg.tool_calls : [],
+        streamedLive: false,
+      };
+    }
+
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buf = "";
+    let contentBuf = "";
+    let streamedLive = false;
+    const assembled = new Map<number, { id: string; type: "function"; function: { name: string; arguments: string } }>();
+
+    const processLine = (rawLine: string) => {
+      const line = rawLine.trim();
+      if (!line.startsWith("data:")) return;
+      const payload = line.slice(5).trim();
+      if (!payload || payload === "[DONE]") return;
+      let chunk: {
+        choices?: {
+          delta?: {
+            content?: string | null;
+            tool_calls?: {
+              index?: number;
+              id?: string;
+              type?: string;
+              function?: { name?: string; arguments?: string };
+            }[];
+          };
+        }[];
+      };
+      try {
+        chunk = JSON.parse(payload);
+      } catch {
+        return;
+      }
+      const delta = chunk.choices?.[0]?.delta;
+      if (!delta) return;
+      if (typeof delta.content === "string" && delta.content.length > 0) {
+        contentBuf += delta.content;
+        if (opts.allowLiveProse && assembled.size === 0 && opts.onText) {
+          streamedLive = true;
+          opts.onText(contentBuf);
+        }
+      }
+      if (Array.isArray(delta.tool_calls)) {
+        for (const tc of delta.tool_calls) {
+          const idx = typeof tc.index === "number" && Number.isFinite(tc.index) ? tc.index : assembled.size;
+          const prev = assembled.get(idx) ?? {
+            id: tc.id || `tc_${idx}`,
+            type: "function" as const,
+            function: { name: "", arguments: "" },
+          };
+          if (typeof tc.id === "string" && tc.id) prev.id = tc.id;
+          if (typeof tc.function?.name === "string" && tc.function.name) {
+            prev.function.name += tc.function.name;
+          }
+          if (typeof tc.function?.arguments === "string" && tc.function.arguments) {
+            prev.function.arguments += tc.function.arguments;
+          }
+          assembled.set(idx, prev);
+        }
+      }
+    };
+
+    try {
+      while (true) {
+        if (opts.signal?.aborted) break;
+        const { value, done } = await reader.read();
+        if (done) break;
+        buf += decoder.decode(value, { stream: true });
+        let nl = buf.indexOf("\n");
+        while (nl !== -1) {
+          processLine(buf.slice(0, nl));
+          buf = buf.slice(nl + 1);
+          nl = buf.indexOf("\n");
+        }
+      }
+      buf += decoder.decode();
+      if (buf.trim()) {
+        for (const line of buf.split(/\r?\n/)) processLine(line);
+      }
+    } finally {
+      reader.releaseLock();
+    }
+
+    const toolCalls = [...assembled.entries()]
+      .sort((a, b) => a[0] - b[0])
+      .map(([, tc]) => tc)
+      .filter((tc) => tc.function.name.length > 0);
+    return { content: contentBuf, toolCalls, streamedLive };
+  }
+
+  /**
+   * Phase 2b/3 raw Markdown + staged typed action tool loop for OpenRouter parity:
+   * - Requests SSE streaming (`stream: true`) and assembles fragmented tool calls by call index.
+   * - Forces Round-0 `tool_choice` to `record_turn_assessment` on assessed drill turns (falling back
+   *   to `"auto"` if a provider rejects object `tool_choice`), holding back prose until the server
+   *   directive has been returned to the coach.
    */
   private async askOpenRouterMarkdownWithTools(params: {
     model: string;
@@ -2061,6 +2183,14 @@ export class FastJudge {
       grants: defaultGrantsForProfile(params.agentContext.profile),
     };
     const tools = params.disableTools ? [] : registry.openRouterToolsForPrincipal(principal);
+    const hasAssessTool = tools.some(
+      (t) => typeof t === "object" && t !== null && (t as { function?: { name?: string } }).function?.name === "record_turn_assessment",
+    );
+    const assessmentRequired =
+      hasAssessTool &&
+      (params.agentContext.mode === "CHECK" ||
+        params.agentContext.mode === "CLARIFY" ||
+        params.agentContext.mode === "HINT");
     const lease = {
       ...createExternalTurnLease(principal, Date.now(), params.signal),
       ...(params.agentContext.turnId ? { turnId: params.agentContext.turnId } : {}),
@@ -2077,51 +2207,79 @@ export class FastJudge {
       stagedPlan: emptyStagedTurnPlan(),
     };
 
+    let forcedChoiceRejected = false;
     for (let round = 0; round < 5; round++) {
       const canUseTools = tools.length > 0 && round < 4;
-      const body: Record<string, unknown> = {
-        model: params.model,
-        reasoning: { effort: params.effort },
-        temperature: params.temperature,
-        max_tokens: params.maxTokens,
-        messages,
-      };
-      if (canUseTools) {
-        body.tools = tools;
-        body.tool_choice = "auto";
-      }
+      const forceAssessThisRound =
+        canUseTools &&
+        assessmentRequired &&
+        !lease.stagedPlan.assessment &&
+        round === 0 &&
+        !forcedChoiceRejected;
+      const allowLiveProse = !assessmentRequired || Boolean(lease.stagedPlan.assessment);
 
-      const res = await this.fetchFn(CHAT_URL, {
+      const buildBody = (toolChoice: unknown): Record<string, unknown> => {
+        const b: Record<string, unknown> = {
+          model: params.model,
+          reasoning: { effort: params.effort },
+          temperature: params.temperature,
+          max_tokens: params.maxTokens,
+          stream: true,
+          messages,
+        };
+        if (canUseTools) {
+          b.tools = tools;
+          b.tool_choice = toolChoice;
+        }
+        return b;
+      };
+
+      const preferredChoice = forceAssessThisRound
+        ? { type: "function", function: { name: "record_turn_assessment" } }
+        : "auto";
+      let res = await this.fetchFn(CHAT_URL, {
         method: "POST",
         headers: {
           Authorization: `Bearer ${this.apiKey}`,
           "Content-Type": "application/json",
         },
         signal: params.signal,
-        body: JSON.stringify(body),
+        body: JSON.stringify(buildBody(preferredChoice)),
       });
+      if (!res.ok && forceAssessThisRound && (res.status === 400 || res.status === 422)) {
+        forcedChoiceRejected = true;
+        res = await this.fetchFn(CHAT_URL, {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${this.apiKey}`,
+            "Content-Type": "application/json",
+          },
+          signal: params.signal,
+          body: JSON.stringify(buildBody("auto")),
+        });
+      }
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const data = (await res.json()) as {
-        choices?: {
-          message?: {
-            content?: string | null;
-            tool_calls?: { id?: string; type?: string; function?: { name?: string; arguments?: string } }[];
-          };
-        }[];
-      };
-      const msg = data.choices?.[0]?.message;
-      const toolCalls = msg?.tool_calls;
 
-      if (!canUseTools || !Array.isArray(toolCalls) || toolCalls.length === 0) {
-        const finalText = unwrapPossibleJsonMarkdown(msg?.content ?? "");
-        if (finalText) params.onText?.(finalText);
+      const parsedRound = await this.readOpenRouterCompletionRound(res, {
+        allowLiveProse,
+        onText: params.onText,
+        signal: params.signal,
+      });
+      const toolCalls = parsedRound.toolCalls;
+
+      if (!canUseTools || toolCalls.length === 0) {
+        const finalText = unwrapPossibleJsonMarkdown(parsedRound.content);
+        if (finalText && (!parsedRound.streamedLive || finalText !== parsedRound.content)) {
+          params.onText?.(finalText);
+        }
         return { message: finalText, stagedPlan: lease.stagedPlan };
       }
 
-      params.onTextReset?.();
+      if (parsedRound.streamedLive) params.onTextReset?.();
+      else params.onTextReset?.();
       messages.push({
         role: "assistant",
-        content: msg?.content ?? null,
+        content: parsedRound.content || null,
         tool_calls: toolCalls,
       });
 

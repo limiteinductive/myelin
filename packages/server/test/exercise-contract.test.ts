@@ -2150,4 +2150,152 @@ describe("ExerciseV2 contract & server-owned turn decision engine (Slices 1-3)",
     stores.close();
     reg.close();
   });
+
+  it("streams OpenRouter SSE with Round-0 forced tool_choice, assembles fragmented tool_calls by index, holds back pre-assessment prose, and streams directive-obeying Markdown", async () => {
+    const dir = tempDir();
+    const reg = new Registry(join(dir, "registry.sqlite"));
+    const stores = new Stores(join(dir, "users"));
+    const user = reg.createUser("sse-or");
+    const store = stores.get(user.id);
+    const toolReg = new MyelinToolRegistry(stores);
+    const now = Date.now();
+    const uId = uuidv7(now);
+    store.append([
+      makeEvent(
+        "unit.found",
+        { unit_id: uId, text: "RMSNorm avoids mean subtraction.", kind: "mechanism", topic: "Norm", rests_on: [], origin: "need", told: false, observe_only: false, message_id: null },
+        { id: uuidv7(now), device_id: "test", ts: now },
+      ),
+    ]);
+
+    const ex: ExerciseV2 = {
+      version: 2,
+      id: "ex_sse_1",
+      depth: "explain",
+      modality: "direct",
+      unitIds: [uId],
+      public: {
+        setup: "Comparing RMSNorm and LayerNorm.",
+        requests: [{ id: "main", text: "Why does RMSNorm use one reduction instead of two?", deliverable: "causal_explanation" }],
+        starter: null,
+      },
+      required: [{ id: "no_mean", requestId: "main", unitId: uId, accepts: "RMSNorm drops mean subtraction." }],
+    };
+
+    const sseBody = (frames: unknown[]) =>
+      new ReadableStream<Uint8Array>({
+        start(ctrl) {
+          const enc = new TextEncoder();
+          for (const f of frames) ctrl.enqueue(enc.encode(`data: ${JSON.stringify(f)}\n\n`));
+          ctrl.enqueue(enc.encode("data: [DONE]\n\n"));
+          ctrl.close();
+        },
+      });
+
+    const sentBodies: Record<string, unknown>[] = [];
+    let callNum = 0;
+    const mockFetch: typeof fetch = async (_url, init) => {
+      callNum++;
+      const parsed = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+      sentBodies.push(parsed);
+
+      if (callNum === 1) {
+        // Round 0: emits unwanted tentative prose BEFORE tool_calls + fragmented tool_calls across 3 SSE chunks!
+        return new Response(
+          sseBody([
+            { choices: [{ delta: { content: "LEAKED_PRE_ASSESSMENT_PROSE" } }] },
+            {
+              choices: [
+                {
+                  delta: {
+                    tool_calls: [
+                      {
+                        index: 0,
+                        id: "call_assess_1",
+                        type: "function",
+                        function: { name: "record_turn_", arguments: '{"closed":true,"demonstrated":true,' },
+                      },
+                    ],
+                  },
+                },
+              ],
+            },
+            {
+              choices: [
+                {
+                  delta: {
+                    tool_calls: [
+                      {
+                        index: 0,
+                        function: {
+                          name: "assessment",
+                          arguments: '"help_given":"none","quality":"solid","observations":[{"criterion_id":"no_mean","judgment":"met","quote":"drops mean"}]}',
+                        },
+                      },
+                    ],
+                  },
+                },
+              ],
+            },
+          ]),
+          { status: 200, headers: { "content-type": "text/event-stream" } },
+        );
+      }
+
+      // Round 1: streams directive-obeying Markdown token by token!
+      return new Response(
+        sseBody([
+          { choices: [{ delta: { content: "Spot on — " } }] },
+          { choices: [{ delta: { content: "dropping the mean removes the first reduction." } }] },
+        ]),
+        { status: 200, headers: { "content-type": "text/event-stream" } },
+      );
+    };
+
+    const judge = new FastJudge({ apiKey: "test-key", fetchFn: mockFetch, toolRegistry: toolReg });
+    const deltas: string[] = [];
+    const verdict = await judge.check(
+      {
+        unitId: uId,
+        unitText: "RMSNorm avoids mean subtraction.",
+        unitKind: "mechanism",
+        depth: "explain",
+        prompt: "Why does RMSNorm use one reduction instead of two?",
+        attempt: "Because it drops mean subtraction.",
+        latencyMs: 5000,
+        hintsUsed: 0,
+        exercise: ex,
+        attemptState: initAttemptState(ex, 0),
+        agentContext: {
+          userId: user.id,
+          profile: "drill_coach",
+          resource: { kind: "attempt", id: "att_sse_1" },
+          mode: "CHECK",
+          exercise: ex,
+          attemptState: initAttemptState(ex, 0),
+          learnerText: "Because it drops mean subtraction.",
+          latencyMs: 5000,
+          clientHints: 0,
+        },
+      },
+      (partial) => deltas.push(partial),
+    );
+
+    expect(callNum).toBe(2);
+    expect(sentBodies[0]?.stream).toBe(true);
+    expect(sentBodies[0]?.tool_choice).toEqual({
+      type: "function",
+      function: { name: "record_turn_assessment" },
+    });
+    // Pre-assessment prose MUST NEVER be exposed to onText!
+    expect(deltas.some((d) => d.includes("LEAKED_PRE_ASSESSMENT_PROSE"))).toBe(false);
+    // Live streaming deltas arrived incrementally on Round 1!
+    expect(deltas).toEqual(["Spot on — ", "Spot on — dropping the mean removes the first reduction."]);
+    expect(verdict.ok).toBe(true);
+    expect(verdict.grade).toBe("good");
+    expect(verdict.message).toBe("Spot on — dropping the mean removes the first reduction.");
+
+    stores.close();
+    reg.close();
+  });
 });
