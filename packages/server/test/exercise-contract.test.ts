@@ -13,6 +13,7 @@ import {
   decideAttemptTurn,
   defaultGrantsForProfile,
   emptyStagedTurnPlan,
+  extractStreamableMessage,
   FastJudge,
   hasCompoundQuestionDemand,
   initAttemptState,
@@ -2529,5 +2530,36 @@ describe("ExerciseV2 contract & server-owned turn decision engine (Slices 1-3)",
     expect(xml).toContain("<check_results>");
     expect(xml).toContain('outcome="wrong"');
     expect(xml).toContain('expected="Only the sign"');
+
+    // Streamable message extraction never leaks raw JSON or ```json code fences.
+    expect(extractStreamableMessage("`")).toBeNull();
+    expect(extractStreamableMessage("```json\n")).toBeNull();
+    expect(extractStreamableMessage('```json\n{"message": "Hello $x$')).toEqual({
+      text: "Hello $x$",
+      isJson: true,
+      closed: false,
+    });
+    expect(
+      extractStreamableMessage('```json\n{"message": "Hello", "check": {"prompt": "secret"}, "branches": ["x"]}'),
+    ).toEqual({
+      text: "Hello",
+      isJson: true,
+      closed: true,
+    });
+    expect(extractStreamableMessage('{"message": "Line 1\\nLine 2')).toEqual({
+      text: "Line 1\nLine 2",
+      isJson: true,
+      closed: false,
+    });
+    expect(extractStreamableMessage('{"message": "Line 1\\nLine 2"')).toEqual({
+      text: "Line 1\nLine 2",
+      isJson: true,
+      closed: true,
+    });
+    expect(extractStreamableMessage("```python\nx = 1")).toEqual({
+      text: "```python\nx = 1",
+      isJson: false,
+      closed: false,
+    });
   });
 });

@@ -730,6 +730,38 @@ export function extractStreamingJsonMessageState(raw: string): { text: string; c
 }
 
 /**
+ * Safely extracts learner-facing prose from a live token stream that may be raw JSON
+ * (`{"message": ...}`), Markdown-fenced JSON (```` ```json\n{"message": ...} ````),
+ * or plain Markdown. Holds back partial JSON/fence headers so raw JSON never leaks to the UI.
+ */
+export function extractStreamableMessage(raw: string): { text: string; isJson: boolean; closed: boolean } | null {
+  const trimmed = raw.trimStart();
+  if (!trimmed) return null;
+  if (trimmed.startsWith("{")) {
+    const st = extractStreamingJsonMessageState(trimmed);
+    return st ? { text: st.text, isJson: true, closed: st.closed } : null;
+  }
+  if (trimmed.startsWith("`")) {
+    const fenceOpen = /^```(?:json)?[ \t]*\r?\n([\s\S]*)$/i.exec(trimmed);
+    if (fenceOpen) {
+      const inner = fenceOpen[1]!.trimStart();
+      if (!inner) return null;
+      if (inner.startsWith("{")) {
+        const st = extractStreamingJsonMessageState(inner);
+        return st ? { text: st.text, isJson: true, closed: st.closed } : null;
+      }
+      // Genuine non-JSON code block (e.g. ```python) — stream normally.
+      return { text: raw, isJson: false, closed: false };
+    }
+    // Partial fence opener still streaming (e.g. "`", "``", "```", "```j", "```json") -> hold back cleanly.
+    if (/^`{1,3}(?:j(?:s(?:o(?:n)?)?)?)?[ \t]*$/i.test(trimmed)) {
+      return null;
+    }
+  }
+  return { text: raw, isJson: false, closed: false };
+}
+
+/**
  * Extracts the partial `"message": "..."` string from an in-flight JSON response stream
  * so the UI can stream coach prose live without ever showing raw JSON or unvalidated grades.
  */
@@ -2172,13 +2204,10 @@ export class FastJudge {
       },
       onDelta: (delta) => {
         streamed += delta;
-        if (firstProseAt === undefined && streamed.trim().length > 0) firstProseAt = Date.now();
-        // If a model unexpectedly starts streaming legacy JSON `{"message":...}`, still stream cleanly!
-        if (streamed.trimStart().startsWith("{")) {
-          const st = extractStreamingJsonMessageState(streamed);
-          if (st?.text) params.onText?.(st.text);
-        } else {
-          params.onText?.(streamed);
+        const st = extractStreamableMessage(streamed);
+        if (st && st.text.length > 0) {
+          if (firstProseAt === undefined) firstProseAt = Date.now();
+          params.onText?.(st.text);
         }
       },
       onTrace: (t) => {
@@ -2266,12 +2295,10 @@ export class FastJudge {
       if (typeof delta.content === "string" && delta.content.length > 0) {
         contentBuf += delta.content;
         if (opts.allowLiveProse && assembled.size === 0 && opts.onText) {
-          streamedLive = true;
-          if (contentBuf.trimStart().startsWith("{")) {
-            const st = extractStreamingJsonMessageState(contentBuf);
-            if (st?.text) opts.onText(st.text);
-          } else {
-            opts.onText(contentBuf);
+          const st = extractStreamableMessage(contentBuf);
+          if (st && st.text.length > 0) {
+            streamedLive = true;
+            opts.onText(st.text);
           }
         }
       }
@@ -2709,12 +2736,10 @@ Call record_turn_assessment ONCE right now for mode="${params.agentContext.mode}
         },
         onDelta: (delta) => {
           streamed += delta;
-          if (firstProseAt === undefined && streamed.trim().length > 0) firstProseAt = Date.now();
-          if (streamed.trimStart().startsWith("{")) {
-            const st = extractStreamingJsonMessageState(streamed);
-            if (st?.text) params.onText?.(st.text);
-          } else {
-            params.onText?.(streamed);
+          const st = extractStreamableMessage(streamed);
+          if (st && st.text.length > 0) {
+            if (firstProseAt === undefined) firstProseAt = Date.now();
+            params.onText?.(st.text);
           }
         },
         onTrace: (t) => {
