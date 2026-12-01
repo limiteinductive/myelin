@@ -2815,6 +2815,7 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
               coach: res.message,
               ...(res.question ? { question: res.question } : {}),
               ...(res.check ? { check: res.check } : {}),
+              ...(res.checks && res.checks.length > 0 ? { checks: res.checks } : {}),
               ...(res.branches && res.branches.length > 0 ? { branches: res.branches } : {}),
               ...(fixPreview ? { rep_fix_applied: fixPreview } : {}),
             },
@@ -2840,6 +2841,7 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
                 user: userText,
                 coach: res.message,
                 ...(res.check ? { check: res.check } : {}),
+                ...(res.checks && res.checks.length > 0 ? { checks: res.checks } : {}),
                 ...(res.branches && res.branches.length > 0 ? { branches: res.branches } : {}),
               },
             ].slice(-60);
@@ -2867,6 +2869,7 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
                 user: userText,
                 coach: res.message,
                 ...(res.check ? { check: res.check } : {}),
+                ...(res.checks && res.checks.length > 0 ? { checks: res.checks } : {}),
                 ...(res.branches && res.branches.length > 0 ? { branches: res.branches } : {}),
               },
             ];
@@ -2993,6 +2996,7 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
         message: res.message,
         ...(res.question ? { question: res.question } : {}),
         ...(res.check ? { check: res.check } : {}),
+        ...(res.checks && res.checks.length > 0 ? { checks: res.checks } : {}),
         ...(res.branches && res.branches.length > 0 ? { branches: res.branches } : {}),
         added_units,
         ...(postAttemptId ? { attempt_id: postAttemptId } : {}),

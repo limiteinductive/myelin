@@ -4725,19 +4725,109 @@ button:hover .rp-node-status > .rp-jump {
   justify-content: space-between;
 }
 
-/* ── Exploration & Post-Rep inline micro-check + parked branch chips ── */
+/* ── Exploration & Post-Rep switchable check deck + full-width ruled branches (Fable 5.2 spec) ── */
 .v2-exp-check {
   margin-top: 12px;
   padding: 12px 14px;
   border-radius: 10px;
   border: 1px solid var(--v2-hairline-soft);
-  background: color-mix(in srgb, var(--v2-surface-1, transparent) 60%, transparent);
+  background: transparent;
 }
+.v2-exp-deck-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  height: 24px;
+  margin: -4px 0 8px;
+}
+.v2-exp-deck-ticks {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+.v2-exp-deck-tick {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  padding: 0;
+  min-width: 28px;
+  height: 24px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 6px;
+  cursor: pointer;
+}
+.v2-exp-deck-tick.is-group-start {
+  margin-left: 8px;
+}
+.v2-exp-deck-tick:focus-visible {
+  outline: 2px solid var(--v2-accent);
+  outline-offset: -2px;
+}
+.v2-exp-deck-bar {
+  display: block;
+  width: 16px;
+  height: 2px;
+  border-radius: 1px;
+  background: color-mix(in srgb, var(--v2-fg) 15%, transparent);
+  transition: width 160ms ease, background-color 220ms ease;
+}
+@media (hover: hover) {
+  .v2-exp-deck-tick:hover .v2-exp-deck-bar {
+    background: color-mix(in srgb, var(--v2-fg) 32%, transparent);
+  }
+}
+.v2-exp-deck-tick.is-active .v2-exp-deck-bar {
+  width: 28px;
+  background: var(--v2-ink-1);
+}
+.v2-exp-deck-tick.is-correct .v2-exp-deck-bar {
+  background: color-mix(in srgb, var(--v2-success) 72%, var(--v2-bg));
+}
+.v2-exp-deck-tick.is-wrong .v2-exp-deck-bar {
+  /* Split bar (2px gap in the middle) so wrong outcome never relies on colour alone. */
+  background: linear-gradient(
+    90deg,
+    color-mix(in srgb, var(--v2-danger) 72%, var(--v2-bg)) 0 calc(50% - 1px),
+    transparent calc(50% - 1px) calc(50% + 1px),
+    color-mix(in srgb, var(--v2-danger) 72%, var(--v2-bg)) calc(50% + 1px) 100%
+  );
+}
+.v2-exp-deck-level {
+  font: var(--v2-type-meta);
+  letter-spacing: var(--v2-track-meta);
+  color: var(--v2-ink-3);
+  white-space: nowrap;
+  user-select: none;
+}
+
+.v2-exp-deck-panels {
+  display: grid;
+}
+.v2-exp-deck-panels > .v2-exp-deck-panel {
+  grid-area: 1 / 1;
+  min-width: 0;
+  opacity: 0;
+  visibility: hidden;
+}
+.v2-exp-deck-panels > .v2-exp-deck-panel.is-active {
+  opacity: 1;
+  visibility: visible;
+  transition: opacity 120ms ease;
+}
+
 .v2-exp-check-prompt {
+  min-width: 0;
   font: var(--v2-type-body);
   color: var(--v2-ink-1);
   line-height: 1.5;
   text-wrap: pretty;
+  overflow-wrap: anywhere;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: thin;
 }
 .v2-exp-choices {
   display: flex;
@@ -4758,19 +4848,26 @@ button:hover .rp-node-status > .rp-jump {
   color: var(--v2-ink-1);
   text-align: left;
   cursor: pointer;
-  transition: background 120ms ease, border-color 120ms ease, color 120ms ease;
+  transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
 }
 @media (hover: hover) {
   .v2-exp-choice:not([aria-disabled="true"]):hover {
-    background: var(--v2-hover, rgba(255, 255, 255, 0.04));
+    background: var(--v2-quiet-fill);
     border-color: var(--v2-border);
   }
+}
+.v2-exp-choice:not([aria-disabled="true"]):active {
+  background: color-mix(in srgb, var(--v2-fg) 9%, transparent);
+}
+.v2-exp-choice:focus-visible {
+  outline: 2px solid var(--v2-accent);
+  outline-offset: -2px;
 }
 .v2-exp-choice[aria-disabled="true"] {
   cursor: default;
 }
-.v2-exp-check.is-settled .v2-exp-choice:not(.is-correct):not(.is-selected),
-.v2-exp-check.is-settled .v2-exp-choice:not(.is-correct):not(.is-selected) .katex {
+.v2-exp-deck-panel.is-settled .v2-exp-choice:not(.is-correct):not(.is-selected),
+.v2-exp-deck-panel.is-settled .v2-exp-choice:not(.is-correct):not(.is-selected) .katex {
   color: var(--v2-ink-3);
   opacity: 0.72;
 }
@@ -4779,8 +4876,8 @@ button:hover .rp-node-status > .rp-jump {
   border-color: color-mix(in srgb, var(--v2-success) 42%, var(--v2-border));
 }
 .v2-exp-choice.is-wrong {
-  background: color-mix(in srgb, var(--v2-danger, #c75d4d) 10%, transparent);
-  border-color: color-mix(in srgb, var(--v2-danger, #c75d4d) 40%, var(--v2-border));
+  background: color-mix(in srgb, var(--v2-danger) 10%, transparent);
+  border-color: color-mix(in srgb, var(--v2-danger) 40%, var(--v2-border));
 }
 .v2-exp-choice-mark {
   flex: none;
@@ -4801,7 +4898,7 @@ button:hover .rp-node-status > .rp-jump {
 }
 .v2-exp-choice.is-wrong .v2-exp-choice-mark {
   border-color: transparent;
-  color: var(--v2-danger, #c75d4d);
+  color: var(--v2-danger);
   font-size: 14px;
   line-height: 1;
 }
@@ -4811,6 +4908,9 @@ button:hover .rp-node-status > .rp-jump {
   font: var(--v2-type-body);
   line-height: 1.45;
   overflow-wrap: anywhere;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: thin;
 }
 .v2-exp-check-why {
   margin-top: 9px;
@@ -4830,53 +4930,144 @@ button:hover .rp-node-status > .rp-jump {
 .v2-exp-check-why-text {
   flex: 1;
   min-width: 0;
+  overflow-wrap: anywhere;
+}
+.v2-exp-check-actions {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
 }
 .v2-exp-check-ask {
   appearance: none;
   flex: none;
   border: 0;
   background: transparent;
-  padding: 2px 6px;
+  padding: 2px 7px;
   border-radius: 6px;
   font: var(--v2-type-meta);
+  letter-spacing: var(--v2-track-meta);
   color: var(--v2-ink-2);
   cursor: pointer;
   white-space: nowrap;
 }
-.v2-exp-check-ask:hover {
-  color: var(--v2-ink-1);
-  background: var(--v2-hover, rgba(255, 255, 255, 0.05));
+@media (hover: hover) {
+  .v2-exp-check-ask:hover {
+    color: var(--v2-ink-1);
+    background: var(--v2-quiet-fill);
+  }
+}
+.v2-exp-check-ask:focus-visible {
+  outline: 2px solid var(--v2-accent);
+  outline-offset: -2px;
 }
 
+/* Full-width ruled branches list matching .v2-exp-check edges */
 .v2-exp-branches {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
   margin-top: 10px;
-}
-.v2-exp-branch-chip {
-  appearance: none;
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  max-width: 100%;
-  padding: 5px 10px;
-  border-radius: 999px;
   border: 1px solid var(--v2-hairline-soft);
+  border-radius: 10px;
+  overflow: hidden;
+}
+.v2-exp-branch {
+  appearance: none;
+  width: 100%;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  column-gap: 14px;
+  padding: 10px 14px;
+  min-height: 40px;
+  border: 0;
   background: transparent;
-  color: var(--v2-ink-2);
-  font: var(--v2-type-meta);
-  line-height: 1.35;
   text-align: left;
   cursor: pointer;
-  transition: background 120ms ease, border-color 120ms ease, color 120ms ease;
+  transition: background-color 140ms ease;
 }
-.v2-exp-branch-chip:hover {
+.v2-exp-branch + .v2-exp-branch {
+  border-top: 1px solid var(--v2-hairline-soft);
+}
+.v2-exp-branch-text {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: thin;
+}
+.v2-exp-branch-title {
+  font: var(--v2-type-body-sm);
+  font-weight: 500;
   color: var(--v2-ink-1);
-  border-color: var(--v2-border);
-  background: var(--v2-hover, rgba(255, 255, 255, 0.04));
+  text-wrap: pretty;
+}
+.v2-exp-branch-detail {
+  font: var(--v2-type-label);
+  font-weight: 400;
+  line-height: 18px;
+  margin-top: 1px;
+  color: var(--v2-ink-3);
+  text-wrap: pretty;
+}
+.v2-exp-branch-detail .katex {
+  color: inherit;
 }
 .v2-exp-branch-arrow {
   color: var(--v2-ink-3);
-  flex: none;
+  opacity: 0.7;
+  transition: transform 140ms ease, color 140ms ease, opacity 140ms ease;
+}
+@media (hover: hover) {
+  .v2-exp-branch:hover {
+    background: var(--v2-quiet-fill);
+  }
+  .v2-exp-branch:hover .v2-exp-branch-detail {
+    color: var(--v2-ink-2);
+  }
+  .v2-exp-branch:hover .v2-exp-branch-arrow {
+    color: var(--v2-ink-1);
+    opacity: 1;
+    transform: translateX(2px);
+  }
+}
+.v2-exp-branch:active {
+  background: color-mix(in srgb, var(--v2-fg) 9%, transparent);
+}
+.v2-exp-branch:focus-visible {
+  outline: 2px solid var(--v2-accent);
+  outline-offset: -2px;
+}
+
+@media (max-width: 600px), (pointer: coarse) {
+  .v2-exp-choice {
+    min-height: 44px;
+    padding: 10px 12px;
+  }
+  .v2-exp-check-why {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 6px;
+  }
+  .v2-exp-check-ask {
+    min-height: 36px;
+    padding: 6px 10px;
+  }
+}
+@media (pointer: coarse) {
+  .v2-exp-deck-tick {
+    min-width: 40px;
+    height: 36px;
+  }
+  .v2-exp-branch {
+    padding: 12px 14px;
+    min-height: 48px;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .v2-exp-deck-bar,
+  .v2-exp-deck-panels > .v2-exp-deck-panel.is-active,
+  .v2-exp-branch-arrow {
+    transition: none;
+  }
 }

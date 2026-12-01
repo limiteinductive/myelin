@@ -65,6 +65,8 @@ export interface GateNextStage {
   gate_summary: GateSummary;
 }
 
+export type ExploreCheckDifficulty = "easy" | "medium" | "hard";
+
 export interface ExploreCheckChoice {
   id: string;
   text: string;
@@ -72,12 +74,21 @@ export interface ExploreCheckChoice {
 }
 
 export interface ExploreCheck {
+  id?: string;
+  difficulty?: ExploreCheckDifficulty;
   prompt: string;
   choices?: ExploreCheckChoice[];
   answer_id?: string;
 }
 
+export interface ExploreBranch {
+  title: string;
+  detail?: string;
+}
+
 export interface ExploreCheckResult {
+  check_id?: string;
+  difficulty?: ExploreCheckDifficulty;
   prompt: string;
   picked_id?: string;
   picked_text: string;
@@ -93,7 +104,8 @@ export interface StoredTurnDto {
   kind?: "clarify" | "starter";
   question?: string;
   check?: ExploreCheck;
-  branches?: string[];
+  checks?: ExploreCheck[];
+  branches?: (string | ExploreBranch)[];
   failed?: boolean;
   annotations?: InlineAnnotation[];
   added?: AddedUnit[];
@@ -162,7 +174,15 @@ export interface AddedUnit {
 export interface SavedExploration {
   id: string;
   title: string;
-  turns: { user: string; coach: string; question?: string; check?: ExploreCheck; branches?: string[]; added?: AddedUnit[] }[];
+  turns: {
+    user: string;
+    coach: string;
+    question?: string;
+    check?: ExploreCheck;
+    checks?: ExploreCheck[];
+    branches?: (string | ExploreBranch)[];
+    added?: AddedUnit[];
+  }[];
   total_turns?: number;
   crystallized_turn_count?: number;
   crystallized_units?: AddedUnit[];
@@ -174,7 +194,8 @@ export interface ExploreResponse {
   message: string;
   question?: string;
   check?: ExploreCheck;
-  branches?: string[];
+  checks?: ExploreCheck[];
+  branches?: (string | ExploreBranch)[];
   added_units: AddedUnit[];
   attempt_id?: string;
   revision?: number;

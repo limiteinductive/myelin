@@ -29,6 +29,7 @@ import {
   type AddedUnit,
   type CheckDrillResponse,
   type DrillRep,
+  type ExploreBranch,
   type ExploreCheck,
   type ExploreCheckResult,
   type Frontier,
@@ -44,14 +45,18 @@ export interface Beat {
   coach: string;
   /** Optional explicit forward-moving question from Explore mode (rendered in its own band). */
   question?: string;
-  /** Optional ungraded inline micro-check (quick prediction choices or 1-line open prompt). */
+  /** Optional legacy single ungraded micro-check. */
   check?: ExploreCheck;
-  /** Client-side record of the learner's response to `check`, passed to the LLM on the next turn. */
+  /** Optional switchable deck of 1-5 ungraded inline micro-checks (easy -> medium -> hard). */
+  checks?: ExploreCheck[];
+  /** Legacy single client-side micro-check result. */
   checkResult?: ExploreCheckResult;
-  /** True once `checkResult` has been included in a subsequent turn's `<check_results>`. */
+  /** Legacy flag indicating `checkResult` was sent. */
   checkResultSent?: boolean;
-  /** Optional 0-3 parked follow-up thread chips kept out of prose until pulled by the learner. */
-  branches?: string[];
+  /** Per-check client-side responses keyed by check ID, passed to the LLM on the next turn. */
+  checkResults?: Record<string, ExploreCheckResult & { sent?: boolean }>;
+  /** Optional 0-3 parked follow-up branches kept out of prose until pulled by the learner. */
+  branches?: (string | ExploreBranch)[];
   annotations?: InlineAnnotation[];
   added?: AddedUnit[];
   pending?: boolean;
@@ -992,6 +997,7 @@ export function createPracticeStore(userId: string, opts: { autoLoad?: boolean }
           coach: b.coach,
           ...(b.question ? { question: b.question } : {}),
           ...(b.check ? { check: b.check } : {}),
+          ...(b.checks && b.checks.length > 0 ? { checks: b.checks } : {}),
           ...(b.branches && b.branches.length > 0 ? { branches: b.branches } : {}),
           ...(b.added ? { added: b.added } : {}),
         })),
@@ -1665,8 +1671,10 @@ export function createPracticeStore(userId: string, opts: { autoLoad?: boolean }
               coach: coachText,
               ...(t.question ? { question: t.question } : {}),
               ...(t.check ? { check: t.check } : {}),
+              ...(t.checks && t.checks.length > 0 ? { checks: t.checks } : {}),
               ...(t.branches && t.branches.length > 0 ? { branches: t.branches } : {}),
               ...(prevLocal?.checkResult ? { checkResult: prevLocal.checkResult, checkResultSent: prevLocal.checkResultSent } : {}),
+              ...(prevLocal?.checkResults ? { checkResults: prevLocal.checkResults } : {}),
               ...(t.added && t.added.length > 0 ? { added: t.added } : {}),
               ...(t.failed ? { failed: true } : {}),
             };
@@ -1854,6 +1862,7 @@ export function createPracticeStore(userId: string, opts: { autoLoad?: boolean }
               coach: t.coach,
               ...(t.question ? { question: t.question } : {}),
               ...(t.check ? { check: t.check } : {}),
+              ...(t.checks && t.checks.length > 0 ? { checks: t.checks } : {}),
               ...(t.branches && t.branches.length > 0 ? { branches: t.branches } : {}),
               ...(t.added && t.added.length > 0 ? { added: t.added } : {}),
             }));
@@ -1868,6 +1877,7 @@ export function createPracticeStore(userId: string, opts: { autoLoad?: boolean }
                 coach: t.coach,
                 ...(t.question ? { question: t.question } : {}),
                 ...(t.check ? { check: t.check } : {}),
+                ...(t.checks && t.checks.length > 0 ? { checks: t.checks } : {}),
                 ...(t.branches && t.branches.length > 0 ? { branches: t.branches } : {}),
                 ...(t.added && t.added.length > 0 ? { added: t.added } : {}),
               }));
@@ -1887,6 +1897,10 @@ export function createPracticeStore(userId: string, opts: { autoLoad?: boolean }
                 }
                 if (localBeat && srvTurn?.check && !localBeat.check) {
                   localBeat.check = srvTurn.check;
+                  stageChanged = true;
+                }
+                if (localBeat && srvTurn?.checks && srvTurn.checks.length > 0 && !(localBeat.checks && localBeat.checks.length > 0)) {
+                  localBeat.checks = srvTurn.checks;
                   stageChanged = true;
                 }
                 if (localBeat && srvTurn?.branches && srvTurn.branches.length > 0 && !(localBeat.branches && localBeat.branches.length > 0)) {

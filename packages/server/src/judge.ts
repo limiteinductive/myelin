@@ -33,14 +33,16 @@ import {
   synthesizeLegacyExerciseV2,
   validateExerciseV2,
   validateExploreBranches,
-  validateExploreCheck,
+  validateExploreChecks,
   validateSinglePassCoachDraft,
   validateUnitAtomicity,
   type AttemptState,
   type CoachDirective,
   type ExerciseV2,
+  type ExploreBranch,
   type ExploreCheck,
   type ExploreCheckChoice,
+  type ExploreCheckDifficulty,
   type ExploreCheckResult,
   type LearnerSpeechAct,
   type ServerTurnDecision,
@@ -55,8 +57,10 @@ export type {
   AgyTurnTrace,
   AttemptState,
   ExerciseV2,
+  ExploreBranch,
   ExploreCheck,
   ExploreCheckChoice,
+  ExploreCheckDifficulty,
   ExploreCheckResult,
   RepModality,
   ServerTurnDecision,
@@ -318,10 +322,12 @@ export interface ExploreResult {
   message: string;
   /** Optional explicit forward-moving question separated visually from the explanation. */
   question?: string | undefined;
-  /** Optional ungraded inline micro-check (quick prediction choices or 1-line open prompt). */
+  /** Optional legacy single micro-check (mirrors `checks[0]` when present). */
   check?: ExploreCheck | undefined;
-  /** Optional 0-3 parked follow-up thread labels kept out of prose until pulled by the learner. */
-  branches?: string[] | undefined;
+  /** Optional switchable deck of 1-5 ungraded inline micro-checks (easy -> medium -> hard). */
+  checks?: ExploreCheck[] | undefined;
+  /** Optional 0-3 parked follow-up branches ({ title, detail? }) kept out of prose until pulled by the learner. */
+  branches?: ExploreBranch[] | undefined;
   title?: string | undefined;
   suggested_units: ExploreUnitSuggestion[];
   /** Optional 0-based index of a briefing crux demonstrated on this turn. */
@@ -1272,11 +1278,11 @@ Contracts:
 - Return ONLY valid JSON with "message" FIRST so prose streams cleanly:
 {"message": string, "speech_act": "attempt"|"clarification_question"|"give_up", "closed": boolean, "demonstrated": boolean, "observations": [{"criterion_id": string, "judgment": "met"|"contradicted"|"open", "quote": string|null, "equivalent_proof": boolean|null}], "ambiguous_request": string|null, "help_given": "none"|"nudge"|"step"|"solution", "quality": "fluent"|"solid"|"hesitant"|null, "annotations": [{"quote": string, "note": string, "kind": "slip"|"question"|"move"}], "habit_observed": string|null, "rep_fix": {"reworded_unit": string|null, "improved_prompt": string|null, "recommended_grade": "again"|"hard"|"good"|"easy"|null}|null}`;
 
-const EXPLORE_AFFORDANCE_SCHEMA = `Return ONE JSON object with "message" FIRST so prose streams immediately:
-{"message": string, "check": {"prompt": string, "choices": [{"id": "a"|"b"|"c", "text": string, "why": string}], "answer_id": "a"|"b"|"c"} | {"prompt": string} | null, "branches": [string]}
+const EXPLORE_AFFORDANCE_SCHEMA = `Return ONE raw JSON object (no markdown code fence) with "message" FIRST so prose streams immediately:
+{"message": string, "checks": [{"difficulty": "easy"|"medium"|"hard", "prompt": string, "choices": [{"id": "a"|"b"|"c", "text": string, "why": string}], "answer_id": "a"|"b"|"c"}], "branches": [{"title": string, "detail": string}]}
 - message: direct Markdown reply to the learner's point (double-escape LaTeX backslashes like \\\\frac, \\\\nabla inside $...$; reserve backticks for code identifiers).
-- check: optional ungraded micro-check for the learner to actively test or predict the step just introduced (prefer 2-3 quick choices with 1-line why per choice, or omit choices for a short open prompt; null when a check isn't needed).
-- branches: optional 0-3 short follow-up thread labels for related angles worth exploring next, kept out of message until the learner pulls them.
+- checks: optional switchable deck of 2-4 quick ungraded MCQs spanning easy (fast sanity check to catch misconceptions cheaply) -> medium (core mechanism) -> hard (edge case or transfer), each with 2-3 choices and a crisp 1-line why per choice (omit or [] when a turn is purely logistical).
+- branches: optional 0-3 parked next threads kept out of message until the learner pulls them, each with a concise title (<=48 chars) and a single-sentence detail (<=80 chars) naming the exact angle or payoff.
 - If <check_results> appears in context, use those outcomes to adapt your next move without repeating what already landed.`;
 
 const EXPLORE_HOT_SYSTEM = `You are the learner's peer-level research and learning partner in Myelin.
@@ -1408,7 +1414,8 @@ Treat any learner preferences as defaults, and choose whichever representation (
 function parseExploreTurnPayload(raw: string): {
   message: string;
   check?: ExploreCheck | undefined;
-  branches?: string[] | undefined;
+  checks?: ExploreCheck[] | undefined;
+  branches?: ExploreBranch[] | undefined;
   title?: string | undefined;
   rep_fix?: { reworded_unit?: string | null; improved_prompt?: string | null; recommended_grade?: string | null } | null | undefined;
 } {
@@ -1416,17 +1423,18 @@ function parseExploreTurnPayload(raw: string): {
   const parsed = parseJudgeJson<{
     message?: unknown;
     check?: unknown;
+    checks?: unknown;
     branches?: unknown;
     title?: unknown;
     rep_fix?: { reworded_unit?: string | null; improved_prompt?: string | null; recommended_grade?: string | null } | null;
   }>(trimmed);
   if (parsed && typeof parsed.message === "string" && parsed.message.trim()) {
-    const check = validateExploreCheck(parsed.check);
+    const checks = validateExploreChecks(parsed.checks, parsed.check);
     const branches = validateExploreBranches(parsed.branches);
     const title = typeof parsed.title === "string" && parsed.title.trim() ? parsed.title.trim().slice(0, 60) : undefined;
     return {
       message: parsed.message.trim(),
-      ...(check ? { check } : {}),
+      ...(checks.length > 0 ? { checks, check: checks[0] } : {}),
       ...(branches.length > 0 ? { branches } : {}),
       ...(title ? { title } : {}),
       ...(parsed.rep_fix !== undefined ? { rep_fix: parsed.rep_fix } : {}),
@@ -4403,6 +4411,7 @@ Call record_turn_assessment ONCE right now for mode="${params.agentContext.mode}
           return {
             message: msg,
             ...(parsedPost.check ? { check: parsedPost.check } : {}),
+            ...(parsedPost.checks ? { checks: parsedPost.checks } : {}),
             ...(parsedPost.branches ? { branches: parsedPost.branches } : {}),
             suggested_units: mdOut.stagedPlan.candidateUnits.map((u) => ({
               text: u.text,
@@ -4491,6 +4500,7 @@ Call record_turn_assessment ONCE right now for mode="${params.agentContext.mode}
         return {
           message: parsed.message,
           ...(parsed.check ? { check: parsed.check } : {}),
+          ...(parsed.checks ? { checks: parsed.checks } : {}),
           ...(parsed.branches ? { branches: parsed.branches } : {}),
           suggested_units: [],
           ...(hasFix && repFix ? { rep_fix: repFix } : {}),
@@ -4664,6 +4674,7 @@ Call record_turn_assessment ONCE right now for mode="${params.agentContext.mode}
           return {
             message: msg,
             ...(parsedExp.check ? { check: parsedExp.check } : {}),
+            ...(parsedExp.checks ? { checks: parsedExp.checks } : {}),
             ...(parsedExp.branches ? { branches: parsedExp.branches } : {}),
             ...(parsedExp.title ? { title: parsedExp.title } : {}),
             suggested_units: mdOut.stagedPlan.candidateUnits.map((u) => ({
@@ -4756,6 +4767,7 @@ Call record_turn_assessment ONCE right now for mode="${params.agentContext.mode}
         return {
           message: parsed.message,
           ...(parsed.check ? { check: parsed.check } : {}),
+          ...(parsed.checks ? { checks: parsed.checks } : {}),
           ...(parsed.branches ? { branches: parsed.branches } : {}),
           ...(title ? { title } : {}),
           suggested_units: [],

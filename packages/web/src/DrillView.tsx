@@ -29,8 +29,10 @@ import {
   waitExplorationSidecar,
   type AddedUnit,
   type CheckDrillResponse,
+  type ExploreBranch,
   type ExploreCheck,
   type ExploreCheckChoice,
+  type ExploreCheckDifficulty,
   type ExploreCheckResult,
   type Frontier,
   type McqOutcome,
@@ -385,119 +387,368 @@ function AddedUnitsList(props: { items?: readonly AddedUnit[] | undefined; remov
   );
 }
 
+const CHECK_DIFFICULTY_LABEL: Record<ExploreCheckDifficulty, string> = {
+  easy: "Warm-up",
+  medium: "Core",
+  hard: "Stretch",
+};
+
+function normalizeBeatChecks(checks?: readonly ExploreCheck[], legacyCheck?: ExploreCheck): ExploreCheck[] {
+  const raw = checks && checks.length > 0 ? checks : legacyCheck ? [legacyCheck] : [];
+  return raw.map((c, i) => (c.id ? c : { ...c, id: `c${i + 1}` }));
+}
+
+function normalizeExploreBranch(b: string | ExploreBranch): ExploreBranch {
+  return typeof b === "string" ? { title: b } : b;
+}
+
+function beatCheckResultFor(
+  checkResults: Record<string, ExploreCheckResult & { sent?: boolean }> | undefined,
+  legacyResult: ExploreCheckResult | undefined,
+  checkId: string,
+  idx: number,
+): (ExploreCheckResult & { sent?: boolean }) | undefined {
+  if (checkResults && checkResults[checkId]) return checkResults[checkId];
+  if (idx === 0 && legacyResult) return legacyResult;
+  return undefined;
+}
+
+function collectUnsentCheckResults(beats: readonly Beat[]): ExploreCheckResult[] {
+  const out: ExploreCheckResult[] = [];
+  for (const b of beats) {
+    if (b.pending || isFailedBeat(b)) continue;
+    if (b.checkResults) {
+      for (const entry of Object.values(b.checkResults)) {
+        if (entry && !entry.sent) {
+          const { sent: _sent, ...clean } = entry;
+          out.push(clean);
+        }
+      }
+    } else if (b.checkResult && !b.checkResultSent) {
+      out.push(b.checkResult);
+    }
+  }
+  return out;
+}
+
+function markBeatCheckResultsSent(beats: Beat[]): void {
+  for (const b of beats) {
+    if (b.checkResults) {
+      for (const entry of Object.values(b.checkResults)) {
+        if (entry && !entry.sent) entry.sent = true;
+      }
+    }
+    if (b.checkResult && !b.checkResultSent) b.checkResultSent = true;
+  }
+}
+
 /**
- * Shared Exploration & Post-Rep turn affordances:
- * 1. Optional ungraded inline micro-check (`beat.check`): instant 0ms MCQ choices or a 1-line open prompt.
- * 2. Optional parked follow-up thread chips (`beat.branches`, rendered on the latest settled beat).
+ * Shared Exploration & Post-Rep turn affordances (Fable 5.2 spec):
+ * 1. Switchable multi-MCQ micro-check deck (`checks[]`, easy -> medium -> hard) inside `.v2-exp-check`
+ *    with tick switcher, difficulty-clustered bars, stacked grid panels (zero layout jump), and 0ms feedback.
+ * 2. Full-width ruled branches list (`branches[]` with title + 1-line detail) on the latest settled beat.
  */
 function ExploreTurnAffordances(props: {
   check?: ExploreCheck | undefined;
+  checks?: readonly ExploreCheck[] | undefined;
   checkResult?: ExploreCheckResult | undefined;
-  branches?: readonly string[] | undefined;
+  checkResults?: Record<string, ExploreCheckResult & { sent?: boolean }> | undefined;
+  branches?: readonly (string | ExploreBranch)[] | undefined;
   isLatest: boolean;
   busy: boolean;
-  onSelectChoice: (choice: ExploreCheckChoice) => void;
+  onSelectChoice: (check: ExploreCheck, checkIdx: number, choice: ExploreCheckChoice) => void;
   onAskWhy: (promptText: string) => void;
-  onSelectBranch: (branch: string) => void;
+  onSelectBranch: (branchTitle: string) => void;
 }) {
-  const choices = () => props.check?.choices ?? [];
-  const hasChoices = () => choices().length >= 2;
-  const pickedId = () => props.checkResult?.picked_id ?? null;
-  const settled = () => Boolean(pickedId());
-  const selectedChoice = () => choices().find((c) => c.id === pickedId()) ?? null;
-  const correctChoice = () => choices().find((c) => c.id === props.check?.answer_id) ?? null;
+  const deck = createMemo(() => normalizeBeatChecks(props.checks, props.check));
+  const branchRows = createMemo(() => (props.branches ?? []).map(normalizeExploreBranch));
+
+  const resultFor = (chk: ExploreCheck, idx: number) =>
+    beatCheckResultFor(props.checkResults, props.checkResult, chk.id ?? `c${idx + 1}`, idx);
+
+  const initialIdx = () => {
+    const list = deck();
+    const firstOpen = list.findIndex((c, i) => !resultFor(c, i)?.picked_id);
+    return firstOpen >= 0 ? firstOpen : 0;
+  };
+  const [activeIdx, setActiveIdx] = createSignal(initialIdx());
+
+  const safeActiveIdx = () => {
+    const len = deck().length;
+    if (len === 0) return 0;
+    const i = activeIdx();
+    return i >= 0 && i < len ? i : 0;
+  };
+
+  let cardEl: HTMLDivElement | undefined;
+  const tickRefs: (HTMLButtonElement | undefined)[] = [];
+
+  const nextUnansweredIndex = (fromIdx: number): number | null => {
+    const list = deck();
+    const n = list.length;
+    if (n <= 1) return null;
+    for (let offset = 1; offset < n; offset++) {
+      const idx = (fromIdx + offset) % n;
+      const c = list[idx]!;
+      if (!resultFor(c, idx)?.picked_id) return idx;
+    }
+    return null;
+  };
+
+  const focusAfterKeyboardAnswer = (answeredIdx: number) => {
+    requestAnimationFrame(() => {
+      const nextBtn = cardEl?.querySelector<HTMLButtonElement>(`.v2-exp-deck-panel.is-active .v2-exp-check-next`);
+      if (nextBtn) {
+        nextBtn.focus();
+        return;
+      }
+      tickRefs[answeredIdx]?.focus();
+    });
+  };
+
+  const handleCardKeyDown = (e: KeyboardEvent) => {
+    if (e.metaKey || e.ctrlKey || e.altKey || e.isComposing || e.repeat) return;
+    const target = e.target as HTMLElement | null;
+    if (target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.isContentEditable)) return;
+    const digit = /^[1-4]$/.test(e.key) ? Number(e.key) : Number(/^Digit([1-4])$/.exec(e.code)?.[1] ?? 0);
+    if (digit <= 0) return;
+    const idx = safeActiveIdx();
+    const chk = deck()[idx];
+    if (!chk || !chk.choices || chk.choices.length < 2) return;
+    if (resultFor(chk, idx)?.picked_id) return;
+    const choice = chk.choices[digit - 1];
+    if (!choice) return;
+    e.preventDefault();
+    e.stopPropagation();
+    props.onSelectChoice(chk, idx, choice);
+    focusAfterKeyboardAnswer(idx);
+  };
+
+  const handleTickKeyDown = (e: KeyboardEvent, idx: number) => {
+    const n = deck().length;
+    if (n <= 1) return;
+    let next: number | null = null;
+    if (e.key === "ArrowRight") next = (idx + 1) % n;
+    else if (e.key === "ArrowLeft") next = (idx - 1 + n) % n;
+    else if (e.key === "Home") next = 0;
+    else if (e.key === "End") next = n - 1;
+    if (next === null) return;
+    e.preventDefault();
+    e.stopPropagation();
+    setActiveIdx(next);
+    requestAnimationFrame(() => tickRefs[next]?.focus());
+  };
 
   return (
     <>
-      <Show when={props.check}>
-        {(chk) => (
-          <div class={{ "v2-exp-check": true, "is-settled": settled() }}>
-            <div class="v2-exp-check-prompt" data-citable="true">
-              {inline(chk().prompt)}
-            </div>
-            <Show when={hasChoices()}>
-              <div class="v2-exp-choices" role="group" aria-label="Quick check choices">
-                <For each={choices()}>
-                  {(ch, idx) => {
-                    const isPicked = () => pickedId() === ch.id;
-                    const isCorrect = () => chk().answer_id === ch.id;
-                    const isWrongPick = () => settled() && isPicked() && !isCorrect();
-                    const showCorrect = () => settled() && isCorrect();
-                    return (
-                      <button
-                        type="button"
-                        class={{
-                          "v2-exp-choice": true,
-                          "is-selected": isPicked(),
-                          "is-correct": showCorrect(),
-                          "is-wrong": isWrongPick(),
-                        }}
-                        disabled={settled()}
-                        aria-disabled={settled() ? "true" : undefined}
-                        onClick={() => props.onSelectChoice(ch)}
-                      >
-                        <span class="v2-exp-choice-mark" aria-hidden="true">
-                          <Show
-                            when={showCorrect()}
-                            fallback={
-                              <Show when={isWrongPick()} fallback={<span class="v2-exp-choice-num">{idx() + 1}</span>}>
-                                <span class="v2-exp-choice-x">×</span>
-                              </Show>
-                            }
+      <Show when={deck().length > 0}>
+        {(() => {
+          const isDeck = () => deck().length > 1;
+          const activeCheck = () => deck()[safeActiveIdx()];
+          const activeDifficulty = () => activeCheck()?.difficulty;
+          return (
+            <div
+              ref={cardEl}
+              class={{ "v2-exp-check": true, "is-deck": isDeck() }}
+              onKeyDown={handleCardKeyDown}
+            >
+              <Show when={isDeck()}>
+                <div class="v2-exp-deck-head">
+                  <div class="v2-exp-deck-ticks" role="tablist" aria-label="Quick checks">
+                    <For each={deck()}>
+                      {(chk, i) => {
+                        const res = () => resultFor(chk, i());
+                        const isActive = () => safeActiveIdx() === i();
+                        const isRight = () => res()?.correct === true;
+                        const isWrong = () => res()?.correct === false;
+                        const isGroupStart = () => {
+                          const idx = i();
+                          if (idx <= 0) return false;
+                          const prev = deck()[idx - 1];
+                          return Boolean(chk.difficulty && prev?.difficulty && chk.difficulty !== prev.difficulty);
+                        };
+                        const label = () => {
+                          const diff = chk.difficulty ? `, ${CHECK_DIFFICULTY_LABEL[chk.difficulty].toLowerCase()}` : "";
+                          const state = isRight()
+                            ? "answered correctly"
+                            : isWrong()
+                              ? "answered incorrectly"
+                              : "unanswered";
+                          return `Check ${i() + 1} of ${deck().length}${diff}, ${state}`;
+                        };
+                        return (
+                          <button
+                            ref={(el) => {
+                              tickRefs[i()] = el;
+                            }}
+                            type="button"
+                            role="tab"
+                            aria-selected={isActive() ? "true" : "false"}
+                            aria-label={label()}
+                            title={label()}
+                            tabindex={isActive() ? 0 : -1}
+                            class={{
+                              "v2-exp-deck-tick": true,
+                              "is-active": isActive(),
+                              "is-correct": isRight(),
+                              "is-wrong": isWrong(),
+                              "is-group-start": isGroupStart(),
+                            }}
+                            onClick={() => setActiveIdx(i())}
+                            onKeyDown={(e) => handleTickKeyDown(e, i())}
                           >
-                            <svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
-                              <path d="M3.2 8.4l3.2 3.2 6.4-7" />
-                            </svg>
+                            <span class="v2-exp-deck-bar" aria-hidden="true" />
+                          </button>
+                        );
+                      }}
+                    </For>
+                  </div>
+                  <Show when={activeDifficulty()}>
+                    {(diff) => <span class="v2-exp-deck-level">{CHECK_DIFFICULTY_LABEL[diff()]}</span>}
+                  </Show>
+                </div>
+              </Show>
+
+              <div class={{ "v2-exp-deck-panels": isDeck() }}>
+                <For each={deck()}>
+                  {(chk, i) => {
+                    const isActive = () => safeActiveIdx() === i();
+                    const choices = () => chk.choices ?? [];
+                    const hasChoices = () => choices().length >= 2;
+                    const res = () => resultFor(chk, i());
+                    const pickedId = () => res()?.picked_id ?? null;
+                    const settled = () => Boolean(pickedId());
+                    const selectedChoice = () => choices().find((c) => c.id === pickedId()) ?? null;
+                    const correctChoice = () => choices().find((c) => c.id === chk.answer_id) ?? null;
+                    const nextIdx = () => nextUnansweredIndex(i());
+
+                    return (
+                      <div
+                        class={{
+                          "v2-exp-deck-panel": true,
+                          "is-active": isActive(),
+                          "is-settled": settled(),
+                        }}
+                        role={isDeck() ? "tabpanel" : undefined}
+                        aria-hidden={isDeck() && !isActive() ? "true" : undefined}
+                        inert={isDeck() && !isActive()}
+                      >
+                        <div class="v2-exp-check-prompt" data-citable="true">
+                          {inline(chk.prompt)}
+                        </div>
+                        <Show when={hasChoices()}>
+                          <div class="v2-exp-choices" role="group" aria-label="Quick check choices">
+                            <For each={choices()}>
+                              {(ch, cIdx) => {
+                                const isPicked = () => pickedId() === ch.id;
+                                const isCorrect = () => chk.answer_id === ch.id;
+                                const isWrongPick = () => settled() && isPicked() && !isCorrect();
+                                const showCorrect = () => settled() && isCorrect();
+                                return (
+                                  <button
+                                    type="button"
+                                    class={{
+                                      "v2-exp-choice": true,
+                                      "is-selected": isPicked(),
+                                      "is-correct": showCorrect(),
+                                      "is-wrong": isWrongPick(),
+                                    }}
+                                    aria-disabled={settled() ? "true" : undefined}
+                                    onClick={(e) => {
+                                      if (settled()) return;
+                                      props.onSelectChoice(chk, i(), ch);
+                                      if (e.detail === 0) focusAfterKeyboardAnswer(i());
+                                    }}
+                                  >
+                                    <span class="v2-exp-choice-mark" aria-hidden="true">
+                                      <Show
+                                        when={showCorrect()}
+                                        fallback={
+                                          <Show when={isWrongPick()} fallback={<span class="v2-exp-choice-num">{cIdx() + 1}</span>}>
+                                            <span class="v2-exp-choice-x">×</span>
+                                          </Show>
+                                        }
+                                      >
+                                        <svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+                                          <path d="M3.2 8.4l3.2 3.2 6.4-7" />
+                                        </svg>
+                                      </Show>
+                                    </span>
+                                    <span class="v2-exp-choice-text" data-citable="true">
+                                      {inline(ch.text)}
+                                    </span>
+                                  </button>
+                                );
+                              }}
+                            </For>
+                          </div>
+                          <Show when={settled() && selectedChoice()}>
+                            {(sel) => {
+                              const isRight = () => sel().id === chk.answer_id;
+                              return (
+                                <div class={{ "v2-exp-check-why": true, "is-right": isRight(), "is-wrong": !isRight() }} data-citable="true">
+                                  <span class="v2-exp-check-why-text">{inline(sel().why)}</span>
+                                  <Show when={(!isRight() && !props.busy) || nextIdx() !== null}>
+                                    <div class="v2-exp-check-actions">
+                                      <Show when={!isRight() && !props.busy}>
+                                        <button
+                                          type="button"
+                                          class="v2-exp-check-ask"
+                                          onClick={() => {
+                                            const corr = correctChoice();
+                                            const ask = corr
+                                              ? `Why is "${corr.text}" right rather than "${sel().text}"?`
+                                              : `Can you explain why "${sel().text}" wasn't right?`;
+                                            props.onAskWhy(ask);
+                                          }}
+                                        >
+                                          Ask why
+                                        </button>
+                                      </Show>
+                                      <Show when={nextIdx() !== null}>
+                                        <button
+                                          type="button"
+                                          class="v2-exp-check-ask v2-exp-check-next"
+                                          onClick={() => {
+                                            const target = nextIdx();
+                                            if (target !== null) setActiveIdx(target);
+                                          }}
+                                        >
+                                          Next check →
+                                        </button>
+                                      </Show>
+                                    </div>
+                                  </Show>
+                                </div>
+                              );
+                            }}
                           </Show>
-                        </span>
-                        <span class="v2-exp-choice-text" data-citable="true">
-                          {inline(ch.text)}
-                        </span>
-                      </button>
+                        </Show>
+                      </div>
                     );
                   }}
                 </For>
               </div>
-              <Show when={settled() && selectedChoice()}>
-                {(sel) => {
-                  const isRight = () => sel().id === chk().answer_id;
-                  return (
-                    <div class={{ "v2-exp-check-why": true, "is-right": isRight(), "is-wrong": !isRight() }} data-citable="true">
-                      <span class="v2-exp-check-why-text">{inline(sel().why)}</span>
-                      <Show when={!isRight() && !props.busy}>
-                        <button
-                          type="button"
-                          class="v2-exp-check-ask"
-                          onClick={() => {
-                            const corr = correctChoice();
-                            const ask = corr
-                              ? `Why is "${corr.text}" right rather than "${sel().text}"?`
-                              : `Can you explain why "${sel().text}" wasn't right?`;
-                            props.onAskWhy(ask);
-                          }}
-                        >
-                          Ask why
-                        </button>
-                      </Show>
-                    </div>
-                  );
-                }}
-              </Show>
-            </Show>
-          </div>
-        )}
+            </div>
+          );
+        })()}
       </Show>
-      <Show when={props.isLatest && !props.busy && props.branches && props.branches.length > 0}>
+      <Show when={props.isLatest && !props.busy && branchRows().length > 0}>
         <div class="v2-exp-branches" role="group" aria-label="Next threads">
-          <For each={props.branches ?? []}>
+          <For each={branchRows()}>
             {(branch) => (
               <button
                 type="button"
-                class="v2-exp-branch-chip"
-                onClick={() => props.onSelectBranch(branch)}
+                class="v2-exp-branch"
+                onClick={() => props.onSelectBranch(branch.title)}
               >
+                <span class="v2-exp-branch-text">
+                  <span class="v2-exp-branch-title">{inline(branch.title)}</span>
+                  <Show when={branch.detail}>
+                    {(detail) => <span class="v2-exp-branch-detail">{inline(detail())}</span>}
+                  </Show>
+                </span>
                 <span class="v2-exp-branch-arrow" aria-hidden="true">→</span>
-                <span>{inline(branch)}</span>
               </button>
             )}
           </For>
@@ -1698,7 +1949,8 @@ export function DrillView() {
         message: string;
         question?: string;
         check?: ExploreCheck;
-        branches?: string[];
+        checks?: ExploreCheck[];
+        branches?: (string | ExploreBranch)[];
         added: AddedUnit[];
         frontier?: Frontier;
         exploration?: { id: string; title: string };
@@ -1716,12 +1968,24 @@ export function DrillView() {
       for (const b of cleanPrior) {
         const u = beatUserPayload(b);
         if (u) turns.push({ role: "user", text: u });
-        const coachParts = [b.coach, b.question ?? "", b.check ? `Check: ${b.check.prompt}` : ""].filter(Boolean);
+        const bChecks = normalizeBeatChecks(b.checks, b.check);
+        const coachParts = [
+          b.coach,
+          b.question ?? "",
+          ...bChecks.map((c) => `Check: ${c.prompt}`),
+        ].filter(Boolean);
         if (coachParts.length > 0) turns.push({ role: "assistant", text: coachParts.join("\n\n") });
-        if (b.checkResult) {
+        const answeredLines: string[] = [];
+        if (b.checkResults) {
+          for (const r of Object.values(b.checkResults)) {
+            const outcome = r.correct === undefined ? "" : r.correct ? " (correct)" : " (wrong)";
+            answeredLines.push(`[Check answer: ${r.picked_text}${outcome}]`);
+          }
+        } else if (b.checkResult) {
           const outcome = b.checkResult.correct === undefined ? "" : b.checkResult.correct ? " (correct)" : " (wrong)";
-          turns.push({ role: "user", text: `[Check answer: ${b.checkResult.picked_text}${outcome}]` });
+          answeredLines.push(`[Check answer: ${b.checkResult.picked_text}${outcome}]`);
         }
+        if (answeredLines.length > 0) turns.push({ role: "user", text: answeredLines.join("\n") });
       }
       const firstUser = cleanPrior.length > 0 ? beatUserPayload(cleanPrior[0]!) : "";
       const initial =
@@ -1748,6 +2012,7 @@ export function DrillView() {
         message: res.message,
         ...(res.question ? { question: res.question } : {}),
         ...(res.check ? { check: res.check } : {}),
+        ...(res.checks && res.checks.length > 0 ? { checks: res.checks } : {}),
         ...(res.branches && res.branches.length > 0 ? { branches: res.branches } : {}),
         added: res.added_units,
         frontier: res.frontier,
@@ -1902,11 +2167,7 @@ export function DrillView() {
     const pendingCitations: Citation[] = rawCitations;
     const payloadText = formatCitedMessage(pendingCitations, text);
     const priorBeats = snapshot(beats());
-    const unsentCheckResults: ExploreCheckResult[] = modeExplore
-      ? priorBeats
-          .filter((b) => !b.pending && !isFailedBeat(b) && b.checkResult && !b.checkResultSent)
-          .map((b) => b.checkResult!)
-      : [];
+    const unsentCheckResults: ExploreCheckResult[] = modeExplore ? collectUnsentCheckResults(priorBeats) : [];
     const latencyMs = !modeExplore && !frontier ? currentActiveLatencyMs() : null;
     const attemptId = !modeExplore && !frontier && unitRep ? ensureAttemptId(ownerKey) : undefined;
     if (!clarify) pauseActivity();
@@ -2026,6 +2287,7 @@ export function DrillView() {
       const message = out.kind === "drill" ? out.res.message : out.message;
       const question = out.kind === "explore" ? out.question : undefined;
       const check = out.kind === "explore" ? out.check : undefined;
+      const checks = out.kind === "explore" ? out.checks : undefined;
       const branches = out.kind === "explore" ? out.branches : undefined;
       const annotations = out.kind === "drill" ? out.res.annotations : undefined;
       const added = out.kind === "drill" ? out.res.added_units : out.added;
@@ -2038,6 +2300,7 @@ export function DrillView() {
         coach: message,
         ...(question ? { question } : {}),
         ...(check ? { check } : {}),
+        ...(checks && checks.length > 0 ? { checks } : {}),
         ...(branches && branches.length > 0 ? { branches } : {}),
         ...(annotations && annotations.length > 0 ? { annotations } : {}),
         ...(added && added.length > 0 ? { added } : {}),
@@ -2048,9 +2311,7 @@ export function DrillView() {
       } else {
         updateBeatsFor(ownerKey, (list) => {
           if (!failed && unsentCheckResults.length > 0) {
-            for (const b of list) {
-              if (b.checkResult && !b.checkResultSent) b.checkResultSent = true;
-            }
+            markBeatCheckResultsSent(list);
           }
           const idx = list.findIndex((b) => b.pending && b.pendingId === pendingId);
           if (idx >= 0) list[idx] = settled;
@@ -2223,6 +2484,7 @@ export function DrillView() {
       const message = out.kind === "drill" ? out.res.message : out.message;
       const question = out.kind === "explore" ? out.question : undefined;
       const check = out.kind === "explore" ? out.check : undefined;
+      const checks = out.kind === "explore" ? out.checks : undefined;
       const branches = out.kind === "explore" ? out.branches : undefined;
       const annotations = out.kind === "drill" ? out.res.annotations : undefined;
       const added = out.kind === "drill" ? out.res.added_units : out.added;
@@ -2238,6 +2500,7 @@ export function DrillView() {
             coach: message,
             ...(question ? { question } : {}),
             ...(check ? { check } : {}),
+            ...(checks && checks.length > 0 ? { checks } : {}),
             ...(branches && branches.length > 0 ? { branches } : {}),
             ...(annotations && annotations.length > 0 ? { annotations } : {}),
             ...(added && added.length > 0 ? { added } : {}),
@@ -2611,20 +2874,33 @@ export function DrillView() {
     }
   };
 
-  const selectBeatCheckChoice = (target: "beats" | "post", beatIdx: number, choice: ExploreCheckChoice) => {
+  const selectBeatCheckChoice = (
+    target: "beats" | "post",
+    beatIdx: number,
+    chk: ExploreCheck,
+    checkIdx: number,
+    choice: ExploreCheckChoice,
+  ) => {
     const ownerKey = sessionKey();
+    const checkId = chk.id ?? `c${checkIdx + 1}`;
     const apply = (list: Beat[]) => {
       const b = list[beatIdx];
-      if (!b?.check || b.checkResult?.picked_id) return;
-      const correctChoice = b.check.choices?.find((c) => c.id === b.check?.answer_id);
-      b.checkResult = {
-        prompt: b.check.prompt,
+      if (!b) return;
+      if (b.checkResults?.[checkId]?.picked_id) return;
+      if (checkIdx === 0 && !b.checkResults && b.checkResult?.picked_id) return;
+      const correctChoice = chk.choices?.find((c) => c.id === chk.answer_id);
+      const entry: ExploreCheckResult & { sent?: boolean } = {
+        check_id: checkId,
+        ...(chk.difficulty ? { difficulty: chk.difficulty } : {}),
+        prompt: chk.prompt,
         picked_id: choice.id,
         picked_text: choice.text,
-        ...(b.check.answer_id ? { correct: choice.id === b.check.answer_id } : {}),
+        ...(chk.answer_id ? { correct: choice.id === chk.answer_id } : {}),
         ...(correctChoice ? { answer_text: correctChoice.text } : {}),
+        sent: false,
       };
-      b.checkResultSent = false;
+      if (!b.checkResults) b.checkResults = {};
+      b.checkResults[checkId] = entry;
     };
     if (target === "post") {
       practice.updateUnitSession(ownerKey, (d) => apply(d.postBeats));
@@ -2647,9 +2923,7 @@ export function DrillView() {
     if (!payloadText) return;
 
     const priorPost = typeof retryIdx === "number" ? allPost.slice(0, retryIdx) : allPost;
-    const unsentCheckResults: ExploreCheckResult[] = priorPost
-      .filter((b) => !b.pending && !isFailedBeat(b) && b.checkResult && !b.checkResultSent)
-      .map((b) => b.checkResult!);
+    const unsentCheckResults: ExploreCheckResult[] = collectUnsentCheckResults(priorPost);
     const cleanDrillBeats = snapshot(beats())
       .filter((b) => !b.pending && !isFailedBeat(b))
       .map((b): Beat => ({
@@ -2778,6 +3052,7 @@ export function DrillView() {
         coach: coachMessage,
         ...(res.question ? { question: res.question } : {}),
         ...(res.check ? { check: res.check } : {}),
+        ...(res.checks && res.checks.length > 0 ? { checks: res.checks } : {}),
         ...(res.branches && res.branches.length > 0 ? { branches: res.branches } : {}),
         ...(res.added_units.length > 0 ? { added: res.added_units } : {}),
         ...(res.failed ? { failed: true } : {}),
@@ -2810,9 +3085,7 @@ export function DrillView() {
       practice.updateUnitSession(ownerKey, (d) => {
         if (typeof res.revision === "number") d.revision = res.revision;
         if (!res.failed && unsentCheckResults.length > 0) {
-          for (const b of d.postBeats) {
-            if (b.checkResult && !b.checkResultSent) b.checkResultSent = true;
-          }
+          markBeatCheckResultsSent(d.postBeats);
         }
         const idx = d.postBeats.findIndex((b) => b.pending && b.pendingId === pendingId);
         if (idx >= 0) d.postBeats[idx] = resolved;
@@ -4054,13 +4327,15 @@ export function DrillView() {
                         <Show when={isExploreMode() && !beat.pending && !failed()}>
                           <ExploreTurnAffordances
                             check={beat.check}
+                            checks={beat.checks}
                             checkResult={beat.checkResult}
+                            checkResults={beat.checkResults}
                             branches={beat.branches}
                             isLatest={idx() === beats().length - 1}
                             busy={busy()}
-                            onSelectChoice={(choice) => selectBeatCheckChoice("beats", idx(), choice)}
+                            onSelectChoice={(chk, cIdx, choice) => selectBeatCheckChoice("beats", idx(), chk, cIdx, choice)}
                             onAskWhy={(qText) => void submitBeat(qText)}
-                            onSelectBranch={(branch) => void submitBeat(branch)}
+                            onSelectBranch={(branchTitle) => void submitBeat(branchTitle)}
                           />
                         </Show>
 
@@ -4180,13 +4455,15 @@ export function DrillView() {
                         <Show when={!beat.pending && !failed()}>
                           <ExploreTurnAffordances
                             check={beat.check}
+                            checks={beat.checks}
                             checkResult={beat.checkResult}
+                            checkResults={beat.checkResults}
                             branches={beat.branches}
                             isLatest={idx() === postBeats().length - 1}
                             busy={postBusy()}
-                            onSelectChoice={(choice) => selectBeatCheckChoice("post", idx(), choice)}
+                            onSelectChoice={(chk, cIdx, choice) => selectBeatCheckChoice("post", idx(), chk, cIdx, choice)}
                             onAskWhy={(qText) => void sendPostFollowUp(undefined, qText)}
-                            onSelectBranch={(branch) => void sendPostFollowUp(undefined, branch)}
+                            onSelectBranch={(branchTitle) => void sendPostFollowUp(undefined, branchTitle)}
                           />
                         </Show>
                       </div>

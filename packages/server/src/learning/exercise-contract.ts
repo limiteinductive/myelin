@@ -1490,6 +1490,8 @@ export function validateSinglePassCoachDraft(input: SinglePassCoachDraftInput): 
   };
 }
 
+export type ExploreCheckDifficulty = "easy" | "medium" | "hard";
+
 export interface ExploreCheckChoice {
   id: string;
   text: string;
@@ -1498,6 +1500,9 @@ export interface ExploreCheckChoice {
 }
 
 export interface ExploreCheck {
+  /** Stable per-turn check ID ("c1".."c5"), server-assigned if omitted by the model. */
+  id?: string | undefined;
+  difficulty?: ExploreCheckDifficulty | undefined;
   prompt: string;
   /** Optional 2-4 choices for instant 0ms client-side prediction feedback; omit for 1-line open check. */
   choices?: ExploreCheckChoice[] | undefined;
@@ -1505,7 +1510,14 @@ export interface ExploreCheck {
   answer_id?: string | undefined;
 }
 
+export interface ExploreBranch {
+  title: string;
+  detail?: string | undefined;
+}
+
 export interface ExploreCheckResult {
+  check_id?: string | undefined;
+  difficulty?: ExploreCheckDifficulty | undefined;
   prompt: string;
   picked_id?: string | undefined;
   picked_text: string;
@@ -1514,6 +1526,8 @@ export interface ExploreCheckResult {
 }
 
 const EXPLORE_BANNED_CHOICE_RE = /\b(all|none)\s+of\s+the\s+above\b/i;
+const VALID_CHECK_DIFFICULTIES = new Set<ExploreCheckDifficulty>(["easy", "medium", "hard"]);
+const DIFFICULTY_ORDER: Record<ExploreCheckDifficulty, number> = { easy: 0, medium: 1, hard: 2 };
 
 function hasBalancedMathDollars(text: string): boolean {
   const unescaped = text.replace(/\\\$/g, "").match(/\$/g)?.length ?? 0;
@@ -1527,12 +1541,23 @@ export function validateExploreCheck(raw: unknown): ExploreCheck | undefined {
   const prompt = typeof o.prompt === "string" ? o.prompt.trim() : "";
   if (prompt.length < 6 || prompt.length > 360 || !hasBalancedMathDollars(prompt)) return undefined;
 
+  const rawId = typeof o.id === "string" && o.id.trim() ? o.id.trim().slice(0, 16) : undefined;
+  const rawDiff = typeof o.difficulty === "string" ? o.difficulty.trim().toLowerCase() : "";
+  const difficulty = VALID_CHECK_DIFFICULTIES.has(rawDiff as ExploreCheckDifficulty)
+    ? (rawDiff as ExploreCheckDifficulty)
+    : undefined;
+  const base: ExploreCheck = {
+    ...(rawId ? { id: rawId } : {}),
+    ...(difficulty ? { difficulty } : {}),
+    prompt,
+  };
+
   if (!Array.isArray(o.choices) || o.choices.length === 0) {
-    return { prompt };
+    return base;
   }
 
   const rawChoices = o.choices.slice(0, 4);
-  if (rawChoices.length < 2) return { prompt };
+  if (rawChoices.length < 2) return base;
 
   const choices: ExploreCheckChoice[] = [];
   const ids = new Set<string>();
@@ -1541,28 +1566,29 @@ export function validateExploreCheck(raw: unknown): ExploreCheck | undefined {
 
   for (let i = 0; i < rawChoices.length; i++) {
     const item = rawChoices[i];
-    if (!item || typeof item !== "object" || Array.isArray(item)) return { prompt };
+    if (!item || typeof item !== "object" || Array.isArray(item)) return base;
     const c = item as Record<string, unknown>;
     const id = typeof c.id === "string" && c.id.trim() ? c.id.trim().slice(0, 16) : String.fromCharCode(97 + i);
     const text = typeof c.text === "string" ? c.text.trim() : "";
     if (!text || text.length > 220 || !hasBalancedMathDollars(text) || EXPLORE_BANNED_CHOICE_RE.test(text)) {
-      return { prompt };
+      return base;
     }
     const norm = text.toLowerCase().replace(/\s+/g, " ").replace(/[.?!,:;]+$/g, "").trim();
-    if (ids.has(id) || !norm || norms.has(norm)) return { prompt };
+    if (ids.has(id) || !norm || norms.has(norm)) return base;
     ids.add(id);
     norms.add(norm);
     const rawWhy = typeof c.why === "string" && c.why.trim() ? c.why.trim() : "";
+    const candidateWhy = (rawWhy || fallbackWhy).slice(0, 240);
     choices.push({
       id,
       text,
-      why: (rawWhy || fallbackWhy).slice(0, 240),
+      why: hasBalancedMathDollars(candidateWhy) ? candidateWhy : "",
     });
   }
 
   const answerId = typeof o.answer_id === "string" ? o.answer_id.trim() : "";
   if (!answerId || !ids.has(answerId)) {
-    return { prompt };
+    return base;
   }
 
   // Ensure every choice has non-empty 1-line feedback.
@@ -1572,22 +1598,82 @@ export function validateExploreCheck(raw: unknown): ExploreCheck | undefined {
     }
   }
 
-  return { prompt, choices, answer_id: answerId };
+  return { ...base, choices, answer_id: answerId };
 }
 
-/** Validates 0-3 short parked follow-up thread labels (`branches`). */
-export function validateExploreBranches(raw: unknown): string[] {
+/**
+ * Validates a switchable deck of 1-5 Exploration / Post-Rep micro-checks (accepting `checks` or legacy `check`).
+ * - Open-ended checks (without choices) are kept only as a sole check; dropped from multi-check decks so every tick can settle.
+ * - Stable-sorts by difficulty (`easy` -> `medium` -> `hard`) and assigns unique IDs `c1`..`c5`.
+ */
+export function validateExploreChecks(rawChecks: unknown, legacyRawCheck?: unknown): ExploreCheck[] {
+  const candidates: unknown[] = Array.isArray(rawChecks)
+    ? rawChecks.slice(0, 6)
+    : legacyRawCheck !== undefined && legacyRawCheck !== null
+      ? [legacyRawCheck]
+      : [];
+  const valid: ExploreCheck[] = [];
+  const seenPrompts = new Set<string>();
+  for (const item of candidates) {
+    const chk = validateExploreCheck(item);
+    if (!chk) continue;
+    const key = chk.prompt.toLowerCase().replace(/\s+/g, " ");
+    if (seenPrompts.has(key)) continue;
+    seenPrompts.add(key);
+    valid.push(chk);
+    if (valid.length >= 5) break;
+  }
+  if (valid.length === 0) return [];
+
+  // Multi-check decks only contain choice-based MCQs so every tick can settle cleanly.
+  const filtered = valid.length >= 2 ? valid.filter((c) => Array.isArray(c.choices) && c.choices.length >= 2) : valid;
+  const list = filtered.length > 0 ? filtered : [valid[0]!];
+
+  const sorted = list
+    .map((chk, idx) => ({ chk, idx }))
+    .sort((a, b) => {
+      const da = a.chk.difficulty ? DIFFICULTY_ORDER[a.chk.difficulty] : 1;
+      const db = b.chk.difficulty ? DIFFICULTY_ORDER[b.chk.difficulty] : 1;
+      return da !== db ? da - db : a.idx - b.idx;
+    })
+    .map((entry) => entry.chk);
+
+  const usedIds = new Set<string>();
+  return sorted.map((chk, i) => {
+    const candidateId = chk.id && !usedIds.has(chk.id) ? chk.id : `c${i + 1}`;
+    usedIds.add(candidateId);
+    return { ...chk, id: candidateId };
+  });
+}
+
+/** Validates 0-3 parked follow-up branches (`{ title, detail? }` or legacy string). */
+export function validateExploreBranches(raw: unknown): ExploreBranch[] {
   if (!Array.isArray(raw)) return [];
-  const out: string[] = [];
+  const out: ExploreBranch[] = [];
   const seen = new Set<string>();
   for (const item of raw) {
-    if (typeof item !== "string") continue;
-    const clean = item.trim().replace(/^[-•*\d.)\s]+/, "").trim();
-    if (clean.length < 3 || clean.length > 110) continue;
-    const key = clean.toLowerCase();
+    let rawTitle = "";
+    let rawDetail = "";
+    if (typeof item === "string") {
+      rawTitle = item;
+    } else if (item && typeof item === "object" && !Array.isArray(item)) {
+      const o = item as Record<string, unknown>;
+      rawTitle = typeof o.title === "string" ? o.title : "";
+      rawDetail = typeof o.detail === "string" ? o.detail : "";
+    } else {
+      continue;
+    }
+    const title = rawTitle.trim().replace(/^[-•*\d.)\s]+/, "").trim();
+    if (title.length < 3 || title.length > 100 || !hasBalancedMathDollars(title)) continue;
+    const key = title.toLowerCase();
     if (seen.has(key)) continue;
     seen.add(key);
-    out.push(clean);
+    const cleanDetail = rawDetail.trim().replace(/\s+/g, " ");
+    const detail =
+      cleanDetail.length >= 8 && cleanDetail.length <= 160 && hasBalancedMathDollars(cleanDetail)
+        ? cleanDetail
+        : undefined;
+    out.push(detail ? { title, detail } : { title });
     if (out.length >= 3) break;
   }
   return out;
@@ -1603,18 +1689,25 @@ export function sanitizeExploreCheckResults(raw: unknown): ExploreCheckResult[] 
     const prompt = typeof o.prompt === "string" ? o.prompt.trim().slice(0, 260) : "";
     const pickedText = typeof o.picked_text === "string" ? o.picked_text.trim().slice(0, 220) : "";
     if (!prompt || !pickedText) continue;
+    const checkId = typeof o.check_id === "string" && o.check_id.trim() ? o.check_id.trim().slice(0, 16) : undefined;
+    const rawDiff = typeof o.difficulty === "string" ? o.difficulty.trim().toLowerCase() : "";
+    const difficulty = VALID_CHECK_DIFFICULTIES.has(rawDiff as ExploreCheckDifficulty)
+      ? (rawDiff as ExploreCheckDifficulty)
+      : undefined;
     const pickedId = typeof o.picked_id === "string" && o.picked_id.trim() ? o.picked_id.trim().slice(0, 16) : undefined;
     const correct = typeof o.correct === "boolean" ? o.correct : undefined;
     const answerText =
       typeof o.answer_text === "string" && o.answer_text.trim() ? o.answer_text.trim().slice(0, 220) : undefined;
     out.push({
+      ...(checkId ? { check_id: checkId } : {}),
+      ...(difficulty ? { difficulty } : {}),
       prompt,
       picked_text: pickedText,
       ...(pickedId ? { picked_id: pickedId } : {}),
       ...(correct !== undefined ? { correct } : {}),
       ...(answerText ? { answer_text: answerText } : {}),
     });
-    if (out.length >= 6) break;
+    if (out.length >= 8) break;
   }
   return out;
 }
@@ -1626,8 +1719,10 @@ function escXmlAttr(s: string): string {
 /** Formats recent inline micro-check outcomes into a compact XML block for the coach's next turn. */
 export function formatCheckResultsXml(results: readonly ExploreCheckResult[] | undefined): string {
   if (!results || results.length === 0) return "";
-  const lines = results.slice(-4).map((r) => {
+  const lines = results.slice(-6).map((r) => {
     const attrs = [
+      r.check_id ? `id="${escXmlAttr(r.check_id)}"` : "",
+      r.difficulty ? `difficulty="${r.difficulty}"` : "",
       `prompt="${escXmlAttr(r.prompt)}"`,
       `picked="${escXmlAttr(r.picked_text)}"`,
       r.correct !== undefined ? `outcome="${r.correct ? "correct" : "wrong"}"` : "",

@@ -27,6 +27,7 @@ import {
   validateExerciseV2,
   validateExploreBranches,
   validateExploreCheck,
+  validateExploreChecks,
   validateSinglePassCoachDraft,
   validateUnitAtomicity,
   formatCheckResultsXml,
@@ -2504,20 +2505,53 @@ describe("ExerciseV2 contract & server-owned turn decision engine (Slices 1-3)",
     expect(openFallback).toEqual({ prompt: "What happens if $\\epsilon \\gg |g_{ij}|$?" });
 
     const branches = validateExploreBranches([
-      "- How μP changes under SGD",
+      { title: "How μP changes under SGD", detail: "Why hidden-layer learning rates stay $\\Theta(1)$ instead of $\\Theta(d^{-1})$." },
       "When $\\epsilon$ breaks normalization",
       "how μp changes under sgd",
-      "Why Adam-atan2 avoids $\\epsilon$",
-      "Extra fourth branch clipped",
+      { title: "Why Adam-atan2 avoids $\\epsilon$", detail: "Replaces the additive floor with a smooth scale-invariant angle." },
+      { title: "Extra fourth branch clipped", detail: "Should be dropped by max-3 cap." },
     ]);
     expect(branches).toEqual([
-      "How μP changes under SGD",
-      "When $\\epsilon$ breaks normalization",
-      "Why Adam-atan2 avoids $\\epsilon$",
+      { title: "How μP changes under SGD", detail: "Why hidden-layer learning rates stay $\\Theta(1)$ instead of $\\Theta(d^{-1})$." },
+      { title: "When $\\epsilon$ breaks normalization" },
+      { title: "Why Adam-atan2 avoids $\\epsilon$", detail: "Replaces the additive floor with a smooth scale-invariant angle." },
+    ]);
+
+    // Multi-check deck: stable-sorts easy -> medium -> hard, assigns c1..cN, drops open-ended checks from multi-decks.
+    const deck = validateExploreChecks([
+      {
+        difficulty: "hard",
+        prompt: "What breaks when $\\epsilon \\gg |g_{ij}|$?",
+        choices: [
+          { id: "a", text: "Adam turns into SGD with lr $\\eta/\\epsilon$", why: "Right — denominator freezes at $\\epsilon$." },
+          { id: "b", text: "Updates stay unit-sized", why: "No — magnitude no longer cancels." },
+        ],
+        answer_id: "a",
+      },
+      {
+        difficulty: "easy",
+        prompt: "At step 1 with $\\epsilon=0$, what is $\\hat{m}/\\sqrt{\\hat{v}}$?",
+        choices: [
+          { id: "a", text: "$\\operatorname{sign}(g)$", why: "Right — $g/|g| = \\operatorname{sign}(g)$." },
+          { id: "b", text: "$g^2$", why: "No — we divide by $|g|$." },
+        ],
+        answer_id: "a",
+      },
+      {
+        difficulty: "medium",
+        prompt: "Open check without choices should be dropped from a multi-check deck.",
+      },
+    ]);
+    expect(deck).toHaveLength(2);
+    expect(deck.map((c) => [c.id, c.difficulty])).toEqual([
+      ["c1", "easy"],
+      ["c2", "hard"],
     ]);
 
     const clean = sanitizeExploreCheckResults([
       {
+        check_id: "c1",
+        difficulty: "easy",
         prompt: "What survives in step 1?",
         picked_id: "b",
         picked_text: "Magnitude |x_i|",
@@ -2528,6 +2562,8 @@ describe("ExerciseV2 contract & server-owned turn decision engine (Slices 1-3)",
     expect(clean).toHaveLength(1);
     const xml = formatCheckResultsXml(clean);
     expect(xml).toContain("<check_results>");
+    expect(xml).toContain('id="c1"');
+    expect(xml).toContain('difficulty="easy"');
     expect(xml).toContain('outcome="wrong"');
     expect(xml).toContain('expected="Only the sign"');
 
