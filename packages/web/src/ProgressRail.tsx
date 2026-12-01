@@ -101,6 +101,7 @@ export function ProgressRail(props: {
   const practice = useContext(PracticeContext)!;
   const [data, setData] = createSignal<ProgressResponse | null>(null);
   const [peeked, setPeeked] = createSignal<Record<string, boolean>>({});
+  const [retryTick, setRetryTick] = createSignal(0);
   let railEl: HTMLElement | undefined;
 
   const tz = (() => {
@@ -143,11 +144,12 @@ export function ProgressRail(props: {
   });
 
   createEffect(
-    () => [shouldFetch(), refreshKey()] as const,
+    () => [shouldFetch(), refreshKey(), retryTick()] as const,
     ([active]) => {
       if (!active) return;
       const f = focusParams();
       const ctrl = new AbortController();
+      let retryTimer: ReturnType<typeof setTimeout> | undefined;
       void fetchProgress({ tz, unit: f.unit, exploration: f.exploration }, ctrl.signal)
         .then((res) => {
           if (ctrl.signal.aborted) return;
@@ -155,9 +157,16 @@ export function ProgressRail(props: {
           props.onData?.(res);
         })
         .catch(() => {
-          /* keep last valid snapshot */
+          if (ctrl.signal.aborted) return;
+          // One quiet retry if the initial fetch raced server startup or a transient hiccup.
+          if (!data()) {
+            retryTimer = setTimeout(() => setRetryTick((n) => n + 1), 1500);
+          }
         });
-      return () => ctrl.abort();
+      return () => {
+        ctrl.abort();
+        if (retryTimer) clearTimeout(retryTimer);
+      };
     },
   );
 
@@ -286,7 +295,11 @@ export function ProgressRail(props: {
               <div class="v2-rail-head">
                 <span class="v2-rail-label">Dependency lens</span>
               </div>
-              <div class="rp-empty-note">Open a practice card to see what it rests on and unlocks.</div>
+              <div class="rp-empty-note">
+                {focusParams().unit || focusParams().exploration
+                  ? "Loading dependencies…"
+                  : "Open a practice card to see what it rests on and unlocks."}
+              </div>
             </section>
           }
         >

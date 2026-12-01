@@ -43,6 +43,8 @@ type Listener = () => void;
 export class Sync {
   readonly events: Ev[] = [];
   signedOut = false;
+  /** True once the initial SSE backlog replay finishes (server sent `event: ready`). */
+  ready = false;
   private source: EventSource | null = null;
   private retryTimer: ReturnType<typeof setTimeout> | null = null;
   private stopped = false;
@@ -72,6 +74,8 @@ export class Sync {
     }
     if (this.source) return;
     // EventSource reconnects by itself and sends Last-Event-ID, so the server resumes after the last seq.
+    const catchingUp = this.head === 0;
+    this.ready = !catchingUp;
     const es = new EventSource(`/api/stream?after=${this.head}`);
     this.source = es;
     es.addEventListener("event", (m) => {
@@ -79,7 +83,15 @@ export class Sync {
       if (e.seq <= this.head || this.ids.has(e.id)) return;
       this.ids.add(e.id);
       this.events.push(e);
-      this.changed();
+      // Wait for the server's `ready` marker before notifying listeners during initial backlog replay
+      // so thousands of historical events don't trigger thousands of redundant UI/network updates.
+      if (this.ready) this.changed();
+    });
+    es.addEventListener("ready", () => {
+      if (!this.ready) {
+        this.ready = true;
+        this.changed();
+      }
     });
     es.addEventListener("error", () => {
       // A closed source will not retry: the cookie is gone, or the server refused the stream.

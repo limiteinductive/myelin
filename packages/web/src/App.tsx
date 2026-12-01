@@ -292,6 +292,7 @@ function Workspace(props: { session: Me; go: (s: Screen) => void }) {
     const s = new Sync(props.session);
     const runMap: Record<string, Run> = {};
     let folded = 0;
+    let initialBacklogApplied = false;
 
     const pull = () => {
       if (s.signedOut) {
@@ -299,14 +300,22 @@ function Workspace(props: { session: Me; go: (s: Screen) => void }) {
         props.go({ kind: "signin" });
         return;
       }
+      if (!s.ready) return;
       if (s.events.length > folded) {
+        let hasSubstantiveEvent = false;
         for (; folded < s.events.length; folded++) {
-          applyRunEvent(runMap, s.events[folded]!);
+          const ev = s.events[folded]!;
+          applyRunEvent(runMap, ev);
+          if (ev.type !== "activity.signal") hasSubstantiveEvent = true;
         }
         const cur = currentRun(runMap);
         setRun(cur ? { ...cur } : null);
-        setProgressRev((n) => n + 1);
+        // Only bump progressRev on live post-ready events; initial mount already fetches fresh /api/progress.
+        if (initialBacklogApplied && hasSubstantiveEvent) {
+          setProgressRev((n) => n + 1);
+        }
       }
+      initialBacklogApplied = true;
     };
 
     const off = s.subscribe(pull);
