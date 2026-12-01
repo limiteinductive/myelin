@@ -1089,6 +1089,18 @@ describe("ExerciseV2 contract & server-owned turn decision engine (Slices 1-3)",
     expect(e2.closed).toBe(true);
     expect(e2.directive.kind).toBe("teach_then_close");
     expect(e2.derivedGrade).toBe("again");
+    const packetAfter1 = buildCanonicalTurnPacket({
+      exercise: explainEx,
+      attemptState: e1.nextState,
+      mode: "CHECK",
+      unitId: "u_cap",
+      unitText: "ATAC-seq measures chromatin accessibility.",
+      unitKind: "concept",
+      firstContact: false,
+      learnerInput: "methylation",
+    });
+    expect(packetAfter1.turnDelta).toContain('probes_remaining="0"');
+    expect(packetAfter1.turnDelta).toContain('probes="0/1"');
 
     // 2. Semantic speechAct routing: tool schema exposes speech_act; clarification_question keeps open without incrementing probe count; give_up closes immediately
     expect(ACTION_TOOL_JSON_SCHEMAS.record_turn_assessment.properties.speech_act.enum).toEqual([

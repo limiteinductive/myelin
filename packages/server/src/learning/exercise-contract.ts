@@ -738,6 +738,10 @@ export interface DecideTurnInput {
   maxProbesPerCriterion?: number | undefined;
 }
 
+export function maxProbesForExercise(exercise: Pick<ExerciseV2, "depth" | "modality">): number {
+  return exercise.depth === "recall" || exercise.depth === "explain" || exercise.modality === "contrast" ? 1 : 2;
+}
+
 /**
  * Single server-owned decision function shared across MCP tool assessment, JSON fallback,
  * CLARIFY, HINT, and REVEAL.
@@ -747,12 +751,7 @@ export interface DecideTurnInput {
  * what directive the coach must follow, and what grade reaches the scheduler.
  */
 export function decideAttemptTurn(input: DecideTurnInput): ServerTurnDecision {
-  const defaultMaxProbes =
-    input.exercise.depth === "recall" ||
-    input.exercise.depth === "explain" ||
-    input.exercise.modality === "contrast"
-      ? 1
-      : 2;
+  const defaultMaxProbes = maxProbesForExercise(input.exercise);
   const maxProbes = Math.max(1, input.maxProbesPerCriterion ?? defaultMaxProbes);
   const reqById = new Map(input.exercise.public.requests.map((r) => [r.id, r]));
   const critDefById = new Map(input.exercise.required.map((c) => [c.id, c]));
@@ -1188,6 +1187,8 @@ export function buildCanonicalTurnPacket(args: {
 
   const stablePrefix = prefixParts.join("\n\n");
 
+  const maxProbes = maxProbesForExercise(args.exercise);
+  const probesRemaining = Math.max(0, maxProbes - (args.attemptState.probesIssued ?? 0));
   const critStateLines = args.attemptState.criteria.map((c) => {
     const lastEv = c.evidence.at(-1);
     const evStr = lastEv
@@ -1195,13 +1196,14 @@ export function buildCanonicalTurnPacket(args: {
         ? ` evidence="${lastEv.quote.replace(/"/g, "'").slice(0, 140)}"`
         : ` observation="${lastEv.observation.replace(/"/g, "'").slice(0, 140)}"`
       : "";
-    return `  <criterion_state id="${c.id}" status="${c.status}" support="${c.support}" probes="${c.probesWithoutProgress}"${evStr} />`;
+    return `  <criterion_state id="${c.id}" status="${c.status}" support="${c.support}" probes="${c.probesWithoutProgress}/${maxProbes}"${evStr} />`;
   });
 
   const attrs = [
     `revision="${args.attemptState.revision}"`,
     `mode="${args.mode}"`,
     `phase="${args.attemptState.phase}"`,
+    args.attemptState.phase === "active" ? `probes_remaining="${probesRemaining}"` : "",
     args.revisedAttempt ? `revised="true"` : "",
     args.settledGrade ? `settled_grade="${args.settledGrade}"` : "",
   ]

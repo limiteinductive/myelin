@@ -11,6 +11,7 @@ import { reachesPrerequisite, resolveUnit } from "@myelin/core";
 import {
   decideAttemptTurn,
   initAttemptState,
+  maxProbesForExercise,
   type TurnCriterionObservation,
 } from "../learning/exercise-contract.js";
 import type { EventStore } from "../store.js";
@@ -169,6 +170,8 @@ export function handleRecordTurnAssessment(
       annotations: validAnnotations.slice(0, 2),
     };
 
+    const maxProbes = maxProbesForExercise(exercise);
+    const probesRemaining = Math.max(0, maxProbes - (decision.nextState.probesIssued ?? 0));
     return {
       ok: true,
       as_of: asOf(ctx.store),
@@ -178,6 +181,8 @@ export function handleRecordTurnAssessment(
         next_phase: decision.nextState.phase,
         closed: decision.closed,
         demonstrated: decision.demonstrated,
+        recorded_grade: decision.derivedGrade,
+        probes_remaining: probesRemaining,
         unscored: decision.unscored,
         criteria: decision.nextState.criteria.map((c) => ({
           id: c.id,
