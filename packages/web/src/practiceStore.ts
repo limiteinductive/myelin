@@ -1885,6 +1885,14 @@ export function createPracticeStore(userId: string, opts: { autoLoad?: boolean }
                   localBeat.question = srvTurn.question;
                   stageChanged = true;
                 }
+                if (localBeat && srvTurn?.check && !localBeat.check) {
+                  localBeat.check = srvTurn.check;
+                  stageChanged = true;
+                }
+                if (localBeat && srvTurn?.branches && srvTurn.branches.length > 0 && !(localBeat.branches && localBeat.branches.length > 0)) {
+                  localBeat.branches = srvTurn.branches;
+                  stageChanged = true;
+                }
               }
             }
           }
