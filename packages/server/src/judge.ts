@@ -1316,6 +1316,11 @@ export class FastJudge {
   private readonly inflightPrompts = new Map<string, { promise: Promise<PromptCacheEntry>; background: boolean }>();
   private readonly unitCacheVersion = new Map<string, number>();
   private activeForegroundCalls = 0;
+  /** Global concurrency=1 background warming queue so overlapping warmPrompts/warmMcqs calls never pile up on ACP. */
+  private bgWarmQueue: { key: string; run: () => Promise<void> }[] = [];
+  private bgWarmKeys = new Set<string>();
+  private bgWarmRunning = false;
+  private bgWarmResumeTimer: ReturnType<typeof setTimeout> | null = null;
 
   constructor(opts: JudgeOptions = {}) {
     this.apiKey = opts.apiKey ?? process.env.OPENROUTER_API_KEY;
@@ -1557,6 +1562,12 @@ export class FastJudge {
   }
 
   close(): void {
+    if (this.bgWarmResumeTimer) {
+      clearTimeout(this.bgWarmResumeTimer);
+      this.bgWarmResumeTimer = null;
+    }
+    this.bgWarmQueue = [];
+    this.bgWarmKeys.clear();
     this.acpClient?.dispose();
     const disposed = new Set<AgyJudgeWorker>();
     for (const w of [
@@ -1627,6 +1638,7 @@ export class FastJudge {
       output_tokens: tr?.output_tokens,
       tools_count: tr?.tools_count,
       tool_calls: tr?.tool_calls,
+      tool_names: tr?.tool_names,
       step_types: tr?.step_types,
       total_ms: Date.now() - t0,
       ...(opts.error ? { error: opts.error } : {}),
@@ -4801,7 +4813,109 @@ Return ONLY valid JSON:
     return this.peekPromptEntry(unit, depth, restsOn, variant, modality, bundledIds, userId)?.prompt ?? null;
   }
 
-  /** Prefetches uncached prompts in the background (runs up to 2 concurrent ACP sessions; yields to foreground misses). */
+  /**
+   * Pre-opens the stateful ACP session (`session/new` + MCP attach + `session/set_model`, 0 LLM tokens)
+   * right when a drill card is issued so Turn 1 skips session setup while the learner is reading/typing.
+   */
+  prewarmAttemptSession(opts: { userId: string; attemptId: string; expectedRevision?: number | undefined }): void {
+    if (!this.acpClient || this.acpClient.isUnsupported || !this.drillWorker) return;
+    if (this.activeForegroundCalls > 0) return;
+    const sessionKey = `attempt:${opts.userId}:${opts.attemptId}`;
+    let mcpServers: AcpMcpServerSpec[] | undefined;
+    let principalKey: string | undefined;
+    let toolSchemaHash: string | undefined;
+    let bindingGeneration: number | undefined;
+    let systemPrompt = UNIFIED_ATTEMPT_COACH_SYSTEM;
+    if (this.mcpServer?.url && this.toolRegistry && process.env.MYELIN_RAW_MARKDOWN !== "0") {
+      const principal: AgentPrincipal = {
+        userId: opts.userId,
+        clientId: "internal:acp",
+        profile: "drill_coach",
+        grants: defaultGrantsForProfile("drill_coach"),
+      };
+      const binding = this.mcpServer.sessions.getOrCreateBinding({
+        logicalSessionKey: sessionKey,
+        principal,
+        resource: { kind: "attempt", id: opts.attemptId },
+      });
+      principalKey = `${principal.userId}:${principal.profile}`;
+      toolSchemaHash = this.toolRegistry.toolSchemaHash(principal);
+      bindingGeneration = binding.generation;
+      mcpServers = [
+        {
+          type: "http",
+          name: "myelin",
+          url: this.mcpServer.url,
+          headers: [{ name: "Authorization", value: `Bearer ${binding.token}` }],
+        },
+      ];
+      systemPrompt = UNIFIED_ATTEMPT_COACH_MD_SYSTEM;
+    }
+    void this.acpClient.prewarmSession({
+      sessionKey,
+      modelId: this.drillSlug,
+      systemPrompt,
+      mcpServers,
+      principalKey,
+      toolSchemaHash,
+      bindingGeneration,
+      expectedRevision: opts.expectedRevision,
+    });
+  }
+
+  private enqueueBackgroundWarm(key: string, run: () => Promise<void>): void {
+    if (this.bgWarmKeys.has(key)) return;
+    // Cap backlog to recent items so stale prefetch never piles up behind newer sittings.
+    if (this.bgWarmQueue.length >= 16) {
+      const dropped = this.bgWarmQueue.shift();
+      if (dropped) this.bgWarmKeys.delete(dropped.key);
+    }
+    this.bgWarmKeys.add(key);
+    this.bgWarmQueue.push({ key, run });
+    this.scheduleBackgroundWarmDrain();
+  }
+
+  private scheduleBackgroundWarmDrain(delayMs = 0): void {
+    if (this.bgWarmRunning || this.bgWarmQueue.length === 0) return;
+    if (delayMs > 0) {
+      if (this.bgWarmResumeTimer) return;
+      this.bgWarmResumeTimer = setTimeout(() => {
+        this.bgWarmResumeTimer = null;
+        this.scheduleBackgroundWarmDrain(0);
+      }, delayMs);
+      this.bgWarmResumeTimer.unref?.();
+      return;
+    }
+    if (this.activeForegroundCalls > 0) {
+      this.scheduleBackgroundWarmDrain(1_500);
+      return;
+    }
+    this.bgWarmRunning = true;
+    void (async () => {
+      try {
+        while (this.bgWarmQueue.length > 0) {
+          if (this.activeForegroundCalls > 0) {
+            this.scheduleBackgroundWarmDrain(1_500);
+            break;
+          }
+          const next = this.bgWarmQueue.shift()!;
+          this.bgWarmKeys.delete(next.key);
+          try {
+            await next.run();
+          } catch {
+            /* ignore background prefetch errors */
+          }
+        }
+      } finally {
+        this.bgWarmRunning = false;
+        if (this.bgWarmQueue.length > 0 && this.activeForegroundCalls === 0) {
+          this.scheduleBackgroundWarmDrain(0);
+        }
+      }
+    })();
+  }
+
+  /** Prefetches uncached prompts in the background (global concurrency=1; strictly deferred while any foreground turn runs). */
   warmPrompts(
     items: {
       userId?: string;
@@ -4817,45 +4931,30 @@ Return ONLY valid JSON:
     }[],
   ): void {
     if (!this.apiKey && !this.promptWorker) return;
-    const queue = items.filter((item) => {
+    for (const item of items) {
       const bIds = (item.bundledUnits ?? []).map((b) => b.id);
       const key = this.promptKey(item.unit, item.depth, item.restsOn, item.variant ?? 0, item.modality ?? "direct", bIds);
       const inflightKey = this.scopedCacheKey(key, item.userId);
-      return !this.cacheLookup(key, item.userId) && !this.inflightPrompts.has(inflightKey);
-    });
-    if (queue.length === 0) return;
-    const concurrency = this.acpClient && !this.acpClient.isUnsupported ? Math.min(3, queue.length) : 1;
-    let cursor = 0;
-    const runWorker = async () => {
-      while (cursor < queue.length) {
-        if (this.activeForegroundCalls > 0) break;
-        const item = queue[cursor++]!;
-        const bIds = (item.bundledUnits ?? []).map((b) => b.id);
-        const key = this.promptKey(item.unit, item.depth, item.restsOn, item.variant ?? 0, item.modality ?? "direct", bIds);
-        const inflightKey = this.scopedCacheKey(key, item.userId);
-        if (this.cacheLookup(key, item.userId) || this.inflightPrompts.has(inflightKey)) continue;
-        try {
-          await this.promptFor(
-            item.unit,
-            item.restsOn,
-            item.depth,
-            {
-              userId: item.userId,
-              variant: item.variant,
-              priorPrompts: item.priorPrompts,
-              delayedTransfer: item.delayedTransfer,
-              learnerMemory: item.learnerMemory,
-              modality: item.modality,
-              bundledUnits: item.bundledUnits,
-            },
-            true,
-          );
-        } catch {
-          /* ignore background prefetch errors */
-        }
-      }
-    };
-    for (let i = 0; i < concurrency; i++) void runWorker();
+      if (this.cacheLookup(key, item.userId) || this.inflightPrompts.has(inflightKey)) continue;
+      this.enqueueBackgroundWarm(`prompt:${inflightKey}`, async () => {
+        if (this.cacheLookup(key, item.userId) || this.inflightPrompts.has(inflightKey)) return;
+        await this.promptFor(
+          item.unit,
+          item.restsOn,
+          item.depth,
+          {
+            userId: item.userId,
+            variant: item.variant,
+            priorPrompts: item.priorPrompts,
+            delayedTransfer: item.delayedTransfer,
+            learnerMemory: item.learnerMemory,
+            modality: item.modality,
+            bundledUnits: item.bundledUnits,
+          },
+          true,
+        );
+      });
+    }
   }
 
   /**
@@ -4990,7 +5089,7 @@ ${targetRule}
     const modelForCall = this.promptModel;
     const slugForCall = this.promptSlug;
     const fallbackWorkerForCall = this.promptWorker;
-    const timeoutMs = background ? 45_000 : 25_000;
+    const timeoutMs = background ? 60_000 : 25_000;
 
     if (!background) this.activeForegroundCalls++;
     const t0 = Date.now();
@@ -5229,7 +5328,7 @@ ${targetRule}
     return cached?.mcq ? cached : null;
   }
 
-  /** Prefetches verified MCQs in the background so one-tap MCQs don't stall on serial LLM calls. */
+  /** Prefetches verified MCQs in the background via the global concurrency=1 warm queue. */
   warmMcqs(
     items: {
       userId?: string;
@@ -5243,30 +5342,22 @@ ${targetRule}
     }[],
   ): void {
     if (!this.enabled || items.length === 0) return;
-    const queue = items.filter((item) => {
+    for (const item of items.slice(0, 3)) {
       const key = this.mcqCacheKey(item.unit, item.restsOn, item.variant ?? 0, item.role, item.pairedProduction?.prompt);
       const inflightKey = this.scopedCacheKey(key, item.userId);
-      return !this.cacheLookup(key, item.userId) && !this.inflightPrompts.has(inflightKey);
-    });
-    if (queue.length === 0) return;
-    const run = async () => {
-      for (const item of queue.slice(0, 3)) {
-        if (this.activeForegroundCalls > 0) break;
-        try {
-          await this.generateMcqEntry(item.unit, item.restsOn, {
-            userId: item.userId,
-            variant: item.variant,
-            priorPrompts: item.priorPrompts,
-            learnerMemory: item.learnerMemory,
-            role: item.role,
-            pairedProduction: item.pairedProduction,
-          });
-        } catch {
-          /* ignore background MCQ prefetch errors */
-        }
-      }
-    };
-    void run();
+      if (this.cacheLookup(key, item.userId) || this.inflightPrompts.has(inflightKey)) continue;
+      this.enqueueBackgroundWarm(`mcq:${inflightKey}`, async () => {
+        if (this.cacheLookup(key, item.userId) || this.inflightPrompts.has(inflightKey)) return;
+        await this.generateMcqEntry(item.unit, item.restsOn, {
+          userId: item.userId,
+          variant: item.variant,
+          priorPrompts: item.priorPrompts,
+          learnerMemory: item.learnerMemory,
+          role: item.role,
+          pairedProduction: item.pairedProduction,
+        });
+      });
+    }
   }
 
   /**

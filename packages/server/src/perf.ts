@@ -53,6 +53,7 @@ export interface PerfRecord {
   post_ms?: number | undefined;
   total_ms: number;
   tool_calls?: number | undefined;
+  tool_names?: string[] | undefined;
   step_types?: string[] | undefined;
   error?: string | undefined;
 }
@@ -100,7 +101,9 @@ export function formatPerfLine(rec: PerfRecord): string {
     parts.push(`tok=${tokBit}`);
   }
   if (rec.turn_in_proc !== undefined) parts.push(`turn=${rec.turn_in_proc}`);
-  if (rec.tool_calls && rec.tool_calls > 0) parts.push(`tools=${rec.tool_calls}`);
+  if (rec.tool_calls && rec.tool_calls > 0) {
+    parts.push(rec.tool_names?.length ? `tools=${rec.tool_calls}[${rec.tool_names.join(",")}]` : `tools=${rec.tool_calls}`);
+  }
   if (rec.aborted) parts.push(rec.aborted_at_ms !== undefined ? `aborted@${rec.aborted_at_ms}ms` : "aborted");
   if (!rec.ok && rec.error) parts.push(`err=${rec.error.slice(0, 60)}`);
   const meta = parts.length > 0 ? ` (${parts.join(" ")})` : "";

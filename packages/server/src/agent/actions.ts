@@ -44,6 +44,14 @@ export function isVerbatimQuote(quote: string, sourceText: string): boolean {
 }
 
 /** 1. `record_turn_assessment` — stages criterion observations, computes the server-owned turn directive, and returns it to the coach. */
+function clipVerbatimExcerpt(text: string, maxLen = 240): string {
+  const trimmed = text.trim();
+  if (trimmed.length <= maxLen) return trimmed;
+  const slice = trimmed.slice(0, maxLen);
+  const lastSpace = slice.lastIndexOf(" ");
+  return (lastSpace >= 40 ? slice.slice(0, lastSpace) : slice).trimEnd();
+}
+
 export function handleRecordTurnAssessment(
   ctx: ToolDispatchContext,
   input: RecordTurnAssessmentInput,
@@ -69,7 +77,11 @@ export function handleRecordTurnAssessment(
       droppedAnnotations++;
       continue;
     }
-    validAnnotations.push({ quote: a.quote.trim(), note: a.note.trim(), kind: a.kind });
+    validAnnotations.push({
+      quote: clipVerbatimExcerpt(a.quote, 240),
+      note: a.note.trim().slice(0, 220),
+      kind: a.kind,
+    });
   }
 
   const exercise = ctx.lease.exercise;
@@ -91,7 +103,7 @@ export function handleRecordTurnAssessment(
       let verifiedQuote: string | undefined;
       if (obs.quote) {
         if (!learnerText || isVerbatimQuote(obs.quote, learnerText)) {
-          verifiedQuote = obs.quote.trim();
+          verifiedQuote = clipVerbatimExcerpt(obs.quote, 240);
         } else {
           droppedQuotes++;
         }
@@ -100,7 +112,7 @@ export function handleRecordTurnAssessment(
         criterion_id: obs.criterion_id,
         judgment: obs.judgment,
         ...(verifiedQuote ? { quote: verifiedQuote } : {}),
-        ...(obs.observation ? { observation: obs.observation.trim() } : {}),
+        ...(obs.observation ? { observation: obs.observation.trim().slice(0, 240) } : {}),
         ...(obs.equivalent_proof ? { equivalent_proof: true } : {}),
       });
     }

@@ -40,6 +40,7 @@ export interface AgyTurnTrace {
   output_tokens?: number | undefined;
   tools_count?: number | undefined;
   tool_calls: number;
+  tool_names?: string[] | undefined;
   step_types: string[];
 }
 
@@ -138,6 +139,7 @@ interface ActiveAcpTurn {
   firstThinkAt?: number;
   firstDeltaAt?: number;
   toolCalls: number;
+  toolNames: string[];
   activeToolCalls: Map<string, { name: string; label: string }>;
   stepTypes: Set<string>;
   onDelta?: ((delta: string) => void) | undefined;
@@ -527,6 +529,8 @@ export class AgyAcpClient {
                 : { outcome: "selected", optionId: "allow_once" },
             });
           } else {
+            const turn = msg.params?.sessionId ? this.activeTurns.get(msg.params.sessionId) : undefined;
+            if (turn) turn.toolNames.push(`denied:${normalizeToolName(toolName || "unknown")}`);
             const rejectOpt = options.find((o) => /reject|deny|cancel/i.test(String(o.kind ?? o.optionId ?? "")));
             respondToAgentRequest(msg.id, {
               outcome: rejectOpt?.optionId
@@ -580,6 +584,7 @@ export class AgyAcpClient {
             const toolCallId = String(u.toolCallId ?? u.id ?? `tc-${turn.toolCalls}`);
             const rawName = String(u.name ?? u.toolName ?? u.title ?? "tool");
             const cleanName = normalizeToolName(rawName);
+            turn.toolNames.push(cleanName);
             const label = turn.toolStatusLabelFor?.(cleanName) ?? "Checking learning notes…";
             turn.activeToolCalls.set(toolCallId, { name: cleanName, label });
             // Tool boundary invalidates any pre-tool prose already accumulated/streamed!
@@ -699,6 +704,77 @@ export class AgyAcpClient {
     return sessionId;
   }
 
+  /**
+   * Pre-opens a stateful ACP session (0 LLM tokens: `session/new` + MCP attach + `session/set_model`)
+   * while the learner is reading/typing, so Turn 1 skips session initialization and MCP handshake.
+   */
+  prewarmSession(opts: {
+    sessionKey: string;
+    modelId?: string | undefined;
+    systemPrompt?: string | undefined;
+    mcpServers?: AcpMcpServerSpec[] | undefined;
+    principalKey?: string | undefined;
+    toolSchemaHash?: string | undefined;
+    bindingGeneration?: number | undefined;
+    expectedRevision?: number | undefined;
+  }): Promise<void> {
+    if (this.disposed || this.unsupported || !opts.sessionKey) return Promise.resolve();
+    const run = async (): Promise<void> => {
+      try {
+        await this.ensureReady();
+        const proc = this.proc;
+        if (!proc || proc.killed) return;
+        const modelId = opts.modelId && opts.modelId !== "default" ? opts.modelId : "";
+        const sysPrompt = opts.systemPrompt ?? "";
+        const sysHash = shortHash(sysPrompt);
+        const fingerprint = buildCacheFingerprint({
+          principalKey: opts.principalKey,
+          modelId,
+          systemHash: sysHash,
+          toolSchemaHash: opts.toolSchemaHash,
+          bindingGeneration: opts.bindingGeneration,
+        });
+        const existing = this.sessions.get(opts.sessionKey);
+        if (
+          existing &&
+          existing.promptsInSession < this.maxTurnsPerSession &&
+          (!modelId || existing.modelId === modelId) &&
+          existing.systemHash === sysHash &&
+          existing.fingerprint === fingerprint
+        ) {
+          return;
+        }
+        if (existing) {
+          this.sessions.delete(opts.sessionKey);
+          void this.sendSessionClose(existing.sessionId);
+        }
+        this.evictIfFull();
+        const sessionId = await this.openSession(proc, modelId || undefined, sysPrompt, opts.mcpServers);
+        this.sessions.set(opts.sessionKey, {
+          sessionId,
+          modelId,
+          systemHash: sysHash,
+          fingerprint,
+          promptsInSession: 0,
+          acknowledgedTurns: 0,
+          acknowledgedRevision: opts.expectedRevision,
+          lastUsedAt: Date.now(),
+        });
+      } catch {
+        /* best-effort prewarm; Turn 1 will open cleanly on demand */
+      }
+    };
+    const prev = this.sessionQueues.get(opts.sessionKey) ?? Promise.resolve();
+    const p = prev.then(run, run);
+    const cleanup = p.catch(() => {}).finally(() => {
+      if (this.sessionQueues.get(opts.sessionKey) === cleanup) {
+        this.sessionQueues.delete(opts.sessionKey);
+      }
+    });
+    this.sessionQueues.set(opts.sessionKey, cleanup);
+    return p;
+  }
+
   async ask(prompt: string, opts: AgyAcpAskOptions = {}): Promise<string> {
     if (opts.signal?.aborted) throw makeAbortError();
     const enqueuedAt = Date.now();
@@ -783,8 +859,10 @@ export class AgyAcpClient {
         throw makeAbortError();
       }
 
-      // Atomic payload selection: send deltaPrompt ONLY when this queued turn actually reused the matching warm session.
-      const activePrompt = sessionReused && opts.deltaPrompt ? opts.deltaPrompt : prompt;
+      // Atomic payload selection: send deltaPrompt ONLY when this queued turn reused a warm session
+      // that has already processed at least 1 prompt (pre-opened 0-turn sessions still need the full Turn-1 contract).
+      const hasWarmHistory = sessionReused && (cachedEntry?.promptsInSession ?? 0) > 0;
+      const activePrompt = hasWarmHistory && opts.deltaPrompt ? opts.deltaPrompt : prompt;
       const contentBlocks: Record<string, unknown>[] = [{ type: "text", text: activePrompt }];
       if (opts.sketchDataUrl) {
         const m = /^data:image\/([a-zA-Z0-9+.-]+);base64,(.+)$/.exec(opts.sketchDataUrl);
@@ -804,6 +882,7 @@ export class AgyAcpClient {
         text: "",
         writtenAt,
         toolCalls: 0,
+        toolNames: [],
         activeToolCalls: new Map(),
         stepTypes: new Set<string>(),
         onDelta: opts.onDelta,
@@ -876,6 +955,7 @@ export class AgyAcpClient {
             thinking_tokens: usage?.thoughtTokens,
             output_tokens: usage?.outputTokens,
             tool_calls: turn.toolCalls,
+            ...(turn.toolNames.length > 0 ? { tool_names: turn.toolNames } : {}),
             step_types: Array.from(turn.stepTypes),
           });
         } catch {

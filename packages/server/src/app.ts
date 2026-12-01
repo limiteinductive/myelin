@@ -3415,6 +3415,11 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
         ? untouchedProdAttempt.depth
         : depth) as Depth;
       const resumedModality = (untouchedProdAttempt.exercise?.modality ?? modality) as RepModality;
+      judge.prewarmAttemptSession({
+        userId: user.id,
+        attemptId: untouchedProdAttempt.attempt_id,
+        expectedRevision: untouchedProdAttempt.revision ?? 0,
+      });
       return c.json({
         scheduler,
         total_units: candidates.length,
@@ -3605,6 +3610,12 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
         created_at: now,
         updated_at: now,
       });
+    });
+
+    judge.prewarmAttemptSession({
+      userId: user.id,
+      attemptId: prodAttemptId,
+      expectedRevision: issuedProdRev,
     });
 
     return c.json({

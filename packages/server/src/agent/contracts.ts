@@ -195,8 +195,8 @@ export const CriterionObservationSchema = z
   .object({
     criterion_id: z.string().trim().min(1).max(64),
     judgment: z.enum(["met", "contradicted", "open"]),
-    quote: z.string().trim().min(1).max(240).optional(),
-    observation: z.string().trim().min(1).max(240).optional(),
+    quote: z.string().trim().min(1).max(2000).optional(),
+    observation: z.string().trim().min(1).max(600).optional(),
     equivalent_proof: z.boolean().optional(),
   })
   .strict();
@@ -208,7 +208,7 @@ export const RecordTurnAssessmentInputSchema = z
     /** Criterion-level observations from the learner's latest input (preferred primary format). */
     observations: z.array(CriterionObservationSchema).max(6).optional(),
     /** Set only if the served exercise prompt itself is ambiguous/defective and prevents fair grading. */
-    ambiguous_request: z.string().trim().min(4).max(240).optional(),
+    ambiguous_request: z.string().trim().min(4).max(600).optional(),
     /** Optional legacy compatibility fields (used when no ExerciseV2 contract is attached or in CLARIFY/HINT). */
     closed: z.boolean().optional(),
     demonstrated: z.boolean().optional(),
@@ -218,8 +218,8 @@ export const RecordTurnAssessmentInputSchema = z
       .array(
         z
           .object({
-            quote: z.string().trim().min(1).max(240),
-            note: z.string().trim().min(1).max(220),
+            quote: z.string().trim().min(1).max(2000),
+            note: z.string().trim().min(1).max(600),
             kind: z.enum(["slip", "question", "move"]),
           })
           .strict(),
@@ -265,8 +265,8 @@ export type LinkPrerequisiteInput = z.infer<typeof LinkPrerequisiteInputSchema>;
 export const NoteHabitInputSchema = z
   .object({
     habit_id: z.string().trim().min(1).max(128),
-    quote: z.string().trim().min(1).max(240),
-    note: z.string().trim().min(1).max(220).optional(),
+    quote: z.string().trim().min(1).max(2000),
+    note: z.string().trim().min(1).max(600).optional(),
   })
   .strict();
 export type NoteHabitInput = z.infer<typeof NoteHabitInputSchema>;
@@ -295,13 +295,13 @@ export const ACTION_TOOL_JSON_SCHEMAS = {
             quote: {
               type: "string",
               minLength: 1,
-              maxLength: 240,
-              description: "Short verbatim quote from the learner's latest message supporting this judgment.",
+              maxLength: 2000,
+              description: "Short verbatim excerpt (roughly 5-12 words) from the learner's latest message supporting this judgment.",
             },
             observation: {
               type: "string",
               minLength: 1,
-              maxLength: 240,
+              maxLength: 600,
               description: "Short observation from an attached sketch when evidence is visual.",
             },
             equivalent_proof: {
@@ -321,7 +321,7 @@ export const ACTION_TOOL_JSON_SCHEMAS = {
       ambiguous_request: {
         type: "string",
         minLength: 4,
-        maxLength: 240,
+        maxLength: 600,
         description: "Set ONLY when the served prompt itself is ambiguous/defective so the server can settle unscored without penalizing the learner.",
       },
       help_given: {
@@ -337,14 +337,14 @@ export const ACTION_TOOL_JSON_SCHEMAS = {
       annotations: {
         type: "array",
         maxItems: 2,
-        description: "0-2 optional inline pins with quote copied verbatim from the learner's latest message.",
+        description: "0-2 optional inline pins with a short verbatim excerpt (roughly 5-12 words) from the learner's latest message.",
         items: {
           type: "object",
           additionalProperties: false,
           required: ["quote", "note", "kind"],
           properties: {
-            quote: { type: "string", minLength: 1, maxLength: 240 },
-            note: { type: "string", minLength: 1, maxLength: 220 },
+            quote: { type: "string", minLength: 1, maxLength: 2000 },
+            note: { type: "string", minLength: 1, maxLength: 600 },
             kind: { type: "string", enum: ["slip", "question", "move"] },
           },
         },
