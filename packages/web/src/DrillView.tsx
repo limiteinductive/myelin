@@ -34,8 +34,45 @@ import {
 } from "./drillApi.js";
 import { PracticeContext, sessionHasWork, type Beat, type SittingSlot, type SittingSlotStatus } from "./practiceStore.js";
 import { handlePadIndentKey } from "./padKeys.js";
+import { formatStructuredPrompt } from "./promptFormat.js";
 import { SendError } from "./sync.js";
 import { Body, inline, mathOnly } from "./text.js";
+
+function PromptDisplay(props: {
+  prompt: string;
+  setup?: string | null;
+  requests?: readonly string[] | null;
+  as?: "h1" | "p";
+}) {
+  const parts = createMemo(() => formatStructuredPrompt(props.prompt, props.setup, props.requests));
+  return (
+    <>
+      <Show when={parts().setupParagraphs.length > 0}>
+        <div class="v2-prompt-setup" data-citable="true">
+          <For each={parts().setupParagraphs}>{(para) => <p>{inline(para)}</p>}</For>
+        </div>
+      </Show>
+      <Show
+        when={props.as === "p"}
+        fallback={
+          <h1
+            class={{ "v2-prompt": true, "has-setup": parts().setupParagraphs.length > 0 }}
+            data-citable="true"
+          >
+            {inline(parts().question)}
+          </h1>
+        }
+      >
+        <p
+          class={{ "v2-prompt": true, "has-setup": parts().setupParagraphs.length > 0 }}
+          data-citable="true"
+        >
+          {inline(parts().question)}
+        </p>
+      </Show>
+    </>
+  );
+}
 
 type CitePillState = { text: string; top: number; left: number };
 type CiteEditorState =
@@ -1181,6 +1218,8 @@ export function DrillView() {
         ...(nextStage.exercise_id ? { exercise_id: nextStage.exercise_id } : {}),
         depth: nextStage.depth,
         prompt: nextStage.prompt,
+        prompt_setup: nextStage.prompt_setup ?? null,
+        prompt_requests: nextStage.prompt_requests ?? null,
         modality: nextStage.modality,
         starter: nextStage.starter ?? null,
         mcq: undefined,
@@ -3161,9 +3200,7 @@ export function DrillView() {
                 <div class="v2-gate-body-inner">
                   <Show when={fg().prompt}>
                     <div class="v2-prompt-wrap">
-                      <p class="v2-prompt" data-citable="true">
-                        {inline(fg().prompt)}
-                      </p>
+                      <PromptDisplay prompt={fg().prompt} as="p" />
                     </div>
                   </Show>
                   <Show when={(fg().choices?.length ?? 0) > 0}>
@@ -3300,9 +3337,11 @@ export function DrillView() {
                     (pinnedAbove() || beats().length > 0);
                   return (
                     <>
-                      <h1 class="v2-prompt" data-citable="true">
-                        {inline(r().prompt)}
-                      </h1>
+                      <PromptDisplay
+                        prompt={r().prompt}
+                        setup={r().prompt_setup}
+                        requests={r().prompt_requests}
+                      />
                       <Show when={showStarterRef()}>
                         <Show
                           when={rendered()}
@@ -3529,9 +3568,11 @@ export function DrillView() {
                       <Show when={rep()}>
                         {(r) => (
                           <div class="v2-prompt-wrap">
-                            <h1 class="v2-prompt" data-citable="true">
-                              {inline(r().prompt)}
-                            </h1>
+                            <PromptDisplay
+                              prompt={r().prompt}
+                              setup={r().prompt_setup}
+                              requests={r().prompt_requests}
+                            />
                           </div>
                         )}
                       </Show>

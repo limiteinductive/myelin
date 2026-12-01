@@ -1998,13 +1998,43 @@ button.v2-rail-row:focus-visible,
 .v2-prompt-wrap {
   padding: 6px 2px 0;
 }
+.v2-prompt-setup {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin: 0 0 18px;
+  max-width: 60ch;
+  font: 400 15px/1.72 var(--v2-font-sans);
+  letter-spacing: -0.004em;
+  color: var(--v2-ink-2);
+  text-wrap: pretty;
+}
+.v2-prompt-setup p {
+  margin: 0;
+}
+.v2-prompt-setup .katex,
+[data-theme="dark"] .v2-prompt-setup .katex {
+  font-size: 1.04em;
+  color: color-mix(in srgb, var(--v2-ink-1) 90%, var(--v2-ink-2));
+}
 .v2-prompt {
   margin: 0;
   font: var(--v2-type-prompt);
+  line-height: 1.48;
   letter-spacing: var(--v2-track-prompt);
-  max-width: 34em;
-  text-wrap: balance;
+  max-width: 36em;
+  text-wrap: pretty;
   color: var(--v2-ink-1);
+}
+.v2-prompt.has-setup {
+  font-size: 19px;
+  line-height: 1.5;
+  padding-top: 14px;
+  border-top: 1px solid var(--v2-hairline-soft);
+}
+.v2-prompt .katex,
+[data-theme="dark"] .v2-prompt .katex {
+  font-size: 1.04em;
 }
 .v2-prompt-starter {
   margin: 14px 0 0;

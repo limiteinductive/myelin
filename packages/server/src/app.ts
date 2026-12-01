@@ -395,6 +395,20 @@ export function clientMayWrite(e: { type?: unknown; payload?: unknown }): boolea
 
 const isHttps = (c: Context) => (c.req.header("x-forwarded-proto") ?? new URL(c.req.url).protocol.replace(":", "")) === "https";
 
+function exercisePromptParts(
+  exercise: { v2?: ExerciseV2 | null } | ExerciseV2 | null | undefined,
+): { prompt_setup?: string; prompt_requests?: string[] } {
+  const v2 = exercise && "public" in exercise ? exercise : exercise?.v2;
+  if (!v2?.public) return {};
+  const setup = v2.public.setup.trim();
+  const reqs = v2.public.requests.map((r) => r.text.trim()).filter(Boolean);
+  if (!setup && reqs.length === 0) return {};
+  return {
+    ...(setup ? { prompt_setup: setup } : {}),
+    ...(reqs.length > 0 ? { prompt_requests: reqs } : {}),
+  };
+}
+
 export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJudge(), perf, dataDir, toolRegistry }: AppOptions): Hono<Env> {
   const app = new Hono<Env>();
   judge.setPromptCacheStore({
@@ -2260,13 +2274,15 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
         const chosenChoice = a.mcq?.selected_choice_id
           ? a.mcq.choices.find((ch) => ch.id === a.mcq!.selected_choice_id)
           : undefined;
-        const activeExerciseId = a.exercise?.id ?? (isStage2 ? a.mcq?.production?.exercise?.id ?? null : null);
+        const activeExercise = isStage2 ? a.mcq?.production?.exercise ?? a.exercise : a.exercise;
+        const activeExerciseId = activeExercise?.id ?? null;
         return {
           attempt_id: a.attempt_id,
           ...(activeExerciseId ? { exercise_id: activeExerciseId } : {}),
           unit_id: a.unit_id,
           depth: a.depth,
           prompt: a.prompt,
+          ...exercisePromptParts(activeExercise),
           ...(isStage2 && a.mcq?.production
             ? {
                 modality: a.mcq.production.modality as RepModality,
@@ -3070,6 +3086,7 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
               topic: picked.topic,
               depth: prod.depth,
               prompt: prod.prompt,
+              ...exercisePromptParts(prod.exercise ?? existingActive.exercise),
               modality: prod.modality as RepModality,
               ...(prod.starter ? { starter: prod.starter } : {}),
               gate_summary: {
@@ -3135,6 +3152,7 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
           topic: picked.topic,
           depth: resumedDepth,
           prompt: existingActive.prompt,
+          ...exercisePromptParts(existingActive.exercise),
           modality: resumedModality,
           ...(existingActive.exercise?.starter ? { starter: existingActive.exercise.starter } : {}),
           rests_on: restsOn,
@@ -3412,6 +3430,7 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
           topic: picked.topic,
           depth: resumedDepth,
           prompt: untouchedProdAttempt.prompt,
+          ...exercisePromptParts(untouchedProdAttempt.exercise),
           modality: resumedModality,
           ...(untouchedProdAttempt.exercise?.starter ? { starter: untouchedProdAttempt.exercise.starter } : {}),
           rests_on: restsOn,
@@ -3603,6 +3622,7 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
         topic: picked.topic,
         depth,
         prompt,
+        ...exercisePromptParts(servedExercise),
         modality: servedModality,
         ...(promptEntry.starter ? { starter: promptEntry.starter } : {}),
         rests_on: restsOn,
@@ -3762,6 +3782,7 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
           ...(prod.exercise?.id ? { exercise_id: prod.exercise.id } : {}),
           depth: prod.depth,
           prompt: prod.prompt,
+          ...exercisePromptParts(prod.exercise ?? preAttempt.exercise),
           modality: prod.modality as RepModality,
           starter: prod.starter ?? null,
           gate_summary: {
@@ -3818,6 +3839,7 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
           ...(prodExerciseId ? { exercise_id: prodExerciseId } : {}),
           depth: prod.depth,
           prompt: prod.prompt,
+          ...exercisePromptParts(prod.exercise ?? preAttempt.exercise),
           modality: prod.modality as RepModality,
           starter: prod.starter ?? null,
           gate_summary: {
@@ -3905,6 +3927,7 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
             ...(prod.exercise?.id ? { exercise_id: prod.exercise.id } : {}),
             depth: prod.depth,
             prompt: prod.prompt,
+            ...exercisePromptParts(prod.exercise ?? preAttempt.exercise),
             modality: prod.modality as RepModality,
             starter: prod.starter ?? null,
             gate_summary: {

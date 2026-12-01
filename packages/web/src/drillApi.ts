@@ -58,6 +58,8 @@ export interface GateNextStage {
   exercise_id?: string | null;
   depth: Depth;
   prompt: string;
+  prompt_setup?: string | null;
+  prompt_requests?: string[] | null;
   modality: RepModality;
   starter?: string | null;
   gate_summary: GateSummary;
@@ -87,6 +89,8 @@ export interface ActiveAttempt {
   unit_id: string;
   depth: Depth;
   prompt: string;
+  prompt_setup?: string | null;
+  prompt_requests?: string[] | null;
   modality?: RepModality;
   starter?: string | null;
   mcq?: { role?: McqRole; choices: McqChoice[] };
@@ -175,6 +179,8 @@ export interface DrillRep {
   topic: string | null;
   depth: Depth;
   prompt: string;
+  prompt_setup?: string | null;
+  prompt_requests?: string[] | null;
   modality?: RepModality;
   attempt_id?: string;
   revision?: number;

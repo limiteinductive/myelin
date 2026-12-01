@@ -1602,6 +1602,8 @@ export function createPracticeStore(userId: string, opts: { autoLoad?: boolean }
                 topic: q?.topic ?? null,
                 depth: a.depth,
                 prompt: a.prompt,
+                ...(a.prompt_setup ? { prompt_setup: a.prompt_setup } : {}),
+                ...(a.prompt_requests ? { prompt_requests: a.prompt_requests } : {}),
                 ...(a.modality ? { modality: a.modality } : {}),
                 ...(a.starter ? { starter: a.starter } : {}),
                 attempt_id: a.attempt_id,
