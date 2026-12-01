@@ -9,11 +9,14 @@
 // committing atomically ONLY after the model turn completes and passes server validation.
 import { reachesPrerequisite, resolveUnit } from "@myelin/core";
 import {
+  clipVerbatimExcerpt,
   decideAttemptTurn,
   initAttemptState,
+  isVerbatimQuote,
   maxProbesForExercise,
   type TurnCriterionObservation,
 } from "../learning/exercise-contract.js";
+export { isVerbatimQuote };
 import type { EventStore } from "../store.js";
 import type {
   AdjustRepInput,
@@ -33,25 +36,7 @@ function asOf(store: EventStore): { event_seq: number; change_seq: number } {
   };
 }
 
-/** Verifies that `quote` appears verbatim (or with normalized whitespace) inside `sourceText`. */
-export function isVerbatimQuote(quote: string, sourceText: string): boolean {
-  const q = quote.trim();
-  if (!q || !sourceText) return false;
-  if (sourceText.includes(q)) return true;
-  const normQ = q.replace(/\s+/g, " ");
-  const normSrc = sourceText.replace(/\s+/g, " ");
-  return normSrc.includes(normQ);
-}
-
 /** 1. `record_turn_assessment` — stages criterion observations, computes the server-owned turn directive, and returns it to the coach. */
-function clipVerbatimExcerpt(text: string, maxLen = 240): string {
-  const trimmed = text.trim();
-  if (trimmed.length <= maxLen) return trimmed;
-  const slice = trimmed.slice(0, maxLen);
-  const lastSpace = slice.lastIndexOf(" ");
-  return (lastSpace >= 40 ? slice.slice(0, lastSpace) : slice).trimEnd();
-}
-
 export function handleRecordTurnAssessment(
   ctx: ToolDispatchContext,
   input: RecordTurnAssessmentInput,

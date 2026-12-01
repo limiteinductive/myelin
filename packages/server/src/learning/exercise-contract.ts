@@ -1241,3 +1241,247 @@ export function buildCanonicalTurnPacket(args: {
   const fullPrompt = [stablePrefix, recentBlock, turnDelta].filter(Boolean).join("\n\n");
   return { stablePrefix, turnDelta, fullPrompt };
 }
+
+/** Verifies that `quote` appears verbatim (or with normalized whitespace) inside `sourceText`. */
+export function isVerbatimQuote(quote: string, sourceText: string): boolean {
+  const q = quote.trim();
+  if (!q || !sourceText) return false;
+  if (sourceText.includes(q)) return true;
+  const normQ = q.replace(/\s+/g, " ");
+  const normSrc = sourceText.replace(/\s+/g, " ");
+  return normSrc.includes(normQ);
+}
+
+/** Clips a verified verbatim excerpt cleanly at a word boundary without rejecting longer quotes. */
+export function clipVerbatimExcerpt(text: string, maxLen = 240): string {
+  const trimmed = text.trim();
+  if (trimmed.length <= maxLen) return trimmed;
+  const slice = trimmed.slice(0, maxLen);
+  const lastSpace = slice.lastIndexOf(" ");
+  return (lastSpace >= 40 ? slice.slice(0, lastSpace) : slice).trimEnd();
+}
+
+export interface ValidatedSinglePassAnnotation {
+  quote: string;
+  note: string;
+  kind: "slip" | "question" | "move";
+}
+
+export interface SinglePassCoachDraftInput {
+  mode: "CHECK" | "CLARIFY" | "HINT";
+  exercise: ExerciseV2;
+  prevState: AttemptState;
+  turnId: string;
+  learnerText: string;
+  payload: Record<string, unknown> | null | undefined;
+  latencyMs?: number | null | undefined;
+  clientHints?: number | undefined;
+}
+
+export type SinglePassValidationResult =
+  | {
+      ok: false;
+      reason: string;
+    }
+  | {
+      ok: true;
+      decision: ServerTurnDecision;
+      annotations: ValidatedSinglePassAnnotation[];
+      draftMessage: string;
+      draftAligned: boolean;
+      mismatchReasons: string[];
+      droppedQuotes: number;
+      droppedAnnotations: number;
+    };
+
+const VALID_SPEECH_ACTS = new Set<LearnerSpeechAct>(["attempt", "clarification_question", "give_up"]);
+const VALID_SUPPORT_LEVELS = new Set<CriterionSupport>(["none", "nudge", "step", "solution"]);
+const VALID_QUALITIES = new Set<"fluent" | "solid" | "hesitant">(["fluent", "solid", "hesitant"]);
+const VALID_JUDGMENTS = new Set<"met" | "contradicted" | "open">(["met", "contradicted", "open"]);
+const VALID_ANNOTATION_KINDS = new Set<"slip" | "question" | "move">(["slip", "question", "move"]);
+
+/**
+ * Pure server-side validator for single-pass coach turns:
+ * 1. Validates criterion IDs, observations, verbatim quotes, and optional annotations.
+ * 2. Computes the authoritative server-owned `ServerTurnDecision` via `decideAttemptTurn`.
+ * 3. Checks whether the model's buffered draft `message` aligns with the authoritative directive
+ *    so aligned turns ship in 1 pass and disagreements trigger 1 bounded warm-session rewrite.
+ */
+export function validateSinglePassCoachDraft(input: SinglePassCoachDraftInput): SinglePassValidationResult {
+  const payload = input.payload;
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
+    return { ok: false, reason: "invalid_payload" };
+  }
+
+  let speechAct: LearnerSpeechAct | undefined;
+  if (payload.speech_act !== undefined && payload.speech_act !== null && payload.speech_act !== "") {
+    if (typeof payload.speech_act !== "string" || !VALID_SPEECH_ACTS.has(payload.speech_act as LearnerSpeechAct)) {
+      return { ok: false, reason: "invalid_speech_act" };
+    }
+    speechAct = payload.speech_act as LearnerSpeechAct;
+  }
+
+  let helpGiven: CriterionSupport | undefined;
+  if (payload.help_given !== undefined && payload.help_given !== null && payload.help_given !== "") {
+    if (typeof payload.help_given !== "string" || !VALID_SUPPORT_LEVELS.has(payload.help_given as CriterionSupport)) {
+      return { ok: false, reason: "invalid_help_given" };
+    }
+    helpGiven = payload.help_given as CriterionSupport;
+  }
+
+  let quality: "fluent" | "solid" | "hesitant" | null = null;
+  if (payload.quality !== undefined && payload.quality !== null && payload.quality !== "") {
+    if (typeof payload.quality !== "string" || !VALID_QUALITIES.has(payload.quality as "fluent" | "solid" | "hesitant")) {
+      return { ok: false, reason: "invalid_quality" };
+    }
+    quality = payload.quality as "fluent" | "solid" | "hesitant";
+  }
+
+  const ambiguousRequest =
+    typeof payload.ambiguous_request === "string" && payload.ambiguous_request.trim().length > 0
+      ? payload.ambiguous_request.trim().slice(0, 600)
+      : undefined;
+
+  const validCritIds = new Set(input.exercise.required.map((c) => c.id));
+  const observations: TurnCriterionObservation[] = [];
+  let droppedQuotes = 0;
+
+  if (payload.observations !== undefined && payload.observations !== null) {
+    if (!Array.isArray(payload.observations)) {
+      return { ok: false, reason: "invalid_observations_type" };
+    }
+    for (const rawObs of payload.observations) {
+      if (!rawObs || typeof rawObs !== "object" || Array.isArray(rawObs)) {
+        return { ok: false, reason: "invalid_observation_entry" };
+      }
+      const o = rawObs as Record<string, unknown>;
+      const cid = typeof o.criterion_id === "string" ? o.criterion_id.trim() : "";
+      if (!cid || !validCritIds.has(cid)) {
+        return { ok: false, reason: `unknown_criterion_id:${cid || "empty"}` };
+      }
+      const judgment = typeof o.judgment === "string" ? o.judgment.trim() : "";
+      if (!VALID_JUDGMENTS.has(judgment as "met" | "contradicted" | "open")) {
+        return { ok: false, reason: `invalid_judgment:${judgment || "empty"}` };
+      }
+      let verifiedQuote: string | undefined;
+      if (typeof o.quote === "string" && o.quote.trim().length > 0) {
+        if (!input.learnerText || isVerbatimQuote(o.quote, input.learnerText)) {
+          verifiedQuote = clipVerbatimExcerpt(o.quote, 240);
+        } else {
+          droppedQuotes++;
+        }
+      }
+      const observationText =
+        typeof o.observation === "string" && o.observation.trim().length > 0
+          ? o.observation.trim().slice(0, 240)
+          : undefined;
+      observations.push({
+        criterion_id: cid,
+        judgment: judgment as "met" | "contradicted" | "open",
+        ...(verifiedQuote ? { quote: verifiedQuote } : {}),
+        ...(observationText ? { observation: observationText } : {}),
+        ...(o.equivalent_proof === true ? { equivalent_proof: true } : {}),
+      });
+    }
+  }
+
+  if (
+    input.mode === "CHECK" &&
+    observations.length === 0 &&
+    !ambiguousRequest &&
+    speechAct !== "clarification_question" &&
+    speechAct !== "give_up"
+  ) {
+    return { ok: false, reason: "missing_check_observations" };
+  }
+
+  const annotations: ValidatedSinglePassAnnotation[] = [];
+  let droppedAnnotations = 0;
+  if (Array.isArray(payload.annotations)) {
+    for (const rawAnn of payload.annotations) {
+      if (!rawAnn || typeof rawAnn !== "object" || Array.isArray(rawAnn)) continue;
+      const a = rawAnn as Record<string, unknown>;
+      const quote = typeof a.quote === "string" ? a.quote.trim() : "";
+      const note = typeof a.note === "string" ? a.note.trim() : "";
+      const kind = typeof a.kind === "string" ? a.kind.trim() : "";
+      if (!quote || !note || !VALID_ANNOTATION_KINDS.has(kind as "slip" | "question" | "move")) continue;
+      if (input.learnerText && !isVerbatimQuote(quote, input.learnerText)) {
+        droppedAnnotations++;
+        continue;
+      }
+      annotations.push({
+        quote: clipVerbatimExcerpt(quote, 240),
+        note: note.slice(0, 220),
+        kind: kind as "slip" | "question" | "move",
+      });
+      if (annotations.length >= 2) break;
+    }
+  }
+
+  const decision = decideAttemptTurn({
+    mode: input.mode,
+    exercise: input.exercise,
+    prevState: input.prevState,
+    turnId: input.turnId,
+    learnerText: input.learnerText,
+    speechAct,
+    observations,
+    ambiguousRequest,
+    helpGiven,
+    quality,
+    latencyMs: input.latencyMs,
+    clientHints: input.clientHints,
+  });
+
+  const draftMessage = typeof payload.message === "string" ? payload.message.trim() : "";
+  const mismatchReasons: string[] = [];
+
+  if (!draftMessage) {
+    mismatchReasons.push("empty_message");
+  } else if (draftMessage.startsWith("{") && draftMessage.endsWith("}")) {
+    mismatchReasons.push("json_wrapped_message");
+  }
+
+  const proposedDirective =
+    typeof payload.proposed_directive === "string" ? payload.proposed_directive.trim() : "";
+  const actualDirective = decision.directive.kind;
+  if (input.mode === "CHECK") {
+    if (proposedDirective !== actualDirective) {
+      mismatchReasons.push(
+        `directive_mismatch:proposed=${proposedDirective || "none"},actual=${actualDirective}`,
+      );
+    }
+  } else if (proposedDirective && proposedDirective !== actualDirective) {
+    mismatchReasons.push(`directive_mismatch:proposed=${proposedDirective},actual=${actualDirective}`);
+  }
+
+  if (decision.directive.kind === "ask_one" || decision.directive.kind === "teach_then_close") {
+    const proposedTarget =
+      typeof payload.target_criterion_id === "string" ? payload.target_criterion_id.trim() : "";
+    if (proposedTarget && proposedTarget !== decision.directive.criterionId) {
+      mismatchReasons.push(
+        `target_mismatch:proposed=${proposedTarget},actual=${decision.directive.criterionId}`,
+      );
+    } else if (!proposedTarget && input.exercise.required.length > 1) {
+      mismatchReasons.push(`missing_target_criterion_id:actual=${decision.directive.criterionId}`);
+    }
+  }
+
+  if (decision.directive.kind === "confirm" && draftMessage) {
+    const strippedEnd = draftMessage.replace(/[\s"'`*_)\]]+$/, "");
+    if (strippedEnd.endsWith("?")) {
+      mismatchReasons.push("confirm_ends_with_question");
+    }
+  }
+
+  return {
+    ok: true,
+    decision,
+    annotations,
+    draftMessage,
+    draftAligned: mismatchReasons.length === 0,
+    mismatchReasons,
+    droppedQuotes,
+    droppedAnnotations,
+  };
+}

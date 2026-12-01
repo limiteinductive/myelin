@@ -55,6 +55,7 @@ export interface PerfRecord {
   tool_calls?: number | undefined;
   tool_names?: string[] | undefined;
   step_types?: string[] | undefined;
+  single_pass?: "hit" | "rewrite" | "tool_fallback" | undefined;
   error?: string | undefined;
 }
 
@@ -104,6 +105,7 @@ export function formatPerfLine(rec: PerfRecord): string {
   if (rec.tool_calls && rec.tool_calls > 0) {
     parts.push(rec.tool_names?.length ? `tools=${rec.tool_calls}[${rec.tool_names.join(",")}]` : `tools=${rec.tool_calls}`);
   }
+  if (rec.single_pass) parts.push(`sp=${rec.single_pass}`);
   if (rec.aborted) parts.push(rec.aborted_at_ms !== undefined ? `aborted@${rec.aborted_at_ms}ms` : "aborted");
   if (!rec.ok && rec.error) parts.push(`err=${rec.error.slice(0, 60)}`);
   const meta = parts.length > 0 ? ` (${parts.join(" ")})` : "";

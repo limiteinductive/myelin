@@ -84,6 +84,8 @@ export interface AgyAcpAskOptions {
   deltaPrompt?: string | undefined;
   /** Optional durable turn count guard: if caller's expected prior turns differs from cached cursor, rotate cleanly and send full prompt. */
   expectedPriorTurns?: number | undefined;
+  /** Internal follow-up turn (e.g. directive-alignment rewrite): reuse warm session without advancing `acknowledgedTurns`. */
+  keepAcknowledgedTurns?: boolean | undefined;
   /** Optional durable attempt revision guard: rotates cleanly if DB revision diverged from ACP session cursor. */
   expectedRevision?: number | undefined;
   /** Optional scoped HTTP MCP servers attached at `session/new`. */
@@ -828,7 +830,9 @@ export class AgyAcpClient {
           sessionId = existing.sessionId;
           sessionReused = true;
           promptCountInSession = existing.promptsInSession + 1;
-          nextAcknowledgedTurns = existing.acknowledgedTurns + 1;
+          nextAcknowledgedTurns = opts.keepAcknowledgedTurns
+            ? existing.acknowledgedTurns
+            : existing.acknowledgedTurns + 1;
           cachedEntry = existing;
         } else {
           if (existing) {

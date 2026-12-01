@@ -24,6 +24,7 @@ import {
   renderExercisePrompt,
   Stores,
   validateExerciseV2,
+  validateSinglePassCoachDraft,
   validateUnitAtomicity,
   type AgentPrincipal,
   type ExerciseV2,
@@ -2309,5 +2310,167 @@ describe("ExerciseV2 contract & server-owned turn decision engine (Slices 1-3)",
 
     stores.close();
     reg.close();
+  });
+
+  it("validateSinglePassCoachDraft validates observations, clips long verbatim quotes, enforces server directives, and flags mismatches", () => {
+    const ex = makeLayerNormExercise("u_ln");
+    const longQuote =
+      "Every scalar x_i changes the shared mean mu and scale sigma across all feature dimensions, so by the multivariable chain rule every normalized output x_hat_j contributes indirect paths back to x_i rather than only the single direct j=i entry.";
+    expect(longQuote.length).toBeGreaterThan(240);
+
+    // 1. Happy path: aligned confirm with >240-char verbatim quote clipped cleanly + non-verbatim annotation dropped.
+    const res1 = validateSinglePassCoachDraft({
+      mode: "CHECK",
+      exercise: ex,
+      prevState: initAttemptState(ex, 0),
+      turnId: "t1",
+      learnerText: longQuote,
+      payload: {
+        speech_act: "attempt",
+        observations: [
+          { criterion_id: "dependency", judgment: "met", quote: longQuote },
+          { criterion_id: "scope", judgment: "met", quote: "every normalized output x_hat_j contributes" },
+        ],
+        proposed_directive: "confirm",
+        quality: "solid",
+        annotations: [
+          { quote: "multivariable chain rule", note: "Good anchor", kind: "move" },
+          { quote: "not actually in learner text", note: "Should be dropped", kind: "slip" },
+        ],
+        message: "Right — indirect paths through $\\mu$ and $\\sigma$ couple all $\\hat{x}_j$.",
+      },
+      latencyMs: 6000,
+      clientHints: 0,
+    });
+    expect(res1.ok).toBe(true);
+    if (!res1.ok) throw new Error("expected ok");
+    expect(res1.draftAligned).toBe(true);
+    expect(res1.decision.directive.kind).toBe("confirm");
+    expect(res1.decision.closed).toBe(true);
+    expect(res1.decision.derivedGrade).toBe("good");
+    expect(res1.annotations).toHaveLength(1);
+    expect(res1.droppedAnnotations).toBe(1);
+    const ev = res1.decision.nextState.criteria[0]!.evidence[0]!;
+    expect("quote" in ev && ev.quote.length <= 240).toBe(true);
+
+    // 2. Confirm draft ending with a dangling question mark -> flagged misaligned while keeping server decision.
+    const res2 = validateSinglePassCoachDraft({
+      mode: "CHECK",
+      exercise: ex,
+      prevState: initAttemptState(ex, 0),
+      turnId: "t2",
+      learnerText: "Changing x_i shifts mu and sigma so every x_hat_j contributes.",
+      payload: {
+        speech_act: "attempt",
+        observations: [
+          { criterion_id: "dependency", judgment: "met", quote: "shifts mu and sigma" },
+          { criterion_id: "scope", judgment: "met", quote: "every x_hat_j contributes" },
+        ],
+        proposed_directive: "confirm",
+        message: "Exact! Want to try extending this to RMSNorm?",
+      },
+    });
+    expect(res2.ok).toBe(true);
+    if (!res2.ok) throw new Error("expected ok");
+    expect(res2.decision.directive.kind).toBe("confirm");
+    expect(res2.draftAligned).toBe(false);
+    expect(res2.mismatchReasons).toContain("confirm_ends_with_question");
+
+    // 3. Multi-criterion target mismatch: dependency is met, scope is open -> server targets "scope", model targets "dependency".
+    const resTarget = validateSinglePassCoachDraft({
+      mode: "CHECK",
+      exercise: ex,
+      prevState: initAttemptState(ex, 0),
+      turnId: "t2b",
+      learnerText: "Changing x_i shifts mu and sigma.",
+      payload: {
+        speech_act: "attempt",
+        observations: [
+          { criterion_id: "dependency", judgment: "met", quote: "shifts mu and sigma" },
+          { criterion_id: "scope", judgment: "open" },
+        ],
+        proposed_directive: "ask_one",
+        target_criterion_id: "dependency",
+        message: "Which normalized outputs contribute?",
+      },
+    });
+    expect(resTarget.ok).toBe(true);
+    if (!resTarget.ok) throw new Error("expected ok");
+    expect(resTarget.decision.directive.kind).toBe("ask_one");
+    expect(resTarget.draftAligned).toBe(false);
+    expect(resTarget.mismatchReasons).toContain("target_mismatch:proposed=dependency,actual=scope");
+
+    // 4. Probe-limit disagreement: model proposes ask_one when probesIssued already hit cap (2 for rebuild) -> server decides teach_then_close and flags mismatch.
+    const exhaustedState = { ...initAttemptState(ex, 2), probesIssued: 2 };
+    const res3 = validateSinglePassCoachDraft({
+      mode: "CHECK",
+      exercise: ex,
+      prevState: exhaustedState,
+      turnId: "t3",
+      learnerText: "I think only x_hat_i contributes?",
+      payload: {
+        speech_act: "attempt",
+        observations: [{ criterion_id: "scope", judgment: "contradicted", quote: "only x_hat_i contributes" }],
+        proposed_directive: "ask_one",
+        target_criterion_id: "scope",
+        message: "Close — what about the other coordinates?",
+      },
+    });
+    expect(res3.ok).toBe(true);
+    if (!res3.ok) throw new Error("expected ok");
+    expect(res3.decision.directive.kind).toBe("teach_then_close");
+    expect(res3.decision.closed).toBe(true);
+    expect(res3.decision.derivedGrade).toBe("again");
+    expect(res3.draftAligned).toBe(false);
+    expect(res3.mismatchReasons.some((r) => r.includes("directive_mismatch:proposed=ask_one,actual=teach_then_close"))).toBe(true);
+
+    // 5. CLARIFY mode does not require observations and aligns with clarify_keep_open.
+    const res4 = validateSinglePassCoachDraft({
+      mode: "CLARIFY",
+      exercise: ex,
+      prevState: initAttemptState(ex, 0),
+      turnId: "t4",
+      learnerText: "What does x_hat denote here?",
+      payload: {
+        help_given: "none",
+        proposed_directive: "clarify_keep_open",
+        message: "$\\hat{x}_j = (x_j - \\mu)/\\sigma$ is the $j$-th normalized output.",
+      },
+    });
+    expect(res4.ok).toBe(true);
+    if (!res4.ok) throw new Error("expected ok");
+    expect(res4.draftAligned).toBe(true);
+    expect(res4.decision.directive.kind).toBe("clarify_keep_open");
+    expect(res4.decision.supportLevel).toBe("none");
+
+    // 6. Unknown criterion_id and missing CHECK observations are hard-rejected.
+    const badCrit = validateSinglePassCoachDraft({
+      mode: "CHECK",
+      exercise: ex,
+      prevState: initAttemptState(ex, 0),
+      turnId: "t5",
+      learnerText: "test",
+      payload: {
+        speech_act: "attempt",
+        observations: [{ criterion_id: "nonexistent", judgment: "met" }],
+        proposed_directive: "confirm",
+        message: "ok",
+      },
+    });
+    expect(badCrit.ok).toBe(false);
+
+    const missingObs = validateSinglePassCoachDraft({
+      mode: "CHECK",
+      exercise: ex,
+      prevState: initAttemptState(ex, 0),
+      turnId: "t6",
+      learnerText: "test",
+      payload: {
+        speech_act: "attempt",
+        proposed_directive: "confirm",
+        message: "ok",
+      },
+    });
+    expect(missingObs.ok).toBe(false);
   });
 });

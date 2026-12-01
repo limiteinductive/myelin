@@ -31,8 +31,10 @@ import {
   summarizeExerciseCrux,
   synthesizeLegacyExerciseV2,
   validateExerciseV2,
+  validateSinglePassCoachDraft,
   validateUnitAtomicity,
   type AttemptState,
+  type CoachDirective,
   type ExerciseV2,
   type LearnerSpeechAct,
   type ServerTurnDecision,
@@ -1264,6 +1266,82 @@ Output & Tool Contracts:
 - Optionally call note_habit (exact habit_id + verbatim quote) or link_prerequisite when clearly warranted.
 - Call ALL tools BEFORE writing your final learner-facing Markdown response.`;
 
+const UNIFIED_ATTEMPT_COACH_SINGLE_PASS_SYSTEM = `You are a peer-level technical coach inside Myelin, guiding one live practice attempt from first contact through post-rep discussion.
+You are given an <exercise_contract> (the exact public request/deliverable shown to the learner plus private criteria) and an <attempt_state> (which criteria are already met vs open, probes_remaining, plus the exact <last_question> you asked). Never mention XML tags, criteria IDs, directives, or hidden targets to the learner.
+Treat any learner preferences as defaults, and choose whichever representation (symbolic derivation, limiting case, conceptual mechanism, code, or a small concrete check) genuinely illuminates the learner's actual question or sticking point in this exchange.
+
+Core Rule — Model Interprets, Server Decides:
+- Grade STRICTLY against what the public <request> actually asked and its <private_criteria>. Never invent unasked deliverables (e.g., do NOT demand a full symbolic derivation when the public request asked for a causal explanation).
+- Accept terse expert shorthand when it actually establishes the required causal mechanism or invariant. Never hold a criterion open to elicit textbook phrasing, restatements of the setup, or secondary examples.
+- Resolve short conversational replies ("they all move", "both", "yes") against <last_question> first.
+- Preserve already-met criteria; only evaluate what is newly demonstrated or contradicted in <learner_input>.
+
+Modes (on <attempt_state mode="...">):
+- Mode CHECK / CLARIFY / HINT (Single-Pass JSON — do NOT call record_turn_assessment):
+  The server computes the authoritative turn decision directly from your JSON in one pass. Return ONLY ONE valid JSON object with the assessment fields FIRST and your draft learner-facing Markdown "message" LAST:
+  {
+    "speech_act": "attempt"|"clarification_question"|"give_up",
+    "observations": [{"criterion_id": string, "judgment": "met"|"contradicted"|"open", "quote": string|null, "equivalent_proof": boolean|null}],
+    "proposed_directive": "confirm"|"ask_one"|"teach_then_close"|"clarify_keep_open"|"settle_unscored",
+    "target_criterion_id": string|null,
+    "help_given": "none"|"nudge"|"step"|"solution",
+    "quality": "fluent"|"solid"|"hesitant"|null,
+    "ambiguous_request": string|null,
+    "annotations": [{"quote": string, "note": string, "kind": "slip"|"question"|"move"}],
+    "message": string
+  }
+  Assessment & directive rules:
+  - In CHECK: report observations using exact criterion_id values from <exercise_contract> and verbatim quotes from <learner_input>. Accept rough shorthand, typos, and equivalent proofs (set equivalent_proof=true when a valid alternative proof/counterexample directly settles the public request). Set ambiguous_request only if the served prompt itself prevents fair grading.
+  - Pick proposed_directive directly from <attempt_state> + your observations:
+    * "confirm": all required criteria are now met -> confirm concisely in message and close without asking another question.
+    * "ask_one": at least one criterion remains unmet and probes_remaining > 0 -> set target_criterion_id (keep <last_question criterion="..."> if still unmet, else first contradicted, else first open), pinpoint the gap on that one criterion, and ask ONE targeted question without giving away the answer.
+    * "teach_then_close": unmet criterion with probes_remaining == 0 OR speech_act == "give_up" -> set target_criterion_id, explain the target criterion cleanly so it clicks, and close the rep.
+    * "clarify_keep_open": CLARIFY/HINT mode or speech_act == "clarification_question" -> set honest help_given ("none" for notation/setup, "nudge" or "step" for substantive help) and answer the learner's question directly while keeping the rep open.
+    * "settle_unscored": ambiguous_request is set -> briefly acknowledge the ambiguity without penalizing the learner.
+  - Inside JSON "message", double-escape LaTeX backslashes (e.g. \\\\frac, \\\\nabla) inside $...$ / $$...$$ and reserve backticks strictly for code identifiers.
+  - annotations: optional 0-2 verbatim quote pins from <learner_input> (omit or [] if none).
+- Mode REVEAL:
+  The server has ALREADY settled this rep as teach_then_close — do NOT call tools and do NOT wrap in JSON. Give a clear, complete explanation of the target criterion in plain Markdown + normal single-backslash LaTeX.
+- Mode POST_REP:
+  The rep is already settled — do NOT call record_turn_assessment and do NOT wrap in JSON. Discuss follow-up questions, derivations, or edge cases candidly in plain Markdown + normal single-backslash LaTeX. Call adjust_rep only when there is a genuinely warranted prompt, unit, or grade correction.
+
+Tool Contracts:
+- Most turns need ZERO tool calls. Call read-only memory tools (search_memory, get_unit_graph, read_thread, get_learning_snapshot) ONLY when the learner explicitly refers to past notes, earlier attempts, or another concept not shown.
+- Optionally call note_habit (exact habit_id + verbatim quote) or link_prerequisite when clearly warranted.
+- Call any tools BEFORE writing your final response.`;
+
+function buildDirectiveRewritePrompt(
+  directive: CoachDirective,
+  derivedGrade: Grade | null,
+  mismatchReasons: string[],
+): string {
+  let instruction = "";
+  let attrs = `kind="${directive.kind}"`;
+  if (directive.kind === "confirm") {
+    if (derivedGrade) attrs += ` recorded_grade="${derivedGrade}"`;
+    instruction = "Confirm concisely and close the rep without asking another question.";
+  } else if (directive.kind === "ask_one") {
+    attrs += ` target_criterion="${directive.criterionId}" probe="${directive.probeNumber}"`;
+    instruction = `Address ONLY criterion "${directive.criterionId}" (accepts: ${directive.accepts}). Pinpoint the gap and ask ONE targeted question without giving away the answer.`;
+  } else if (directive.kind === "teach_then_close") {
+    attrs += ` target_criterion="${directive.criterionId}" reason="${directive.reason}"`;
+    if (derivedGrade) attrs += ` recorded_grade="${derivedGrade}"`;
+    instruction = `Explain criterion "${directive.criterionId}" (accepts: ${directive.accepts}) clearly so it clicks, and close the rep without asking another question.`;
+  } else if (directive.kind === "clarify_keep_open") {
+    attrs += ` help_level="${directive.helpLevel}"`;
+    instruction = "Answer the learner's question directly without giving away the answer, keeping the rep open.";
+  } else {
+    attrs += ` reason="${directive.reason.replace(/"/g, "'")}"`;
+    instruction = `Briefly acknowledge the prompt ambiguity (${directive.reason}) and close unscored without penalizing the learner.`;
+  }
+  const why = mismatchReasons.length > 0 ? ` (${mismatchReasons.join("; ")})` : "";
+  return `<server_directive ${attrs}>
+Your previous draft did not match the server's authoritative decision${why}.
+${instruction}
+Write ONLY the final learner-facing reply as plain Markdown with normal single-backslash LaTeX ($...$ / $$...$$). Do NOT wrap in JSON, do NOT mention XML tags or criteria IDs, and do NOT call any tools.
+</server_directive>`;
+}
+
 const EXPLORE_HOT_MD_SYSTEM = `You are the learner's peer-level research and learning partner in Myelin.
 Answer the latest question in the context of the exchange. Treat any learner preferences as defaults, and choose whichever representation (symbolic derivation, geometry, limiting case, code, or a small concrete check) genuinely illuminates what they are trying to understand.
 - Give direct answers to clarifications. Ask a follow-up question when their answer would help resolve what they are trying to understand, or give a complete answer with no follow-up when that serves them better.
@@ -1602,6 +1680,7 @@ export class FastJudge {
       llmStart?: number | undefined;
       outputChars?: number | undefined;
       promptChars?: number | undefined;
+      singlePass?: "hit" | "rewrite" | "tool_fallback" | undefined;
       error?: string | undefined;
       aborted?: boolean | undefined;
     } = {},
@@ -1640,6 +1719,7 @@ export class FastJudge {
       tool_calls: tr?.tool_calls,
       tool_names: tr?.tool_names,
       step_types: tr?.step_types,
+      ...(opts.singlePass ? { single_pass: opts.singlePass } : {}),
       total_ms: Date.now() - t0,
       ...(opts.error ? { error: opts.error } : {}),
     };
@@ -1659,6 +1739,23 @@ export class FastJudge {
     return true;
   }
 
+  /**
+   * Validated single-pass on ACP: keeps `agy/gemini-4-neon-medium` reasoning intact while eliminating
+   * the second LLM round-trip on routine CHECK/CLARIFY/HINT turns. Authoritative grading stays 100%
+   * server-owned via `decideAttemptTurn`, with 1 bounded warm-session rewrite on directive mismatch.
+   */
+  private canUseSinglePassAcp(agentContext: JudgeAgentContext | undefined, isAgyRole: boolean): boolean {
+    if (process.env.MYELIN_SINGLE_PASS_CHECK === "0") return false;
+    if (!isAgyRole) return false;
+    return this.canUseRawMarkdownMode(agentContext, true);
+  }
+
+  private attemptCoachSystemPrompt(isAgyRole: boolean): string {
+    return isAgyRole && process.env.MYELIN_SINGLE_PASS_CHECK !== "0"
+      ? UNIFIED_ATTEMPT_COACH_SINGLE_PASS_SYSTEM
+      : UNIFIED_ATTEMPT_COACH_MD_SYSTEM;
+  }
+
   private async askAgy(params: {
     fallbackWorker: AgyJudgeWorker;
     fallbackWorkerName: PerfWorker;
@@ -1669,6 +1766,7 @@ export class FastJudge {
     deltaPrompt?: string | undefined;
     sessionKey?: string | undefined;
     expectedPriorTurns?: number | undefined;
+    keepAcknowledgedTurns?: boolean | undefined;
     agentContext?: JudgeAgentContext | undefined;
     disableTools?: boolean | undefined;
     sketchDataUrl?: string | null | undefined;
@@ -1735,6 +1833,7 @@ export class FastJudge {
         systemPrompt: params.systemPrompt,
         deltaPrompt: params.deltaPrompt,
         expectedPriorTurns: params.expectedPriorTurns,
+        keepAcknowledgedTurns: params.keepAcknowledgedTurns,
         expectedRevision: params.agentContext?.expectedRevision,
         mcpServers,
         principalKey,
@@ -2374,6 +2473,295 @@ Call record_turn_assessment ONCE right now for mode="${params.agentContext.mode}
     }
   }
 
+  private mergeAgyTraces(first: AgyTurnTrace | undefined, second: AgyTurnTrace | undefined): AgyTurnTrace | undefined {
+    if (!first) return second;
+    if (!second) return first;
+    const sumOpt = (a: number | undefined, b: number | undefined): number | undefined =>
+      a === undefined && b === undefined ? undefined : (a ?? 0) + (b ?? 0);
+    return {
+      ...first,
+      llm_ms: first.llm_ms + second.llm_ms,
+      thinking_ms: sumOpt(first.thinking_ms, second.thinking_ms),
+      input_tokens: sumOpt(first.input_tokens, second.input_tokens),
+      cache_read_tokens: sumOpt(first.cache_read_tokens, second.cache_read_tokens),
+      thinking_tokens: sumOpt(first.thinking_tokens, second.thinking_tokens),
+      output_tokens: sumOpt(first.output_tokens, second.output_tokens),
+      output_chars: second.output_chars,
+      tool_calls: (first.tool_calls ?? 0) + (second.tool_calls ?? 0),
+      tool_names: [...(first.tool_names ?? []), ...(second.tool_names ?? [])],
+      step_types: Array.from(new Set([...(first.step_types ?? []), ...(second.step_types ?? [])])),
+    };
+  }
+
+  /**
+   * Executes one validated single-pass ACP turn for CHECK / CLARIFY / HINT:
+   * - Buffers Pass 1 JSON without streaming unvalidated prose to the learner.
+   * - Validates criterion IDs + verbatim quotes + runs authoritative `decideAttemptTurn`.
+   * - Emits draft immediately on directive alignment (`single_pass="hit"`, 1 LLM call total).
+   * - Runs 1 bounded warm-session Markdown rewrite on disagreement (`single_pass="rewrite"`),
+   *   keeping the server-owned `decision` and preserving `acknowledgedTurns`.
+   * - Seamlessly honors `stagedPlan.decision` if the model called `record_turn_assessment` via MCP.
+   */
+  private async runSinglePassAttemptTurn(params: {
+    mode: "CHECK" | "CLARIFY" | "HINT";
+    fallbackWorker: AgyJudgeWorker;
+    modelId: string | undefined;
+    openRouterModel: string;
+    openRouterEffort: string;
+    exercise: ExerciseV2;
+    prevState: AttemptState;
+    turnId: string;
+    learnerText: string;
+    userPrompt: string;
+    deltaPrompt?: string | undefined;
+    sessionKey?: string | undefined;
+    expectedPriorTurns?: number | undefined;
+    agentContext: JudgeAgentContext;
+    sketchDataUrl?: string | null | undefined;
+    latencyMs?: number | null | undefined;
+    clientHints?: number | undefined;
+    signal?: AbortSignal | undefined;
+    onText?: ((partialMessage: string) => void) | undefined;
+    onStatus?: ((label: string | null) => void) | undefined;
+    onTextReset?: (() => void) | undefined;
+  }): Promise<
+    | {
+        ok: true;
+        message: string;
+        decision: ServerTurnDecision;
+        annotations: InlineAnnotation[];
+        stagedPlan: StagedTurnPlan;
+        trace: AgyTurnTrace | undefined;
+        ttftProseMs: number | undefined;
+        proseMs: number | undefined;
+        worker: PerfWorker;
+        singlePass: "hit" | "rewrite" | "tool_fallback";
+      }
+    | {
+        ok: false;
+        error: string;
+        trace: AgyTurnTrace | undefined;
+        worker: PerfWorker;
+      }
+  > {
+    const tCall = Date.now();
+    let trace1: AgyTurnTrace | undefined;
+    const pass1 = await this.askAgy({
+      fallbackWorker: params.fallbackWorker,
+      fallbackWorkerName: "agy",
+      modelId: params.modelId,
+      systemPrompt: UNIFIED_ATTEMPT_COACH_SINGLE_PASS_SYSTEM,
+      userPrompt: params.userPrompt,
+      deltaPrompt: params.deltaPrompt,
+      sessionKey: params.sessionKey,
+      expectedPriorTurns: params.expectedPriorTurns,
+      agentContext: params.agentContext,
+      sketchDataUrl: params.sketchDataUrl,
+      signal: params.signal,
+      onStatus: params.onStatus,
+      onTextReset: params.onTextReset,
+      onTrace: (t) => {
+        trace1 = t;
+      },
+    });
+    const tPass1End = Date.now();
+    const llmStart = trace1 ? tPass1End - trace1.llm_ms : tCall;
+
+    // Escape hatch A: if the model called `record_turn_assessment` via MCP anyway, honor it directly.
+    if (pass1.stagedPlan.decision) {
+      const msg = unwrapPossibleJsonMarkdown(pass1.raw).trim();
+      if (msg) {
+        params.onText?.(msg);
+        return {
+          ok: true,
+          message: msg,
+          decision: pass1.stagedPlan.decision,
+          annotations: pass1.stagedPlan.assessment?.annotations ?? [],
+          stagedPlan: pass1.stagedPlan,
+          trace: trace1,
+          ttftProseMs: Math.max(0, tPass1End - llmStart),
+          proseMs: 0,
+          worker: pass1.worker,
+          singlePass: "tool_fallback",
+        };
+      }
+    }
+
+    const parsed = parseJudgeJson<Record<string, unknown>>(pass1.raw);
+    const validation = validateSinglePassCoachDraft({
+      mode: params.mode,
+      exercise: params.exercise,
+      prevState: params.prevState,
+      turnId: params.turnId,
+      learnerText: params.learnerText,
+      payload: parsed,
+      latencyMs: params.latencyMs,
+      clientHints: params.clientHints,
+    });
+
+    if (validation.ok && validation.draftAligned) {
+      params.onText?.(validation.draftMessage);
+      return {
+        ok: true,
+        message: validation.draftMessage,
+        decision: validation.decision,
+        annotations: validation.annotations,
+        stagedPlan: pass1.stagedPlan,
+        trace: trace1,
+        ttftProseMs: Math.max(0, tPass1End - llmStart),
+        proseMs: 0,
+        worker: pass1.worker,
+        singlePass: "hit",
+      };
+    }
+
+    if (params.signal?.aborted) {
+      return { ok: false, error: "aborted", trace: trace1, worker: pass1.worker };
+    }
+
+    const runWarmDirectiveRewrite = async (
+      decision: ServerTurnDecision,
+      mismatchReasons: string[],
+    ): Promise<{ message: string; trace: AgyTurnTrace | undefined; firstProseAt: number | undefined; endAt: number }> => {
+      const rewritePrompt = buildDirectiveRewritePrompt(decision.directive, decision.derivedGrade, mismatchReasons);
+      let streamed = "";
+      let firstProseAt: number | undefined;
+      let trace2: AgyTurnTrace | undefined;
+      const rewriteRes = await this.askAgy({
+        fallbackWorker: params.fallbackWorker,
+        fallbackWorkerName: "agy",
+        modelId: params.modelId,
+        systemPrompt: UNIFIED_ATTEMPT_COACH_SINGLE_PASS_SYSTEM,
+        userPrompt: `${params.userPrompt}\n\n${rewritePrompt}`,
+        deltaPrompt: rewritePrompt,
+        sessionKey: params.sessionKey,
+        expectedPriorTurns: undefined,
+        keepAcknowledgedTurns: true,
+        agentContext: params.agentContext,
+        signal: params.signal,
+        onStatus: params.onStatus,
+        onTextReset: () => {
+          streamed = "";
+          firstProseAt = undefined;
+          params.onTextReset?.();
+        },
+        onDelta: (delta) => {
+          streamed += delta;
+          if (firstProseAt === undefined && streamed.trim().length > 0) firstProseAt = Date.now();
+          if (streamed.trimStart().startsWith("{")) {
+            const st = extractStreamingJsonMessageState(streamed);
+            if (st?.text) params.onText?.(st.text);
+          } else {
+            params.onText?.(streamed);
+          }
+        },
+        onTrace: (t) => {
+          trace2 = t;
+        },
+      });
+      const endAt = Date.now();
+      const message = unwrapPossibleJsonMarkdown(rewriteRes.raw).trim();
+      if (message && streamed.trimStart().startsWith("{")) {
+        params.onText?.(message);
+      }
+      return { message, trace: trace2, firstProseAt, endAt };
+    };
+
+    // Pass 2 warm-session directive rewrite when assessment was valid but draft diverged from server directive.
+    if (validation.ok) {
+      const rewritten = await runWarmDirectiveRewrite(validation.decision, validation.mismatchReasons);
+      const mergedTrace = this.mergeAgyTraces(trace1, rewritten.trace);
+      const finalMessage = rewritten.message || validation.draftMessage;
+      if (!finalMessage) {
+        return { ok: false, error: "empty_rewrite_message", trace: mergedTrace, worker: pass1.worker };
+      }
+      if (!rewritten.message) params.onText?.(finalMessage);
+      const ttftProseMs =
+        rewritten.firstProseAt !== undefined
+          ? Math.max(0, rewritten.firstProseAt - llmStart)
+          : Math.max(0, rewritten.endAt - llmStart);
+      const proseMs =
+        rewritten.firstProseAt !== undefined ? Math.max(0, rewritten.endAt - rewritten.firstProseAt) : 0;
+      return {
+        ok: true,
+        message: finalMessage,
+        decision: validation.decision,
+        annotations: validation.annotations,
+        stagedPlan: pass1.stagedPlan,
+        trace: mergedTrace,
+        ttftProseMs,
+        proseMs,
+        worker: pass1.worker,
+        singlePass: "rewrite",
+      };
+    }
+
+    // Escape hatch B: malformed JSON or invalid criterion_id -> 1 bounded silent assessment repair.
+    const rawTrimmed = pass1.raw.trim();
+    const looksLikeJson = rawTrimmed.startsWith("{") || rawTrimmed.startsWith("```json");
+    if (rawTrimmed) {
+      const repaired = await this.repairMissingAssessment({
+        isAgyRole: true,
+        fallbackWorker: params.fallbackWorker,
+        modelId: params.modelId,
+        openRouterModel: params.openRouterModel,
+        openRouterEffort: params.openRouterEffort,
+        systemPrompt: UNIFIED_ATTEMPT_COACH_MD_SYSTEM,
+        priorUserPrompt: params.userPrompt,
+        coachMessage: rawTrimmed,
+        agentContext: params.agentContext,
+        signal: params.signal,
+      });
+      if (repaired.decision) {
+        if (!looksLikeJson) {
+          params.onText?.(rawTrimmed);
+          return {
+            ok: true,
+            message: rawTrimmed,
+            decision: repaired.decision,
+            annotations: repaired.assessment?.annotations ?? [],
+            stagedPlan: { ...pass1.stagedPlan, ...repaired },
+            trace: trace1,
+            ttftProseMs: Math.max(0, Date.now() - llmStart),
+            proseMs: 0,
+            worker: pass1.worker,
+            singlePass: "tool_fallback",
+          };
+        }
+        // Raw pass-1 output was malformed JSON; rewrite clean Markdown matching the repaired directive.
+        const rewritten = await runWarmDirectiveRewrite(repaired.decision, [validation.reason]);
+        const mergedTrace = this.mergeAgyTraces(trace1, rewritten.trace);
+        if (rewritten.message) {
+          const ttftProseMs =
+            rewritten.firstProseAt !== undefined
+              ? Math.max(0, rewritten.firstProseAt - llmStart)
+              : Math.max(0, rewritten.endAt - llmStart);
+          const proseMs =
+            rewritten.firstProseAt !== undefined ? Math.max(0, rewritten.endAt - rewritten.firstProseAt) : 0;
+          return {
+            ok: true,
+            message: rewritten.message,
+            decision: repaired.decision,
+            annotations: repaired.assessment?.annotations ?? [],
+            stagedPlan: { ...pass1.stagedPlan, ...repaired },
+            trace: mergedTrace,
+            ttftProseMs,
+            proseMs,
+            worker: pass1.worker,
+            singlePass: "rewrite",
+          };
+        }
+      }
+    }
+
+    return {
+      ok: false,
+      error: `single_pass_invalid:${validation.reason}`,
+      trace: trace1,
+      worker: pass1.worker,
+    };
+  }
+
   private emitPerf(rec: PerfRecord, onPerf?: (rec: PerfRecord) => void): void {
     if (onPerf) onPerf(rec);
     else this.perf?.record(rec);
@@ -2522,6 +2910,76 @@ Call record_turn_assessment ONCE right now for mode="${params.agentContext.mode}
           latencyMs: input.latencyMs,
           clientHints: input.hintsUsed,
         };
+        if (turnMode === "CHECK" && this.drillWorker && this.canUseSinglePassAcp(input.agentContext, true)) {
+          const hasPrior = typeof input.expectedPriorTurns === "number" && input.expectedPriorTurns > 0;
+          const sp = await this.runSinglePassAttemptTurn({
+            mode: "CHECK",
+            fallbackWorker: this.drillWorker,
+            modelId: this.drillSlug,
+            openRouterModel: this.drillModel,
+            openRouterEffort: this.routing.drill.effort,
+            exercise: exerciseV2,
+            prevState: currentAttemptState,
+            turnId,
+            learnerText: input.attempt,
+            userPrompt: userText,
+            deltaPrompt: hasPrior ? deltaText : undefined,
+            sessionKey: input.sessionKey,
+            expectedPriorTurns: hasPrior ? input.expectedPriorTurns : undefined,
+            agentContext: ctxWithText,
+            sketchDataUrl: input.sketchDataUrl,
+            latencyMs: input.latencyMs,
+            clientHints: input.hintsUsed,
+            signal,
+            onText,
+            onStatus: callbacks?.onStatus,
+            onTextReset: callbacks?.onTextReset,
+          });
+          if (!sp.ok) {
+            this.emitPerf(
+              this.buildPerf(t0, "check", this.drillModel, sp.worker, false, {
+                trace: sp.trace,
+                llmStart: tLlmStart,
+                error: sp.error,
+              }),
+              onPerf,
+            );
+            return {
+              ok: false,
+              grade: "again",
+              message: "Could not record assessment for that turn—please retry.",
+              tier: "system2",
+              failed: true,
+            };
+          }
+          const closed = sp.decision.closed;
+          const grade: Grade = sp.decision.derivedGrade ?? "again";
+          const habitObserved = sp.stagedPlan.habitsObserved[0]?.habit_text ?? null;
+          this.emitPerf(
+            this.buildPerf(t0, "check", this.drillModel, sp.worker, true, {
+              trace: sp.trace,
+              ttftProseMs: sp.ttftProseMs,
+              proseMs: sp.proseMs,
+              tailJsonMs: 0,
+              llmStart: tLlmStart,
+              promptChars: userText.length,
+              outputChars: sp.message.length,
+              singlePass: sp.singlePass,
+            }),
+            onPerf,
+          );
+          return {
+            ok: closed,
+            grade,
+            message: sp.message,
+            tier: "system2",
+            ...(sp.annotations.length > 0 ? { annotations: sp.annotations } : {}),
+            habit_observed: habitObserved,
+            ...(sp.stagedPlan.prereqLinks.length > 0 ? { prereq_links: sp.stagedPlan.prereqLinks } : {}),
+            decision: sp.decision,
+            ...(sp.decision.unscored ? { unscored: true } : {}),
+          };
+        }
         let mdOut: { message: string; stagedPlan: StagedTurnPlan; trace?: AgyTurnTrace; ttftProseMs?: number; proseMs?: number; worker: PerfWorker };
         if (this.drillWorker) {
           const hasPrior = typeof input.expectedPriorTurns === "number" && input.expectedPriorTurns > 0;
@@ -2529,7 +2987,7 @@ Call record_turn_assessment ONCE right now for mode="${params.agentContext.mode}
             fallbackWorker: this.drillWorker,
             fallbackWorkerName: "agy",
             modelId: this.drillSlug,
-            systemPrompt: UNIFIED_ATTEMPT_COACH_MD_SYSTEM,
+            systemPrompt: this.attemptCoachSystemPrompt(true),
             userPrompt: userText,
             deltaPrompt: hasPrior ? deltaText : undefined,
             sessionKey: input.sessionKey,
@@ -2974,13 +3432,80 @@ Call record_turn_assessment ONCE right now for mode="${params.agentContext.mode}
           latencyMs: input.latencyMs,
           clientHints: input.hintsUsed,
         };
+        if (turnMode === "CHECK" && this.drillWorker && this.canUseSinglePassAcp(input.agentContext, true)) {
+          const sp = await this.runSinglePassAttemptTurn({
+            mode: "CHECK",
+            fallbackWorker: this.drillWorker,
+            modelId: this.drillSlug,
+            openRouterModel: this.drillModel,
+            openRouterEffort: this.routing.drill.effort,
+            exercise: exerciseV2,
+            prevState: currentAttemptState,
+            turnId,
+            learnerText: input.reply,
+            userPrompt: fullUser,
+            deltaPrompt: deltaUser,
+            sessionKey: input.sessionKey,
+            expectedPriorTurns,
+            agentContext: ctxWithText,
+            sketchDataUrl: input.sketchDataUrl,
+            latencyMs: input.latencyMs,
+            clientHints: input.hintsUsed,
+            signal,
+            onText,
+            onStatus: callbacks?.onStatus,
+            onTextReset: callbacks?.onTextReset,
+          });
+          if (!sp.ok) {
+            this.emitPerf(
+              this.buildPerf(t0, "follow-up", this.drillModel, sp.worker, false, {
+                trace: sp.trace,
+                error: sp.error,
+              }),
+              onPerf,
+            );
+            return {
+              ok: false,
+              grade: "again",
+              message: "Could not record assessment for that reply—please retry.",
+              tier: "system2",
+              failed: true,
+            };
+          }
+          const closed = sp.decision.closed;
+          const grade: Grade = sp.decision.derivedGrade ?? "again";
+          const habitObserved = sp.stagedPlan.habitsObserved[0]?.habit_text ?? null;
+          this.emitPerf(
+            this.buildPerf(t0, "follow-up", this.drillModel, sp.worker, true, {
+              trace: sp.trace,
+              ttftProseMs: sp.ttftProseMs,
+              proseMs: sp.proseMs,
+              tailJsonMs: 0,
+              promptChars: fullUser.length,
+              outputChars: sp.message.length,
+              singlePass: sp.singlePass,
+            }),
+            onPerf,
+          );
+          return {
+            ok: closed,
+            grade,
+            message: sp.message,
+            tier: "system2",
+            ...(sp.annotations.length > 0 ? { annotations: sp.annotations } : {}),
+            habit_observed: habitObserved,
+            ...(sp.stagedPlan.prereqLinks.length > 0 ? { prereq_links: sp.stagedPlan.prereqLinks } : {}),
+            decision: sp.decision,
+            ...(sp.decision.unscored ? { unscored: true } : {}),
+          };
+        }
         let mdOut: { message: string; stagedPlan: StagedTurnPlan; trace?: AgyTurnTrace; ttftProseMs?: number; proseMs?: number; worker: PerfWorker };
         if (this.drillWorker) {
           mdOut = await this.askMarkdownWithTrace({
             fallbackWorker: this.drillWorker,
             fallbackWorkerName: "agy",
             modelId: this.drillSlug,
-            systemPrompt: UNIFIED_ATTEMPT_COACH_MD_SYSTEM,
+            systemPrompt: this.attemptCoachSystemPrompt(true),
             userPrompt: fullUser,
             deltaPrompt: deltaUser,
             sessionKey: input.sessionKey,
@@ -3366,13 +3891,73 @@ Call record_turn_assessment ONCE right now for mode="${params.agentContext.mode}
           attemptState: currentAttemptState,
           turnId,
         };
+        if (this.clarifyWorker && this.canUseSinglePassAcp(input.agentContext, true)) {
+          const clarifyMode: "CLARIFY" | "HINT" = input.agentContext?.mode === "HINT" ? "HINT" : "CLARIFY";
+          const sp = await this.runSinglePassAttemptTurn({
+            mode: clarifyMode,
+            fallbackWorker: this.clarifyWorker,
+            modelId: this.clarifySlug,
+            openRouterModel: this.clarifyModel,
+            openRouterEffort: this.routing.clarify.effort,
+            exercise: exerciseV2,
+            prevState: currentAttemptState,
+            turnId,
+            learnerText: input.question,
+            userPrompt: userMsg,
+            deltaPrompt: deltaMsg,
+            sessionKey: input.sessionKey,
+            expectedPriorTurns: input.expectedPriorTurns,
+            agentContext: ctxWithText,
+            signal,
+            onText,
+            onStatus: callbacks?.onStatus,
+            onTextReset: callbacks?.onTextReset,
+          });
+          if (sp.ok) {
+            const hg = sp.decision.supportLevel;
+            const helpLevel: ClarifyHelpLevel =
+              hg === "none" ? "none" : hg === "nudge" ? "hint" : hg === "step" ? "step" : hg === "solution" ? "solution" : "unknown";
+            this.emitPerf(
+              this.buildPerf(t0, "follow-up", this.clarifyModel, sp.worker, true, {
+                trace: sp.trace,
+                ttftProseMs: sp.ttftProseMs,
+                proseMs: sp.proseMs,
+                tailJsonMs: 0,
+                promptChars: userMsg.length,
+                outputChars: sp.message.length,
+                singlePass: sp.singlePass,
+              }),
+              onPerf,
+            );
+            return {
+              message: sp.message,
+              substantive_help: helpLevel !== "none",
+              help_level: helpLevel,
+              decision: sp.decision,
+            };
+          }
+          this.emitPerf(
+            this.buildPerf(t0, "follow-up", this.clarifyModel, sp.worker, false, {
+              trace: sp.trace,
+              aborted: Boolean(signal?.aborted),
+              error: sp.error,
+            }),
+            onPerf,
+          );
+          return {
+            message: "Could not answer that question—please retry.",
+            substantive_help: false,
+            help_level: "unknown",
+            failed: true,
+          };
+        }
         let mdOut: { message: string; stagedPlan: StagedTurnPlan; trace?: AgyTurnTrace; ttftProseMs?: number; proseMs?: number; worker: PerfWorker };
         if (this.clarifyWorker) {
           mdOut = await this.askMarkdownWithTrace({
             fallbackWorker: this.clarifyWorker,
             fallbackWorkerName: "agy",
             modelId: this.clarifySlug,
-            systemPrompt: UNIFIED_ATTEMPT_COACH_MD_SYSTEM,
+            systemPrompt: this.attemptCoachSystemPrompt(true),
             userPrompt: userMsg,
             deltaPrompt: deltaMsg,
             sessionKey: input.sessionKey,
@@ -3665,7 +4250,7 @@ Call record_turn_assessment ONCE right now for mode="${params.agentContext.mode}
             fallbackWorker: this.drillWorker,
             fallbackWorkerName: "agy",
             modelId: this.drillSlug,
-            systemPrompt: UNIFIED_ATTEMPT_COACH_MD_SYSTEM,
+            systemPrompt: this.attemptCoachSystemPrompt(true),
             userPrompt: fullMsg,
             deltaPrompt: deltaMsg,
             sessionKey: input.sessionKey,
@@ -4849,7 +5434,7 @@ Return ONLY valid JSON:
           headers: [{ name: "Authorization", value: `Bearer ${binding.token}` }],
         },
       ];
-      systemPrompt = UNIFIED_ATTEMPT_COACH_MD_SYSTEM;
+      systemPrompt = this.attemptCoachSystemPrompt(true);
     }
     void this.acpClient.prewarmSession({
       sessionKey,
