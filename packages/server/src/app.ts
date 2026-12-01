@@ -34,10 +34,12 @@ import {
   normalizeAttemptState,
   parseStoredExerciseV2,
   renderExercisePrompt,
+  sanitizeExploreCheckResults,
   summarizeExerciseCrux,
   synthesizeLegacyExerciseV2,
   type AttemptState,
   type ExerciseV2,
+  type ExploreCheckResult,
   type ServerTurnDecision,
 } from "./learning/exercise-contract.js";
 import { MyelinToolRegistry } from "./agent/registry.js";
@@ -2519,6 +2521,7 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
       origin_prompt?: string;
       prior_post_turns?: { user: string; coach: string; question?: string; added?: { unit_id: string; text: string; kind: string; observe_only: boolean }[] }[];
       rep_context?: { attempt_id?: string | null; unit_id?: string; depth?: Depth; prompt?: string; probe_id?: string | null; grade?: Grade } | null;
+      check_results?: ExploreCheckResult[];
     } | null;
     const initial = (body?.initial ?? "").trim();
     const sketch = typeof body?.sketch_data_url === "string" && body.sketch_data_url.startsWith("data:image/") ? body.sketch_data_url : null;
@@ -2527,6 +2530,7 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
     const turns = Array.isArray(body?.turns)
       ? body.turns.filter((t): t is { role: "user" | "assistant"; text: string } => (t?.role === "user" || t?.role === "assistant") && typeof t?.text === "string").slice(-20)
       : [];
+    const checkResults = sanitizeExploreCheckResults(body?.check_results);
 
     // Auto-route opening paper/file/chapter/walkthrough requests straight into a saved Briefing.
     if (turns.length === 0 && !body?.reply?.trim() && !sketch && shouldAutoBrief(initial)) {
@@ -2657,6 +2661,7 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
             learnerMemory: learnerMemoryOf(store),
             activeHabitItems: activeHabits(state).map((h) => ({ id: h.id, text: h.text })),
             recentTurns: postRecentTurns,
+            ...(checkResults.length > 0 ? { checkResults } : {}),
           },
           onText,
           onPerf,
@@ -2679,6 +2684,7 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
             reply: body?.reply?.trim() || undefined,
             activeHabits: activeHabits(state).map((h) => h.text),
             learnerMemory: learnerMemoryOf(store),
+            ...(checkResults.length > 0 ? { checkResults } : {}),
             ...(repUnit
               ? {
                   repContext: {
@@ -2808,6 +2814,8 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
               user: userText,
               coach: res.message,
               ...(res.question ? { question: res.question } : {}),
+              ...(res.check ? { check: res.check } : {}),
+              ...(res.branches && res.branches.length > 0 ? { branches: res.branches } : {}),
               ...(fixPreview ? { rep_fix_applied: fixPreview } : {}),
             },
             {
@@ -2831,6 +2839,8 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
               {
                 user: userText,
                 coach: res.message,
+                ...(res.check ? { check: res.check } : {}),
+                ...(res.branches && res.branches.length > 0 ? { branches: res.branches } : {}),
               },
             ].slice(-60);
             savedTurnIndex = nextTurns.length - 1;
@@ -2856,6 +2866,8 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
               {
                 user: userText,
                 coach: res.message,
+                ...(res.check ? { check: res.check } : {}),
+                ...(res.branches && res.branches.length > 0 ? { branches: res.branches } : {}),
               },
             ];
             if (priorPost.length === 0 && origin && rawTurns[0] && !rawTurns[0].user.startsWith("> ")) {
@@ -2980,6 +2992,8 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
       return {
         message: res.message,
         ...(res.question ? { question: res.question } : {}),
+        ...(res.check ? { check: res.check } : {}),
+        ...(res.branches && res.branches.length > 0 ? { branches: res.branches } : {}),
         added_units,
         ...(postAttemptId ? { attempt_id: postAttemptId } : {}),
         ...(persistedAttemptRevision !== undefined ? { revision: persistedAttemptRevision } : {}),

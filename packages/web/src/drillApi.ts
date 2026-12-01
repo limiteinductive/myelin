@@ -65,6 +65,26 @@ export interface GateNextStage {
   gate_summary: GateSummary;
 }
 
+export interface ExploreCheckChoice {
+  id: string;
+  text: string;
+  why: string;
+}
+
+export interface ExploreCheck {
+  prompt: string;
+  choices?: ExploreCheckChoice[];
+  answer_id?: string;
+}
+
+export interface ExploreCheckResult {
+  prompt: string;
+  picked_id?: string;
+  picked_text: string;
+  correct?: boolean;
+  answer_text?: string;
+}
+
 export interface StoredTurnDto {
   id?: string;
   revision?: number;
@@ -72,6 +92,8 @@ export interface StoredTurnDto {
   coach: string;
   kind?: "clarify" | "starter";
   question?: string;
+  check?: ExploreCheck;
+  branches?: string[];
   failed?: boolean;
   annotations?: InlineAnnotation[];
   added?: AddedUnit[];
@@ -140,7 +162,7 @@ export interface AddedUnit {
 export interface SavedExploration {
   id: string;
   title: string;
-  turns: { user: string; coach: string; question?: string; added?: AddedUnit[] }[];
+  turns: { user: string; coach: string; question?: string; check?: ExploreCheck; branches?: string[]; added?: AddedUnit[] }[];
   total_turns?: number;
   crystallized_turn_count?: number;
   crystallized_units?: AddedUnit[];
@@ -151,6 +173,8 @@ export interface SavedExploration {
 export interface ExploreResponse {
   message: string;
   question?: string;
+  check?: ExploreCheck;
+  branches?: string[];
   added_units: AddedUnit[];
   attempt_id?: string;
   revision?: number;
@@ -508,6 +532,7 @@ export function exploreDrill(
       probe_id?: string | null;
       grade: Grade;
     };
+    check_results?: ExploreCheckResult[];
   },
   signal?: AbortSignal,
   onDelta?: (text: string) => void,

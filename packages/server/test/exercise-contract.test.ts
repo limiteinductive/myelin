@@ -24,8 +24,12 @@ import {
   renderExercisePrompt,
   Stores,
   validateExerciseV2,
+  validateExploreBranches,
+  validateExploreCheck,
   validateSinglePassCoachDraft,
   validateUnitAtomicity,
+  formatCheckResultsXml,
+  sanitizeExploreCheckResults,
   type AgentPrincipal,
   type ExerciseV2,
 } from "../src/index.js";
@@ -2472,5 +2476,58 @@ describe("ExerciseV2 contract & server-owned turn decision engine (Slices 1-3)",
       },
     });
     expect(missingObs.ok).toBe(false);
+  });
+
+  it("validates Exploration/Post-Rep inline micro-checks, parked branches, and <check_results> XML context", () => {
+    const chk = validateExploreCheck({
+      prompt: "If $g_{ij} = x_i (\\partial L / \\partial h_j)$, what survives in $-\\eta g_{ij}/|g_{ij}|$?",
+      choices: [
+        { id: "a", text: "Only the sign of $x_i$ and $\\partial L / \\partial h_j$, scaled by $\\eta$", why: "Right — magnitudes cancel." },
+        { id: "b", text: "Magnitude $|x_i|$ times the sign of $\\partial L / \\partial h_j$", why: "No — $|x_i|$ also cancels in $|g_{ij}|$." },
+      ],
+      answer_id: "a",
+    });
+    expect(chk).toBeDefined();
+    expect(chk?.choices).toHaveLength(2);
+    expect(chk?.answer_id).toBe("a");
+
+    // Invalid answer_id degrades gracefully to open micro-check rather than crashing.
+    const openFallback = validateExploreCheck({
+      prompt: "What happens if $\\epsilon \\gg |g_{ij}|$?",
+      choices: [
+        { id: "a", text: "Behaves like SGD", why: "Yes" },
+        { id: "b", text: "Explodes", why: "No" },
+      ],
+      answer_id: "z",
+    });
+    expect(openFallback).toEqual({ prompt: "What happens if $\\epsilon \\gg |g_{ij}|$?" });
+
+    const branches = validateExploreBranches([
+      "- How μP changes under SGD",
+      "When $\\epsilon$ breaks normalization",
+      "how μp changes under sgd",
+      "Why Adam-atan2 avoids $\\epsilon$",
+      "Extra fourth branch clipped",
+    ]);
+    expect(branches).toEqual([
+      "How μP changes under SGD",
+      "When $\\epsilon$ breaks normalization",
+      "Why Adam-atan2 avoids $\\epsilon$",
+    ]);
+
+    const clean = sanitizeExploreCheckResults([
+      {
+        prompt: "What survives in step 1?",
+        picked_id: "b",
+        picked_text: "Magnitude |x_i|",
+        correct: false,
+        answer_text: "Only the sign",
+      },
+    ]);
+    expect(clean).toHaveLength(1);
+    const xml = formatCheckResultsXml(clean);
+    expect(xml).toContain("<check_results>");
+    expect(xml).toContain('outcome="wrong"');
+    expect(xml).toContain('expected="Only the sign"');
   });
 });

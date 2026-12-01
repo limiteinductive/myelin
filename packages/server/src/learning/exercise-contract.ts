@@ -1149,6 +1149,8 @@ export function buildCanonicalTurnPacket(args: {
   recentTurns?: { user: string; coach: string; kind?: "clarify" | "starter" }[] | undefined;
   /** Optional post-rep settled grade & post-turns when mode === "POST_REP". */
   settledGrade?: string | null | undefined;
+  /** Optional client-side micro-check results completed since the last turn (Explore / Post-Rep). */
+  checkResults?: readonly ExploreCheckResult[] | undefined;
 }): CanonicalTurnPacket {
   const prefixParts: string[] = [];
 
@@ -1210,12 +1212,14 @@ export function buildCanonicalTurnPacket(args: {
     .filter(Boolean)
     .join(" ");
 
+  const checkResultsBlock = formatCheckResultsXml(args.checkResults);
   const deltaLines = [
     `<attempt_state ${attrs}>`,
     ...critStateLines,
     args.attemptState.lastQuestion?.text
       ? `  <last_question criterion="${args.attemptState.lastQuestion.criterionId}">${args.attemptState.lastQuestion.text}</last_question>`
       : "",
+    checkResultsBlock ? checkResultsBlock.split("\n").map((l) => `  ${l}`).join("\n") : "",
     `  <learner_input>${args.learnerInput}</learner_input>`,
     `</attempt_state>`,
   ].filter(Boolean);
@@ -1484,4 +1488,154 @@ export function validateSinglePassCoachDraft(input: SinglePassCoachDraftInput): 
     droppedQuotes,
     droppedAnnotations,
   };
+}
+
+export interface ExploreCheckChoice {
+  id: string;
+  text: string;
+  /** Crisp 1-line instant feedback shown on tap explaining why this choice is right or wrong. */
+  why: string;
+}
+
+export interface ExploreCheck {
+  prompt: string;
+  /** Optional 2-4 choices for instant 0ms client-side prediction feedback; omit for 1-line open check. */
+  choices?: ExploreCheckChoice[] | undefined;
+  /** Matches one choice `id` when `choices` is present. */
+  answer_id?: string | undefined;
+}
+
+export interface ExploreCheckResult {
+  prompt: string;
+  picked_id?: string | undefined;
+  picked_text: string;
+  correct?: boolean | undefined;
+  answer_text?: string | undefined;
+}
+
+const EXPLORE_BANNED_CHOICE_RE = /\b(all|none)\s+of\s+the\s+above\b/i;
+
+function hasBalancedMathDollars(text: string): boolean {
+  const unescaped = text.replace(/\\\$/g, "").match(/\$/g)?.length ?? 0;
+  return unescaped % 2 === 0;
+}
+
+/** Validates an optional inline Exploration / Post-Rep micro-check emitted by the coach. */
+export function validateExploreCheck(raw: unknown): ExploreCheck | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const o = raw as Record<string, unknown>;
+  const prompt = typeof o.prompt === "string" ? o.prompt.trim() : "";
+  if (prompt.length < 6 || prompt.length > 360 || !hasBalancedMathDollars(prompt)) return undefined;
+
+  if (!Array.isArray(o.choices) || o.choices.length === 0) {
+    return { prompt };
+  }
+
+  const rawChoices = o.choices.slice(0, 4);
+  if (rawChoices.length < 2) return { prompt };
+
+  const choices: ExploreCheckChoice[] = [];
+  const ids = new Set<string>();
+  const norms = new Set<string>();
+  const fallbackWhy = typeof o.feedback === "string" && o.feedback.trim() ? o.feedback.trim().slice(0, 220) : "";
+
+  for (let i = 0; i < rawChoices.length; i++) {
+    const item = rawChoices[i];
+    if (!item || typeof item !== "object" || Array.isArray(item)) return { prompt };
+    const c = item as Record<string, unknown>;
+    const id = typeof c.id === "string" && c.id.trim() ? c.id.trim().slice(0, 16) : String.fromCharCode(97 + i);
+    const text = typeof c.text === "string" ? c.text.trim() : "";
+    if (!text || text.length > 220 || !hasBalancedMathDollars(text) || EXPLORE_BANNED_CHOICE_RE.test(text)) {
+      return { prompt };
+    }
+    const norm = text.toLowerCase().replace(/\s+/g, " ").replace(/[.?!,:;]+$/g, "").trim();
+    if (ids.has(id) || !norm || norms.has(norm)) return { prompt };
+    ids.add(id);
+    norms.add(norm);
+    const rawWhy = typeof c.why === "string" && c.why.trim() ? c.why.trim() : "";
+    choices.push({
+      id,
+      text,
+      why: (rawWhy || fallbackWhy).slice(0, 240),
+    });
+  }
+
+  const answerId = typeof o.answer_id === "string" ? o.answer_id.trim() : "";
+  if (!answerId || !ids.has(answerId)) {
+    return { prompt };
+  }
+
+  // Ensure every choice has non-empty 1-line feedback.
+  for (const c of choices) {
+    if (!c.why) {
+      c.why = c.id === answerId ? "Right." : "Not quite — check the highlighted option.";
+    }
+  }
+
+  return { prompt, choices, answer_id: answerId };
+}
+
+/** Validates 0-3 short parked follow-up thread labels (`branches`). */
+export function validateExploreBranches(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const item of raw) {
+    if (typeof item !== "string") continue;
+    const clean = item.trim().replace(/^[-•*\d.)\s]+/, "").trim();
+    if (clean.length < 3 || clean.length > 110) continue;
+    const key = clean.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(clean);
+    if (out.length >= 3) break;
+  }
+  return out;
+}
+
+/** Sanitizes client-submitted inline micro-check results before injecting into LLM context. */
+export function sanitizeExploreCheckResults(raw: unknown): ExploreCheckResult[] {
+  if (!Array.isArray(raw)) return [];
+  const out: ExploreCheckResult[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+    const o = item as Record<string, unknown>;
+    const prompt = typeof o.prompt === "string" ? o.prompt.trim().slice(0, 260) : "";
+    const pickedText = typeof o.picked_text === "string" ? o.picked_text.trim().slice(0, 220) : "";
+    if (!prompt || !pickedText) continue;
+    const pickedId = typeof o.picked_id === "string" && o.picked_id.trim() ? o.picked_id.trim().slice(0, 16) : undefined;
+    const correct = typeof o.correct === "boolean" ? o.correct : undefined;
+    const answerText =
+      typeof o.answer_text === "string" && o.answer_text.trim() ? o.answer_text.trim().slice(0, 220) : undefined;
+    out.push({
+      prompt,
+      picked_text: pickedText,
+      ...(pickedId ? { picked_id: pickedId } : {}),
+      ...(correct !== undefined ? { correct } : {}),
+      ...(answerText ? { answer_text: answerText } : {}),
+    });
+    if (out.length >= 6) break;
+  }
+  return out;
+}
+
+function escXmlAttr(s: string): string {
+  return s.replace(/&/g, "&amp;").replace(/"/g, "'").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/\s+/g, " ").trim();
+}
+
+/** Formats recent inline micro-check outcomes into a compact XML block for the coach's next turn. */
+export function formatCheckResultsXml(results: readonly ExploreCheckResult[] | undefined): string {
+  if (!results || results.length === 0) return "";
+  const lines = results.slice(-4).map((r) => {
+    const attrs = [
+      `prompt="${escXmlAttr(r.prompt)}"`,
+      `picked="${escXmlAttr(r.picked_text)}"`,
+      r.correct !== undefined ? `outcome="${r.correct ? "correct" : "wrong"}"` : "",
+      r.correct === false && r.answer_text ? `expected="${escXmlAttr(r.answer_text)}"` : "",
+    ]
+      .filter(Boolean)
+      .join(" ");
+    return `  <check ${attrs} />`;
+  });
+  return `<check_results>\n${lines.join("\n")}\n</check_results>`;
 }

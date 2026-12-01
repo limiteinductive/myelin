@@ -21,7 +21,7 @@ import {
   type Scheduler,
   type State,
 } from "@myelin/core";
-import type { AttemptState, ExerciseV2 } from "./learning/exercise-contract.js";
+import type { AttemptState, ExerciseV2, ExploreCheck } from "./learning/exercise-contract.js";
 
 export type Appended = MyelinEvent & { seq: number };
 export type Listener = (events: Appended[]) => void;
@@ -84,6 +84,8 @@ export interface StoredAttemptTurn {
   annotations?: StoredInlineAnnotation[];
   added?: { unit_id: string; text: string; kind: string; observe_only: boolean }[];
   rep_fix_applied?: StoredRepFixApplied;
+  check?: ExploreCheck;
+  branches?: string[];
 }
 
 export interface StoredMcqChoice {
@@ -180,6 +182,8 @@ export interface StoredBriefingTurn {
   coach: string;
   question?: string;
   added?: { unit_id: string; text: string; kind: string; observe_only: boolean }[];
+  check?: ExploreCheck;
+  branches?: string[];
 }
 
 export interface ExplorationRecord {

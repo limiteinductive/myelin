@@ -29,6 +29,8 @@ import {
   type AddedUnit,
   type CheckDrillResponse,
   type DrillRep,
+  type ExploreCheck,
+  type ExploreCheckResult,
   type Frontier,
   type QueueUnit,
   type SavedExploration,
@@ -42,6 +44,14 @@ export interface Beat {
   coach: string;
   /** Optional explicit forward-moving question from Explore mode (rendered in its own band). */
   question?: string;
+  /** Optional ungraded inline micro-check (quick prediction choices or 1-line open prompt). */
+  check?: ExploreCheck;
+  /** Client-side record of the learner's response to `check`, passed to the LLM on the next turn. */
+  checkResult?: ExploreCheckResult;
+  /** True once `checkResult` has been included in a subsequent turn's `<check_results>`. */
+  checkResultSent?: boolean;
+  /** Optional 0-3 parked follow-up thread chips kept out of prose until pulled by the learner. */
+  branches?: string[];
   annotations?: InlineAnnotation[];
   added?: AddedUnit[];
   pending?: boolean;
@@ -981,6 +991,8 @@ export function createPracticeStore(userId: string, opts: { autoLoad?: boolean }
           user: b.user,
           coach: b.coach,
           ...(b.question ? { question: b.question } : {}),
+          ...(b.check ? { check: b.check } : {}),
+          ...(b.branches && b.branches.length > 0 ? { branches: b.branches } : {}),
           ...(b.added ? { added: b.added } : {}),
         })),
         created_at: now,
@@ -1641,16 +1653,20 @@ export function createPracticeStore(userId: string, opts: { autoLoad?: boolean }
           if (ra.status !== "passed") continue;
           const q = itemsById.get(ra.unit_id);
           const localSess = s.sessions[ra.unit_id];
-          const toPostBeat = (t: (typeof ra.post_turns)[number]): Beat => {
+          const toPostBeat = (t: (typeof ra.post_turns)[number], idx?: number): Beat => {
             const fix = t.rep_fix_applied;
             const coachText =
               fix && fix.changes.length > 0
                 ? `${t.coach}\n\n**Applied:** ${fix.changes.join(" · ")}`
                 : t.coach;
+            const prevLocal = typeof idx === "number" ? localSess?.postBeats[idx] : undefined;
             return {
               user: t.user,
               coach: coachText,
               ...(t.question ? { question: t.question } : {}),
+              ...(t.check ? { check: t.check } : {}),
+              ...(t.branches && t.branches.length > 0 ? { branches: t.branches } : {}),
+              ...(prevLocal?.checkResult ? { checkResult: prevLocal.checkResult, checkResultSent: prevLocal.checkResultSent } : {}),
               ...(t.added && t.added.length > 0 ? { added: t.added } : {}),
               ...(t.failed ? { failed: true } : {}),
             };
@@ -1837,6 +1853,8 @@ export function createPracticeStore(userId: string, opts: { autoLoad?: boolean }
               user: t.user,
               coach: t.coach,
               ...(t.question ? { question: t.question } : {}),
+              ...(t.check ? { check: t.check } : {}),
+              ...(t.branches && t.branches.length > 0 ? { branches: t.branches } : {}),
               ...(t.added && t.added.length > 0 ? { added: t.added } : {}),
             }));
             s.sessions[eKey] = restored;
@@ -1849,6 +1867,8 @@ export function createPracticeStore(userId: string, opts: { autoLoad?: boolean }
                 user: t.user,
                 coach: t.coach,
                 ...(t.question ? { question: t.question } : {}),
+                ...(t.check ? { check: t.check } : {}),
+                ...(t.branches && t.branches.length > 0 ? { branches: t.branches } : {}),
                 ...(t.added && t.added.length > 0 ? { added: t.added } : {}),
               }));
               stageChanged = true;

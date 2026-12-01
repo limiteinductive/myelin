@@ -29,6 +29,9 @@ import {
   waitExplorationSidecar,
   type AddedUnit,
   type CheckDrillResponse,
+  type ExploreCheck,
+  type ExploreCheckChoice,
+  type ExploreCheckResult,
   type Frontier,
   type McqOutcome,
 } from "./drillApi.js";
@@ -379,6 +382,128 @@ function AddedUnitsList(props: { items?: readonly AddedUnit[] | undefined; remov
         </For>
       </div>
     </Show>
+  );
+}
+
+/**
+ * Shared Exploration & Post-Rep turn affordances:
+ * 1. Optional ungraded inline micro-check (`beat.check`): instant 0ms MCQ choices or a 1-line open prompt.
+ * 2. Optional parked follow-up thread chips (`beat.branches`, rendered on the latest settled beat).
+ */
+function ExploreTurnAffordances(props: {
+  check?: ExploreCheck | undefined;
+  checkResult?: ExploreCheckResult | undefined;
+  branches?: readonly string[] | undefined;
+  isLatest: boolean;
+  busy: boolean;
+  onSelectChoice: (choice: ExploreCheckChoice) => void;
+  onAskWhy: (promptText: string) => void;
+  onSelectBranch: (branch: string) => void;
+}) {
+  const choices = () => props.check?.choices ?? [];
+  const hasChoices = () => choices().length >= 2;
+  const pickedId = () => props.checkResult?.picked_id ?? null;
+  const settled = () => Boolean(pickedId());
+  const selectedChoice = () => choices().find((c) => c.id === pickedId()) ?? null;
+  const correctChoice = () => choices().find((c) => c.id === props.check?.answer_id) ?? null;
+
+  return (
+    <>
+      <Show when={props.check}>
+        {(chk) => (
+          <div class={{ "v2-exp-check": true, "is-settled": settled() }}>
+            <div class="v2-exp-check-prompt" data-citable="true">
+              {inline(chk().prompt)}
+            </div>
+            <Show when={hasChoices()}>
+              <div class="v2-exp-choices" role="group" aria-label="Quick check choices">
+                <For each={choices()}>
+                  {(ch, idx) => {
+                    const isPicked = () => pickedId() === ch.id;
+                    const isCorrect = () => chk().answer_id === ch.id;
+                    const isWrongPick = () => settled() && isPicked() && !isCorrect();
+                    const showCorrect = () => settled() && isCorrect();
+                    return (
+                      <button
+                        type="button"
+                        class={{
+                          "v2-exp-choice": true,
+                          "is-selected": isPicked(),
+                          "is-correct": showCorrect(),
+                          "is-wrong": isWrongPick(),
+                        }}
+                        disabled={settled()}
+                        aria-disabled={settled() ? "true" : undefined}
+                        onClick={() => props.onSelectChoice(ch)}
+                      >
+                        <span class="v2-exp-choice-mark" aria-hidden="true">
+                          <Show
+                            when={showCorrect()}
+                            fallback={
+                              <Show when={isWrongPick()} fallback={<span class="v2-exp-choice-num">{idx() + 1}</span>}>
+                                <span class="v2-exp-choice-x">×</span>
+                              </Show>
+                            }
+                          >
+                            <svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+                              <path d="M3.2 8.4l3.2 3.2 6.4-7" />
+                            </svg>
+                          </Show>
+                        </span>
+                        <span class="v2-exp-choice-text" data-citable="true">
+                          {inline(ch.text)}
+                        </span>
+                      </button>
+                    );
+                  }}
+                </For>
+              </div>
+              <Show when={settled() && selectedChoice()}>
+                {(sel) => {
+                  const isRight = () => sel().id === chk().answer_id;
+                  return (
+                    <div class={{ "v2-exp-check-why": true, "is-right": isRight(), "is-wrong": !isRight() }} data-citable="true">
+                      <span class="v2-exp-check-why-text">{inline(sel().why)}</span>
+                      <Show when={!isRight() && !props.busy}>
+                        <button
+                          type="button"
+                          class="v2-exp-check-ask"
+                          onClick={() => {
+                            const corr = correctChoice();
+                            const ask = corr
+                              ? `Why is "${corr.text}" right rather than "${sel().text}"?`
+                              : `Can you explain why "${sel().text}" wasn't right?`;
+                            props.onAskWhy(ask);
+                          }}
+                        >
+                          Ask why
+                        </button>
+                      </Show>
+                    </div>
+                  );
+                }}
+              </Show>
+            </Show>
+          </div>
+        )}
+      </Show>
+      <Show when={props.isLatest && !props.busy && props.branches && props.branches.length > 0}>
+        <div class="v2-exp-branches" role="group" aria-label="Next threads">
+          <For each={props.branches ?? []}>
+            {(branch) => (
+              <button
+                type="button"
+                class="v2-exp-branch-chip"
+                onClick={() => props.onSelectBranch(branch)}
+              >
+                <span class="v2-exp-branch-arrow" aria-hidden="true">→</span>
+                <span>{inline(branch)}</span>
+              </button>
+            )}
+          </For>
+        </div>
+      </Show>
+    </>
   );
 }
 
@@ -1557,6 +1682,7 @@ export function DrillView() {
     expectedRevision?: number;
     latencyMs: number | null;
     priorBeats: Beat[];
+    checkResults?: ExploreCheckResult[];
     payloadText: string;
     sketch: string | null;
     testMe?: boolean;
@@ -1571,6 +1697,8 @@ export function DrillView() {
         kind: "explore";
         message: string;
         question?: string;
+        check?: ExploreCheck;
+        branches?: string[];
         added: AddedUnit[];
         frontier?: Frontier;
         exploration?: { id: string; title: string };
@@ -1588,8 +1716,12 @@ export function DrillView() {
       for (const b of cleanPrior) {
         const u = beatUserPayload(b);
         if (u) turns.push({ role: "user", text: u });
-        const coachFull = b.question ? `${b.coach}\n\n${b.question}` : b.coach;
-        if (coachFull) turns.push({ role: "assistant", text: coachFull });
+        const coachParts = [b.coach, b.question ?? "", b.check ? `Check: ${b.check.prompt}` : ""].filter(Boolean);
+        if (coachParts.length > 0) turns.push({ role: "assistant", text: coachParts.join("\n\n") });
+        if (b.checkResult) {
+          const outcome = b.checkResult.correct === undefined ? "" : b.checkResult.correct ? " (correct)" : " (wrong)";
+          turns.push({ role: "user", text: `[Check answer: ${b.checkResult.picked_text}${outcome}]` });
+        }
       }
       const firstUser = cleanPrior.length > 0 ? beatUserPayload(cleanPrior[0]!) : "";
       const initial =
@@ -1605,6 +1737,7 @@ export function DrillView() {
           sketch_data_url: opts.sketch,
           turns: priorAfterFirst,
           ...(cleanPrior.length > 0 ? { reply: opts.payloadText } : {}),
+          ...(opts.checkResults && opts.checkResults.length > 0 ? { check_results: opts.checkResults } : {}),
         },
         opts.signal,
         opts.onDelta,
@@ -1614,6 +1747,8 @@ export function DrillView() {
         kind: "explore",
         message: res.message,
         ...(res.question ? { question: res.question } : {}),
+        ...(res.check ? { check: res.check } : {}),
+        ...(res.branches && res.branches.length > 0 ? { branches: res.branches } : {}),
         added: res.added_units,
         frontier: res.frontier,
         exploration: res.exploration,
@@ -1767,6 +1902,11 @@ export function DrillView() {
     const pendingCitations: Citation[] = rawCitations;
     const payloadText = formatCitedMessage(pendingCitations, text);
     const priorBeats = snapshot(beats());
+    const unsentCheckResults: ExploreCheckResult[] = modeExplore
+      ? priorBeats
+          .filter((b) => !b.pending && !isFailedBeat(b) && b.checkResult && !b.checkResultSent)
+          .map((b) => b.checkResult!)
+      : [];
     const latencyMs = !modeExplore && !frontier ? currentActiveLatencyMs() : null;
     const attemptId = !modeExplore && !frontier && unitRep ? ensureAttemptId(ownerKey) : undefined;
     if (!clarify) pauseActivity();
@@ -1839,6 +1979,7 @@ export function DrillView() {
         expectedRevision,
         latencyMs,
         priorBeats,
+        checkResults: unsentCheckResults,
         payloadText,
         sketch: null,
         showPivot,
@@ -1884,6 +2025,8 @@ export function DrillView() {
 
       const message = out.kind === "drill" ? out.res.message : out.message;
       const question = out.kind === "explore" ? out.question : undefined;
+      const check = out.kind === "explore" ? out.check : undefined;
+      const branches = out.kind === "explore" ? out.branches : undefined;
       const annotations = out.kind === "drill" ? out.res.annotations : undefined;
       const added = out.kind === "drill" ? out.res.added_units : out.added;
       const failed = out.kind === "drill" ? Boolean(out.res.failed) : out.failed;
@@ -1894,6 +2037,8 @@ export function DrillView() {
         ...(pendingCitations.length > 0 ? { citations: pendingCitations } : {}),
         coach: message,
         ...(question ? { question } : {}),
+        ...(check ? { check } : {}),
+        ...(branches && branches.length > 0 ? { branches } : {}),
         ...(annotations && annotations.length > 0 ? { annotations } : {}),
         ...(added && added.length > 0 ? { added } : {}),
         ...(failed ? { failed: true } : {}),
@@ -1902,6 +2047,11 @@ export function DrillView() {
         practice.promoteExploreToSaved(out.exploration, settled);
       } else {
         updateBeatsFor(ownerKey, (list) => {
+          if (!failed && unsentCheckResults.length > 0) {
+            for (const b of list) {
+              if (b.checkResult && !b.checkResultSent) b.checkResultSent = true;
+            }
+          }
           const idx = list.findIndex((b) => b.pending && b.pendingId === pendingId);
           if (idx >= 0) list[idx] = settled;
           else list.push(settled);
@@ -2072,6 +2222,8 @@ export function DrillView() {
 
       const message = out.kind === "drill" ? out.res.message : out.message;
       const question = out.kind === "explore" ? out.question : undefined;
+      const check = out.kind === "explore" ? out.check : undefined;
+      const branches = out.kind === "explore" ? out.branches : undefined;
       const annotations = out.kind === "drill" ? out.res.annotations : undefined;
       const added = out.kind === "drill" ? out.res.added_units : out.added;
       const failed = out.kind === "drill" ? Boolean(out.res.failed) : out.failed;
@@ -2085,6 +2237,8 @@ export function DrillView() {
             ...(target.sketch ? { sketch: target.sketch } : {}),
             coach: message,
             ...(question ? { question } : {}),
+            ...(check ? { check } : {}),
+            ...(branches && branches.length > 0 ? { branches } : {}),
             ...(annotations && annotations.length > 0 ? { annotations } : {}),
             ...(added && added.length > 0 ? { added } : {}),
             ...(failed ? { failed: true } : {}),
@@ -2457,19 +2611,45 @@ export function DrillView() {
     }
   };
 
-  const sendPostFollowUp = async (retryIdx?: number) => {
+  const selectBeatCheckChoice = (target: "beats" | "post", beatIdx: number, choice: ExploreCheckChoice) => {
+    const ownerKey = sessionKey();
+    const apply = (list: Beat[]) => {
+      const b = list[beatIdx];
+      if (!b?.check || b.checkResult?.picked_id) return;
+      const correctChoice = b.check.choices?.find((c) => c.id === b.check?.answer_id);
+      b.checkResult = {
+        prompt: b.check.prompt,
+        picked_id: choice.id,
+        picked_text: choice.text,
+        ...(b.check.answer_id ? { correct: choice.id === b.check.answer_id } : {}),
+        ...(correctChoice ? { answer_text: correctChoice.text } : {}),
+      };
+      b.checkResultSent = false;
+    };
+    if (target === "post") {
+      practice.updateUnitSession(ownerKey, (d) => apply(d.postBeats));
+    } else {
+      updateBeatsFor(ownerKey, apply);
+    }
+  };
+
+  const sendPostFollowUp = async (retryIdx?: number, overrideText?: string) => {
     const r = rep();
     const ownerKey = sessionKey();
     if (!r || postBusy()) return;
 
     const allPost = snapshot(postBeats());
     const retryTarget = typeof retryIdx === "number" ? allPost[retryIdx] : undefined;
-    const q = retryTarget ? retryTarget.user : postInput().trim();
-    const pendingCitations = retryTarget ? (retryTarget.citations ?? []) : snapshot(citations());
+    const hasOverride = typeof overrideText === "string" && overrideText.trim().length > 0;
+    const q = retryTarget ? retryTarget.user : hasOverride ? overrideText.trim() : postInput().trim();
+    const pendingCitations = retryTarget ? (retryTarget.citations ?? []) : hasOverride ? [] : snapshot(citations());
     const payloadText = formatCitedMessage(pendingCitations, q);
     if (!payloadText) return;
 
     const priorPost = typeof retryIdx === "number" ? allPost.slice(0, retryIdx) : allPost;
+    const unsentCheckResults: ExploreCheckResult[] = priorPost
+      .filter((b) => !b.pending && !isFailedBeat(b) && b.checkResult && !b.checkResultSent)
+      .map((b) => b.checkResult!);
     const cleanDrillBeats = snapshot(beats())
       .filter((b) => !b.pending && !isFailedBeat(b))
       .map((b): Beat => ({
@@ -2565,6 +2745,7 @@ export function DrillView() {
             probe_id: vNow?.probe_id ?? null,
             grade: vNow?.grade ?? "good",
           },
+          ...(unsentCheckResults.length > 0 ? { check_results: unsentCheckResults } : {}),
         },
         ctrl.signal,
         (partial) => {
@@ -2596,6 +2777,8 @@ export function DrillView() {
         ...(pendingCitations.length > 0 ? { citations: pendingCitations } : {}),
         coach: coachMessage,
         ...(res.question ? { question: res.question } : {}),
+        ...(res.check ? { check: res.check } : {}),
+        ...(res.branches && res.branches.length > 0 ? { branches: res.branches } : {}),
         ...(res.added_units.length > 0 ? { added: res.added_units } : {}),
         ...(res.failed ? { failed: true } : {}),
       };
@@ -2626,6 +2809,11 @@ export function DrillView() {
       }
       practice.updateUnitSession(ownerKey, (d) => {
         if (typeof res.revision === "number") d.revision = res.revision;
+        if (!res.failed && unsentCheckResults.length > 0) {
+          for (const b of d.postBeats) {
+            if (b.checkResult && !b.checkResultSent) b.checkResultSent = true;
+          }
+        }
         const idx = d.postBeats.findIndex((b) => b.pending && b.pendingId === pendingId);
         if (idx >= 0) d.postBeats[idx] = resolved;
         else d.postBeats.push(resolved);
@@ -3863,6 +4051,19 @@ export function DrillView() {
                           </div>
                         </Show>
 
+                        <Show when={isExploreMode() && !beat.pending && !failed()}>
+                          <ExploreTurnAffordances
+                            check={beat.check}
+                            checkResult={beat.checkResult}
+                            branches={beat.branches}
+                            isLatest={idx() === beats().length - 1}
+                            busy={busy()}
+                            onSelectChoice={(choice) => selectBeatCheckChoice("beats", idx(), choice)}
+                            onAskWhy={(qText) => void submitBeat(qText)}
+                            onSelectBranch={(branch) => void submitBeat(branch)}
+                          />
+                        </Show>
+
                         <Show when={isFinalPass()}>
                           <VerdictFoot label={intervalLabel} note={nextDepthNote} clean={isCleanPass} />
                         </Show>
@@ -3975,6 +4176,18 @@ export function DrillView() {
                           <div class="v2-beat-question-past" data-citable="true">
                             <Body text={beat.question!} />
                           </div>
+                        </Show>
+                        <Show when={!beat.pending && !failed()}>
+                          <ExploreTurnAffordances
+                            check={beat.check}
+                            checkResult={beat.checkResult}
+                            branches={beat.branches}
+                            isLatest={idx() === postBeats().length - 1}
+                            busy={postBusy()}
+                            onSelectChoice={(choice) => selectBeatCheckChoice("post", idx(), choice)}
+                            onAskWhy={(qText) => void sendPostFollowUp(undefined, qText)}
+                            onSelectBranch={(branch) => void sendPostFollowUp(undefined, branch)}
+                          />
                         </Show>
                       </div>
                     </div>

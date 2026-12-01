@@ -24,6 +24,7 @@ import {
   chooseDeliverable,
   decideAttemptTurn,
   exerciseCardinalityLimits,
+  formatCheckResultsXml,
   normalizeAttemptState,
   parseStoredExerciseV2,
   promptGenerationLearnerContext,
@@ -31,11 +32,16 @@ import {
   summarizeExerciseCrux,
   synthesizeLegacyExerciseV2,
   validateExerciseV2,
+  validateExploreBranches,
+  validateExploreCheck,
   validateSinglePassCoachDraft,
   validateUnitAtomicity,
   type AttemptState,
   type CoachDirective,
   type ExerciseV2,
+  type ExploreCheck,
+  type ExploreCheckChoice,
+  type ExploreCheckResult,
   type LearnerSpeechAct,
   type ServerTurnDecision,
   type TurnCriterionObservation,
@@ -45,7 +51,16 @@ import { PerfLog, type PerfOp, type PerfRecord, type PerfWorker } from "./perf.j
 import type { RepModality } from "./rwkv.js";
 import { resolveAgyBinary } from "./agy-acp.js";
 
-export type { AgyTurnTrace, AttemptState, ExerciseV2, RepModality, ServerTurnDecision };
+export type {
+  AgyTurnTrace,
+  AttemptState,
+  ExerciseV2,
+  ExploreCheck,
+  ExploreCheckChoice,
+  ExploreCheckResult,
+  RepModality,
+  ServerTurnDecision,
+};
 export { AgyAcpClient };
 
 export interface JudgeAgentContext {
@@ -303,6 +318,10 @@ export interface ExploreResult {
   message: string;
   /** Optional explicit forward-moving question separated visually from the explanation. */
   question?: string | undefined;
+  /** Optional ungraded inline micro-check (quick prediction choices or 1-line open prompt). */
+  check?: ExploreCheck | undefined;
+  /** Optional 0-3 parked follow-up thread labels kept out of prose until pulled by the learner. */
+  branches?: string[] | undefined;
   title?: string | undefined;
   suggested_units: ExploreUnitSuggestion[];
   /** Optional 0-based index of a briefing crux demonstrated on this turn. */
@@ -1221,12 +1240,17 @@ Contracts:
 - Return ONLY valid JSON with "message" FIRST so prose streams cleanly:
 {"message": string, "speech_act": "attempt"|"clarification_question"|"give_up", "closed": boolean, "demonstrated": boolean, "observations": [{"criterion_id": string, "judgment": "met"|"contradicted"|"open", "quote": string|null, "equivalent_proof": boolean|null}], "ambiguous_request": string|null, "help_given": "none"|"nudge"|"step"|"solution", "quality": "fluent"|"solid"|"hesitant"|null, "annotations": [{"quote": string, "note": string, "kind": "slip"|"question"|"move"}], "habit_observed": string|null, "rep_fix": {"reworded_unit": string|null, "improved_prompt": string|null, "recommended_grade": "again"|"hard"|"good"|"easy"|null}|null}`;
 
+const EXPLORE_AFFORDANCE_SCHEMA = `Return ONE JSON object with "message" FIRST so prose streams immediately:
+{"message": string, "check": {"prompt": string, "choices": [{"id": "a"|"b"|"c", "text": string, "why": string}], "answer_id": "a"|"b"|"c"} | {"prompt": string} | null, "branches": [string]}
+- message: direct Markdown reply to the learner's point (double-escape LaTeX backslashes like \\\\frac, \\\\nabla inside $...$; reserve backticks for code identifiers).
+- check: optional ungraded micro-check for the learner to actively test or predict the step just introduced (prefer 2-3 quick choices with 1-line why per choice, or omit choices for a short open prompt; null when a check isn't needed).
+- branches: optional 0-3 short follow-up thread labels for related angles worth exploring next, kept out of message until the learner pulls them.
+- If <check_results> appears in context, use those outcomes to adapt your next move without repeating what already landed.`;
+
 const EXPLORE_HOT_SYSTEM = `You are the learner's peer-level research and learning partner in Myelin.
-Answer the latest question in the context of the exchange. Treat any learner preferences as defaults, and choose whichever representation (symbolic derivation, geometry, limiting case, code, or a small concrete check) genuinely illuminates what they are trying to understand.
-- This is a back-and-forth conversation to build intuition one piece at a time, not a one-shot reference article: answer what was asked cleanly, hold back unasked tangents or side-notes, and let the learner pull the next thread. Ask a focused follow-up only when their own thinking would genuinely help clarify it.
-- Put math/shapes in $...$ (double-escaped in JSON like \\\\times, \\\\frac) and reserve backticks strictly for code identifiers; use fenced blocks for multi-line code.
-- Most turns need ZERO tool calls. Call Myelin's read-only memory tools (search_memory, get_unit_graph, read_thread, get_learning_snapshot) ONLY when the learner refers to past notes, concepts, or threads not already in context. Never emit prose before a tool call.
-- Return ONLY valid JSON with "message" FIRST so prose streams immediately: {"message": string}`;
+Treat any learner preferences as defaults, and choose whichever representation (symbolic derivation, geometry, limiting case, code, or a small concrete check) genuinely illuminates what they are trying to understand.
+- ${EXPLORE_AFFORDANCE_SCHEMA}
+- Most turns need ZERO tool calls. Call Myelin's read-only memory tools (search_memory, get_unit_graph, read_thread, get_learning_snapshot) ONLY when the learner refers to past notes, concepts, or threads not already in context. Call any tools BEFORE writing your JSON response.`;
 
 const UNIFIED_ATTEMPT_COACH_MD_SYSTEM = `You are a peer-level technical coach inside Myelin, guiding one live practice attempt from first contact through post-rep discussion.
 You are given an <exercise_contract> (the exact public request/deliverable shown to the learner plus private criteria) and an <attempt_state> (which criteria are already met vs open, plus the exact <last_question> you asked). Never mention XML tags, criteria IDs, directives, or hidden targets to the learner.
@@ -1257,7 +1281,8 @@ Modes (on <attempt_state mode="...">):
 - Mode REVEAL:
   The server has ALREADY settled this rep as teach_then_close — do NOT call record_turn_assessment or any tool. Give a clear, focused explanation of the target criterion in Markdown so it clicks.
 - Mode POST_REP:
-  The rep is already settled (do NOT call record_turn_assessment); keep it settled during ordinary discussion. Treat this as a back-and-forth conversation, not a reference article: answer the specific point the learner asked about cleanly, hold back unasked tangents or side-notes, and let them pull the next thread. Call adjust_rep only when there is a genuinely warranted prompt, unit, or grade correction.
+  The rep is already settled (do NOT call record_turn_assessment); keep it settled during ordinary discussion. Call adjust_rep only when there is a genuinely warranted prompt, unit, or grade correction.
+  ${EXPLORE_AFFORDANCE_SCHEMA}
 
 Output & Tool Contracts:
 - Write your learner-facing reply as PLAIN MARKDOWN + LaTeX directly — DO NOT wrap your response in JSON!
@@ -1303,7 +1328,8 @@ Modes (on <attempt_state mode="...">):
 - Mode REVEAL:
   The server has ALREADY settled this rep as teach_then_close — do NOT call tools and do NOT wrap in JSON. Give a clear, focused explanation of the target criterion in plain Markdown + normal single-backslash LaTeX so it clicks.
 - Mode POST_REP:
-  The rep is already settled — do NOT call record_turn_assessment and do NOT wrap in JSON. Treat this as a back-and-forth conversation, not a reference article: answer the specific point the learner asked about cleanly in plain Markdown + normal single-backslash LaTeX, hold back unasked tangents or side-notes, and let them pull the next thread. Call adjust_rep only when there is a genuinely warranted prompt, unit, or grade correction.
+  The rep is already settled — do NOT call record_turn_assessment. Call adjust_rep only when there is a genuinely warranted prompt, unit, or grade correction.
+  ${EXPLORE_AFFORDANCE_SCHEMA}
 
 Tool Contracts:
 - Most turns need ZERO tool calls. Call read-only memory tools (search_memory, get_unit_graph, read_thread, get_learning_snapshot) ONLY when the learner explicitly refers to past notes, earlier attempts, or another concept not shown.
@@ -1343,10 +1369,39 @@ Write ONLY the final learner-facing reply as plain Markdown with normal single-b
 }
 
 const EXPLORE_HOT_MD_SYSTEM = `You are the learner's peer-level research and learning partner in Myelin.
-Answer the latest question in the context of the exchange. Treat any learner preferences as defaults, and choose whichever representation (symbolic derivation, geometry, limiting case, code, or a small concrete check) genuinely illuminates what they are trying to understand.
-- This is a back-and-forth conversation to build intuition one piece at a time, not a one-shot reference article: answer what was asked cleanly, hold back unasked tangents or side-notes, and let the learner pull the next thread. Ask a focused follow-up only when their own thinking would genuinely help clarify it.
-- Write your reply directly as PLAIN MARKDOWN + LaTeX (normal single-backslash $...$ inline, $$...$$ display; reserve backticks strictly for code identifiers; use fenced blocks for multi-line code). DO NOT wrap your response in JSON!
-- Most turns need ZERO tool calls. Call Myelin's read-only memory tools (search_memory, get_unit_graph, read_thread, get_learning_snapshot) ONLY when the learner refers to past notes, concepts, or threads not already in context. Call any tools BEFORE writing your final Markdown response.`;
+Treat any learner preferences as defaults, and choose whichever representation (symbolic derivation, geometry, limiting case, code, or a small concrete check) genuinely illuminates what they are trying to understand.
+- ${EXPLORE_AFFORDANCE_SCHEMA}
+- Most turns need ZERO tool calls. Call Myelin's read-only memory tools (search_memory, get_unit_graph, read_thread, get_learning_snapshot) ONLY when the learner refers to past notes, concepts, or threads not already in context. Call any tools BEFORE writing your JSON response.`;
+
+function parseExploreTurnPayload(raw: string): {
+  message: string;
+  check?: ExploreCheck | undefined;
+  branches?: string[] | undefined;
+  title?: string | undefined;
+  rep_fix?: { reworded_unit?: string | null; improved_prompt?: string | null; recommended_grade?: string | null } | null | undefined;
+} {
+  const trimmed = raw.trim();
+  const parsed = parseJudgeJson<{
+    message?: unknown;
+    check?: unknown;
+    branches?: unknown;
+    title?: unknown;
+    rep_fix?: { reworded_unit?: string | null; improved_prompt?: string | null; recommended_grade?: string | null } | null;
+  }>(trimmed);
+  if (parsed && typeof parsed.message === "string" && parsed.message.trim()) {
+    const check = validateExploreCheck(parsed.check);
+    const branches = validateExploreBranches(parsed.branches);
+    const title = typeof parsed.title === "string" && parsed.title.trim() ? parsed.title.trim().slice(0, 60) : undefined;
+    return {
+      message: parsed.message.trim(),
+      ...(check ? { check } : {}),
+      ...(branches.length > 0 ? { branches } : {}),
+      ...(title ? { title } : {}),
+      ...(parsed.rep_fix !== undefined ? { rep_fix: parsed.rep_fix } : {}),
+    };
+  }
+  return { message: unwrapPossibleJsonMarkdown(trimmed) };
+}
 
 function unwrapPossibleJsonMarkdown(raw: string): string {
   const trimmed = raw.trim();
@@ -2083,6 +2138,7 @@ export class FastJudge {
     onStatus?: ((label: string | null) => void) | undefined;
     onTextReset?: (() => void) | undefined;
   }): Promise<{
+    raw: string;
     message: string;
     stagedPlan: StagedTurnPlan;
     trace: AgyTurnTrace | undefined;
@@ -2134,6 +2190,7 @@ export class FastJudge {
     const ttftProseMs = firstProseAt !== undefined ? Math.max(0, firstProseAt - llmStart) : undefined;
     const proseMs = firstProseAt !== undefined ? Math.max(0, tEnd - firstProseAt) : undefined;
     return {
+      raw,
       message: unwrapPossibleJsonMarkdown(raw),
       stagedPlan,
       trace,
@@ -2210,7 +2267,12 @@ export class FastJudge {
         contentBuf += delta.content;
         if (opts.allowLiveProse && assembled.size === 0 && opts.onText) {
           streamedLive = true;
-          opts.onText(contentBuf);
+          if (contentBuf.trimStart().startsWith("{")) {
+            const st = extractStreamingJsonMessageState(contentBuf);
+            if (st?.text) opts.onText(st.text);
+          } else {
+            opts.onText(contentBuf);
+          }
         }
       }
       if (Array.isArray(delta.tool_calls)) {
@@ -2281,7 +2343,7 @@ export class FastJudge {
     onText?: ((partialMessage: string) => void) | undefined;
     onStatus?: ((label: string | null) => void) | undefined;
     onTextReset?: (() => void) | undefined;
-  }): Promise<{ message: string; stagedPlan: StagedTurnPlan }> {
+  }): Promise<{ raw: string; message: string; stagedPlan: StagedTurnPlan }> {
     const messages: Record<string, unknown>[] = [
       { role: "system", content: params.systemPrompt },
       { role: "user", content: params.userContent },
@@ -2383,7 +2445,7 @@ export class FastJudge {
         if (finalText && (!parsedRound.streamedLive || finalText !== parsedRound.content)) {
           params.onText?.(finalText);
         }
-        return { message: finalText, stagedPlan: lease.stagedPlan };
+        return { raw: parsedRound.content, message: finalText, stagedPlan: lease.stagedPlan };
       }
 
       if (parsedRound.streamedLive) params.onTextReset?.();
@@ -2419,7 +2481,7 @@ export class FastJudge {
         });
       }
     }
-    return { message: "", stagedPlan: lease.stagedPlan };
+    return { raw: "", message: "", stagedPlan: lease.stagedPlan };
   }
 
   /**
@@ -4197,6 +4259,7 @@ Call record_turn_assessment ONCE right now for mode="${params.agentContext.mode}
       learnerMemory?: string | null | undefined;
       activeHabitItems?: { id: string; text: string }[] | undefined;
       recentTurns?: { user: string; coach: string; kind?: "clarify" | "starter" }[] | undefined;
+      checkResults?: ExploreCheckResult[] | undefined;
     },
     onText?: (partialMessage: string) => void,
     onPerf?: (rec: PerfRecord) => void,
@@ -4229,6 +4292,7 @@ Call record_turn_assessment ONCE right now for mode="${params.agentContext.mode}
       activeHabits: input.activeHabitItems,
       recentTurns: input.recentTurns,
       settledGrade: input.grade,
+      checkResults: input.checkResults,
     });
 
     let agyTrace: AgyTurnTrace | undefined;
@@ -4244,7 +4308,7 @@ Call record_turn_assessment ONCE right now for mode="${params.agentContext.mode}
     try {
       if (this.canUseRawMarkdownMode(input.agentContext, Boolean(this.drillWorker))) {
         const ctxWithText: JudgeAgentContext = { ...input.agentContext!, learnerText: input.reply };
-        let mdOut: { message: string; stagedPlan: StagedTurnPlan; trace?: AgyTurnTrace; ttftProseMs?: number; proseMs?: number; worker: PerfWorker };
+        let mdOut: { raw: string; message: string; stagedPlan: StagedTurnPlan; trace?: AgyTurnTrace; ttftProseMs?: number; proseMs?: number; worker: PerfWorker };
         if (this.drillWorker) {
           mdOut = await this.askMarkdownWithTrace({
             fallbackWorker: this.drillWorker,
@@ -4289,7 +4353,8 @@ Call record_turn_assessment ONCE right now for mode="${params.agentContext.mode}
         proseMs = mdOut.proseMs;
         tailJsonMs = 0;
         workerKind = mdOut.worker;
-        const msg = mdOut.message.trim();
+        const parsedPost = parseExploreTurnPayload(mdOut.raw || mdOut.message);
+        const msg = parsedPost.message.trim();
         if (msg) {
           const adj = mdOut.stagedPlan.repAdjustment;
           const repFix: ExploreRepFix | null = adj
@@ -4312,6 +4377,8 @@ Call record_turn_assessment ONCE right now for mode="${params.agentContext.mode}
           );
           return {
             message: msg,
+            ...(parsedPost.check ? { check: parsedPost.check } : {}),
+            ...(parsedPost.branches ? { branches: parsedPost.branches } : {}),
             suggested_units: mdOut.stagedPlan.candidateUnits.map((u) => ({
               text: u.text,
               kind: u.kind,
@@ -4370,15 +4437,8 @@ Call record_turn_assessment ONCE right now for mode="${params.agentContext.mode}
           onTextReset: callbacks?.onTextReset,
         });
       }
-      const parsed = parseJudgeJson<{
-        message?: string;
-        rep_fix?: {
-          reworded_unit?: string | null;
-          improved_prompt?: string | null;
-          recommended_grade?: string | null;
-        } | null;
-      }>(raw);
-      if (parsed && typeof parsed.message === "string" && parsed.message.trim()) {
+      const parsed = parseExploreTurnPayload(raw);
+      if (parsed.message) {
         const rf = parsed.rep_fix;
         const repFix =
           rf && typeof rf === "object"
@@ -4404,7 +4464,9 @@ Call record_turn_assessment ONCE right now for mode="${params.agentContext.mode}
           onPerf,
         );
         return {
-          message: parsed.message.trim(),
+          message: parsed.message,
+          ...(parsed.check ? { check: parsed.check } : {}),
+          ...(parsed.branches ? { branches: parsed.branches } : {}),
           suggested_units: [],
           ...(hasFix && repFix ? { rep_fix: repFix } : {}),
         };
@@ -4451,6 +4513,7 @@ Call record_turn_assessment ONCE right now for mode="${params.agentContext.mode}
       activeHabits: string[];
       learnerMemory?: string | null | undefined;
       repContext?: { unitText: string; depth: Depth; prompt: string; grade: Grade } | undefined;
+      checkResults?: ExploreCheckResult[] | undefined;
     },
     onText?: (partialMessage: string) => void,
     onPerf?: (rec: PerfRecord) => void,
@@ -4476,12 +4539,7 @@ Call record_turn_assessment ONCE right now for mode="${params.agentContext.mode}
 - On normal conceptual follow-up questions, leave "rep_fix": null.`
       : "";
 
-    const sys = input.repContext
-      ? `${EXPLORE_HOT_SYSTEM.replace(
-          'Return ONLY valid JSON with "message" FIRST so prose streams immediately: {"message": string}',
-          `${repMetaRule.trim()}\n- Return ONLY valid JSON with "message" FIRST so prose streams immediately: {"message": string, "rep_fix": {"reworded_unit": string|null, "improved_prompt": string|null, "recommended_grade": "again"|"hard"|"good"|"easy"|null}|null}`,
-        )}`
-      : EXPLORE_HOT_SYSTEM;
+    const sys = input.repContext ? `${EXPLORE_HOT_SYSTEM}${repMetaRule}` : EXPLORE_HOT_SYSTEM;
 
     const thread = input.turns
       .slice(-20)
@@ -4489,18 +4547,21 @@ Call record_turn_assessment ONCE right now for mode="${params.agentContext.mode}
       .join("\n");
 
     const mem = trimLearnerMemory(input.learnerMemory);
+    const checkResultsBlock = formatCheckResultsXml(input.checkResults);
     const lines = [
       mem ? `Learner preferences & background (use as defaults, not rigid rules):\n${mem}` : "",
       input.activeHabits.length ? `Active thinking moves:\n- ${input.activeHabits.slice(0, 8).join("\n- ")}` : "",
       `Learner opening prompt/attempt:\n${input.initial.trim() || "(see attached sketch)"}`,
       thread ? `Exchange so far:\n${thread}` : "",
+      checkResultsBlock,
       input.reply?.trim() ? `Learner latest reply:\n${input.reply.trim()}` : "",
     ].filter(Boolean);
 
     const fullUser = lines.join("\n\n");
-    const deltaUser = input.reply?.trim()
+    const rawDeltaReply = input.reply?.trim()
       ? `Learner latest reply:\n${input.reply.trim()}`
       : `Learner latest reply:\n${input.initial.trim() || "(see attached sketch)"}`;
+    const deltaUser = checkResultsBlock ? `${checkResultsBlock}\n\n${rawDeltaReply}` : rawDeltaReply;
     const expectedPriorTurns = Math.ceil(input.turns.length / 2);
 
     const userContent: unknown = input.sketchDataUrl
@@ -4522,7 +4583,7 @@ Call record_turn_assessment ONCE right now for mode="${params.agentContext.mode}
           ...input.agentContext!,
           learnerText: input.reply?.trim() || input.initial,
         };
-        let mdOut: { message: string; stagedPlan: StagedTurnPlan; trace?: AgyTurnTrace; ttftProseMs?: number; proseMs?: number; worker: PerfWorker };
+        let mdOut: { raw: string; message: string; stagedPlan: StagedTurnPlan; trace?: AgyTurnTrace; ttftProseMs?: number; proseMs?: number; worker: PerfWorker };
         if (this.agyWorker) {
           mdOut = await this.askMarkdownWithTrace({
             fallbackWorker: this.agyWorker,
@@ -4561,7 +4622,8 @@ Call record_turn_assessment ONCE right now for mode="${params.agentContext.mode}
         proseMs = mdOut.proseMs;
         tailJsonMs = 0;
         workerKind = mdOut.worker;
-        const msg = mdOut.message.trim();
+        const parsedExp = parseExploreTurnPayload(mdOut.raw || mdOut.message);
+        const msg = parsedExp.message.trim();
         if (msg) {
           this.emitPerf(
             this.buildPerf(t0, "explore", this.exploreModel, workerKind, true, {
@@ -4576,6 +4638,9 @@ Call record_turn_assessment ONCE right now for mode="${params.agentContext.mode}
           );
           return {
             message: msg,
+            ...(parsedExp.check ? { check: parsedExp.check } : {}),
+            ...(parsedExp.branches ? { branches: parsedExp.branches } : {}),
+            ...(parsedExp.title ? { title: parsedExp.title } : {}),
             suggested_units: mdOut.stagedPlan.candidateUnits.map((u) => ({
               text: u.text,
               kind: u.kind,
@@ -4627,13 +4692,9 @@ Call record_turn_assessment ONCE right now for mode="${params.agentContext.mode}
           onTextReset: callbacks?.onTextReset,
         });
       }
-      const parsed = parseJudgeJson<{
-        message?: string;
-        title?: string | null;
-        rep_fix?: { reworded_unit?: string | null; improved_prompt?: string | null; recommended_grade?: string | null } | null;
-      }>(raw);
-      if (parsed && typeof parsed.message === "string" && parsed.message.trim()) {
-        const title = typeof parsed.title === "string" && parsed.title.trim() ? parsed.title.trim().slice(0, 60) : undefined;
+      const parsed = parseExploreTurnPayload(raw);
+      if (parsed.message) {
+        const title = parsed.title;
         let rep_fix: ExploreRepFix | undefined;
         if (input.repContext && parsed.rep_fix && typeof parsed.rep_fix === "object") {
           const reworded =
@@ -4668,7 +4729,9 @@ Call record_turn_assessment ONCE right now for mode="${params.agentContext.mode}
           onPerf,
         );
         return {
-          message: parsed.message.trim(),
+          message: parsed.message,
+          ...(parsed.check ? { check: parsed.check } : {}),
+          ...(parsed.branches ? { branches: parsed.branches } : {}),
           ...(title ? { title } : {}),
           suggested_units: [],
           ...(rep_fix ? { rep_fix } : {}),
