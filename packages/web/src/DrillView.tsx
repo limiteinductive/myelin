@@ -1182,7 +1182,6 @@ export function DrillView() {
     if (filledBlankCount() > 0) {
       const note = draft().trim();
       const text = assembleFilledStarter(b.starter, blankValues(), note);
-      if (note) setDraftFor(sessionKey(), "");
       await submitBeat(text, { submittedStarter: true });
       return;
     }
@@ -1823,11 +1822,12 @@ export function DrillView() {
 
   const submitBeat = async (
     overrideText?: string,
-    opts?: { showPivot?: boolean; clarify?: boolean; submittedStarter?: boolean; fromDeck?: boolean },
+    opts?: { showPivot?: boolean; clarify?: boolean; submittedStarter?: boolean; fromDeck?: boolean; preserveComposer?: boolean },
   ) => {
     const showPivot = Boolean(opts?.showPivot);
     const clarify = Boolean(opts?.clarify);
     const submittedStarter = Boolean(opts?.submittedStarter);
+    const preserveComposer = Boolean(opts?.preserveComposer);
     const beatKind: Beat["kind"] = clarify ? "clarify" : submittedStarter ? "starter" : undefined;
     const hasOverride = typeof overrideText === "string" && overrideText.trim().length > 0;
     if (!hasOverride && !showPivot && !canSubmit()) return;
@@ -1844,7 +1844,7 @@ export function DrillView() {
       : showPivot
         ? prevDraft || "Show answer."
         : prevDraft;
-    const rawCitations = hasOverride ? [] : snapshot(citations());
+    const rawCitations = preserveComposer ? [] : snapshot(citations());
     const pendingCitations: Citation[] = rawCitations;
     const payloadText = formatCitedMessage(pendingCitations, text);
     const priorBeats = snapshot(beats());
@@ -1881,7 +1881,7 @@ export function DrillView() {
     if (isFreshExplore) {
       practice.updateExplore((d) => {
         d.beats.push(pendingBeat);
-        if (!hasOverride) {
+        if (!preserveComposer) {
           d.draft = "";
           d.citations = [];
         }
@@ -1890,7 +1890,7 @@ export function DrillView() {
       practice.updateUnitSession(ownerKey, (d) => {
         if (!clarify && latencyMs !== null) d.activeMs = latencyMs;
         d.beats.push(pendingBeat);
-        if (!hasOverride) {
+        if (!preserveComposer) {
           if (!clarify) d.draft = "";
           d.citations = [];
         }
@@ -1946,8 +1946,8 @@ export function DrillView() {
           const idx = list.findIndex((b) => b.pending && b.pendingId === pendingId);
           if (idx >= 0) list.splice(idx, 1);
         });
-        if (!disposed && !hasOverride) {
-          setDraftFor(ownerKey, text);
+        if (!disposed && !preserveComposer) {
+          setDraftFor(ownerKey, hasOverride ? prevDraft : text);
           if (rawCitations.length > 0) {
             updateCitationsFor(ownerKey, (list) => {
               if (list.length === 0) list.push(...rawCitations);
@@ -1997,7 +1997,14 @@ export function DrillView() {
         ...(branches && branches.length > 0 ? { branches } : {}),
         ...(annotations && annotations.length > 0 ? { annotations } : {}),
         ...(added && added.length > 0 ? { added } : {}),
-        ...(failed ? { failed: true } : {}),
+        ...(failed
+          ? {
+              failed: true,
+              ...(showPivot ? { showPivot: true } : {}),
+              ...(turnId ? { turnId } : {}),
+              ...(typeof expectedRevision === "number" ? { expectedRevision } : {}),
+            }
+          : {}),
       };
       if (out.kind === "explore" && out.exploration && isFreshExplore && !failed) {
         practice.promoteExploreToSaved(out.exploration, settled);
@@ -2040,8 +2047,8 @@ export function DrillView() {
           const idx = list.findIndex((b) => b.pending && b.pendingId === pendingId);
           if (idx >= 0) list.splice(idx, 1);
         });
-        if (!disposed && !hasOverride) {
-          setDraftFor(ownerKey, text);
+        if (!disposed && !preserveComposer) {
+          setDraftFor(ownerKey, hasOverride ? prevDraft : text);
           if (rawCitations.length > 0) {
             updateCitationsFor(ownerKey, (list) => {
               if (list.length === 0) list.push(...rawCitations);
@@ -2221,7 +2228,14 @@ export function DrillView() {
         ...(branches && branches.length > 0 ? { branches } : {}),
         ...(annotations && annotations.length > 0 ? { annotations } : {}),
         ...(added && added.length > 0 ? { added } : {}),
-        ...(failed ? { failed: true } : {}),
+        ...(failed
+          ? {
+              failed: true,
+              ...(target.showPivot ? { showPivot: true } : {}),
+              ...(retryTurnId ? { turnId: retryTurnId } : {}),
+              ...(typeof retryExpectedRevision === "number" ? { expectedRevision: retryExpectedRevision } : {}),
+            }
+          : {}),
       };
       if (out.kind === "explore" && out.exploration && isFreshExplore && !failed) {
         practice.promoteExploreToSaved(out.exploration, settled);
@@ -2290,7 +2304,11 @@ export function DrillView() {
     if (list.length === 0) return;
     const lastIdx = list.length - 1;
     const last = list[lastIdx];
-    if (!last || last.pending || !last.failed || !last.turnId || !last.interrupted) return;
+    if (!last || last.pending || !last.failed || !last.turnId) return;
+    const isResumable =
+      last.interrupted === true ||
+      (last.interrupted === undefined && /interrupted before response finished/i.test(last.coach || ""));
+    if (!isResumable) return;
     const resumeKey = `${sessionKey()}:${last.turnId}`;
     if (autoResumedTurnKeys.has(resumeKey)) return;
     autoResumedTurnKeys.add(resumeKey);
@@ -2812,6 +2830,7 @@ export function DrillView() {
           ? `${res.message}\n\n**Applied:** ${fix.changes.join(" · ")}`
           : res.message;
       const resolved: Beat = {
+        ...(res.post_turn_id ? { serverTurnId: res.post_turn_id } : {}),
         user: q,
         ...(pendingCitations.length > 0 ? { citations: pendingCitations } : {}),
         coach: coachMessage,
@@ -4109,8 +4128,8 @@ export function DrillView() {
                             busy={busy()}
                             onSelectChoice={(chk, cIdx, choice) => selectBeatCheckChoice("beats", idx(), chk, cIdx, choice)}
                             onDontKnow={(chk, cIdx) => selectBeatCheckChoice("beats", idx(), chk, cIdx, null)}
-                            onAskWhy={(qText, hasMore) => void submitBeat(qText, { fromDeck: hasMore })}
-                            onSelectBranch={(branchTitle) => void submitBeat(branchTitle)}
+                            onAskWhy={(qText, hasMore) => void submitBeat(qText, { fromDeck: hasMore, preserveComposer: true })}
+                            onSelectBranch={(branchTitle) => void submitBeat(branchTitle, { preserveComposer: true })}
                             onDeckInteract={noteDeckInteract}
                           />
                         </Show>

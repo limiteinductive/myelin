@@ -2595,6 +2595,7 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
     store.catchUp();
     const body = (await c.req.json().catch(() => null)) as {
       _turn_id?: string;
+      expected_revision?: number;
       client_req_id?: string;
       exploration_id?: string | null;
       mode?: "explore" | "post_rep";
@@ -2864,15 +2865,6 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
       let exploration: ExplorationRecord | undefined;
       let savedTurnIndex = 0;
 
-      const fixPreview =
-        changes.length > 0
-          ? {
-              changes,
-              ...(appliedGrade ? { grade: appliedGrade } : {}),
-              ...(effectiveText !== originalUnitText ? { reworded_unit: effectiveText } : {}),
-            }
-          : undefined;
-
       store.runInTransaction(() => {
         if (repUnit && willReword && res.rep_fix?.reworded_unit) {
           store.append([
@@ -2897,6 +2889,16 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
               { id: uuidv7(fixNow + 2), device_id: DRILL_DEVICE, ts: fixNow + 2 },
             ),
           ]);
+          const after = scoreAll(store.state, store.scheduler, fixNow + 3, store.listUnitDueOverrides());
+          nextInMs = after.scores.get(repUnit.id)?.next_in_ms ?? null;
+        }
+        if (changes.length > 0) {
+          rep_fix_applied = {
+            changes,
+            ...(appliedGrade ? { grade: appliedGrade } : {}),
+            ...(nextInMs !== undefined ? { next_in_ms: nextInMs } : {}),
+            ...(effectiveText !== originalUnitText ? { reworded_unit: effectiveText } : {}),
+          };
         }
         if (!res.failed && res.prereq_links?.length) {
           appendStagedPrereqLinks(store, res.prereq_links, fixNow);
@@ -2904,11 +2906,15 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
 
         const exploreAffordances = pickExploreAffordances(res);
         const canonicalTurnId = typeof body?._turn_id === "string" && body._turn_id.trim() ? body._turn_id.trim() : null;
+        const expectedPostRevision =
+          typeof body?.expected_revision === "number" && Number.isFinite(body.expected_revision)
+            ? body.expected_revision
+            : undefined;
 
         // Persist post-rep follow-up durably onto `drill_attempts.post_turns_json` (never touching practice turns or assistance_count).
-        // When invoked via a canonical idempotent turn (`_turn_id`), commit the turn, revision, and replayable receipt atomically.
+        // When invoked via a canonical idempotent turn (`_turn_id`), commit the turn, revision, and complete replayable receipt atomically.
         if (!isStandaloneExploration && postAttemptId && !res.failed && store.getAttempt(postAttemptId)) {
-          const postTurnId = uuidv7(now + 1);
+          const postTurnId = canonicalTurnId || uuidv7(now + 1);
           const updatedAttempt = store.appendAttemptPostTurn(
             postAttemptId,
             {
@@ -2916,10 +2922,11 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
               user: userText,
               coach: res.message,
               ...exploreAffordances,
-              ...(fixPreview ? { rep_fix_applied: fixPreview } : {}),
+              ...(rep_fix_applied ? { rep_fix_applied } : {}),
             },
             {
               now,
+              ...(expectedPostRevision !== undefined ? { expectedRevision: expectedPostRevision } : {}),
               ...(appliedGrade ? { updatedGrade: appliedGrade } : {}),
               ...(canonicalTurnId
                 ? {
@@ -3021,10 +3028,6 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
         scheduleIdleCrystallize(user.id, store, expId);
       }
 
-      if (repUnit && willAdjustGrade) {
-        const after = scoreAll(store.state, store.scheduler, fixNow + 3, store.listUnitDueOverrides());
-        nextInMs = after.scores.get(repUnit.id)?.next_in_ms ?? null;
-      }
       if (repUnit && willReword && res.rep_fix?.reworded_unit) {
         judge.invalidateUnitCache(repUnit.id, user.id);
         store.abandonUntouchedActiveAttempts(repUnit.id, fixNow + 4);
@@ -3046,14 +3049,6 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
           nextModality,
         );
         store.abandonUntouchedActiveAttempts(repUnit.id, fixNow + 4);
-      }
-      if (changes.length > 0) {
-        rep_fix_applied = {
-          changes,
-          ...(appliedGrade ? { grade: appliedGrade } : {}),
-          ...(nextInMs !== undefined ? { next_in_ms: nextInMs } : {}),
-          ...(effectiveText !== originalUnitText ? { reworded_unit: effectiveText } : {}),
-        };
       }
 
       // Fire lightweight Turn-1 title sidecar only (never writes units per turn).
@@ -4263,7 +4258,7 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
         if (t.coach.trim()) priorClarifyTurns.push({ role: "assistant", text: t.coach });
       }
       return respondMaybeStream(c, async (onText, onPerf, signal, streamEvents) => {
-        const clarifyTurnId = uuidv7(nowClarify + 1);
+        const clarifyTurnId = (typeof body._turn_id === "string" && body._turn_id.trim()) || uuidv7(nowClarify + 1);
         const clarifyAttemptState = normalizeAttemptState(
           existingAttempt?.attempt_state,
           checkExerciseV2,
@@ -4397,7 +4392,7 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
           : undefined;
 
 
-    const checkTurnId = uuidv7(now + 1);
+    const checkTurnId = (typeof body._turn_id === "string" && body._turn_id.trim()) || uuidv7(now + 1);
     const checkAttemptState = normalizeAttemptState(
       existingAttempt?.attempt_state,
       checkExerciseV2,
@@ -4968,7 +4963,7 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
       priorClarifyTurns.push(...turns);
       const totalCommittedTurns = (existingAttempt?.turns ?? []).filter((t) => !t.failed).length;
       return respondMaybeStream(c, async (onText, onPerf, signal, streamEvents) => {
-        const clarifyTurnId = uuidv7(now + 1);
+        const clarifyTurnId = (typeof body._turn_id === "string" && body._turn_id.trim()) || uuidv7(now + 1);
         const clarifyAttemptState = normalizeAttemptState(
           existingAttempt?.attempt_state,
           followupExerciseV2,
@@ -5098,7 +5093,7 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
       ? existingAttempt.turns.filter((t) => !t.failed).length
       : undefined;
 
-    const followupTurnId = uuidv7(now + 1);
+    const followupTurnId = (typeof body._turn_id === "string" && body._turn_id.trim()) || uuidv7(now + 1);
     const followupAttemptState = normalizeAttemptState(
       existingAttempt?.attempt_state,
       followupExerciseV2,
@@ -5606,7 +5601,6 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
       super(typeof body.error === "string" ? body.error : `HTTP ${status}`);
     }
   }
-  const appBootedAt = Date.now();
   const activeTurnRuns = new Map<string, ActiveTurnRun>();
 
   function attachToTurnRun(c: Context, live: ActiveTurnRun, wantStream: boolean) {
@@ -5794,13 +5788,16 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
         return attachToTurnRun(c, existingLive, wantStream);
       }
 
-      let claim = store.claimTurnRequest({
+      const claim = store.claimTurnRequest({
         attemptId,
         turnId,
         payloadHash,
         expectedRevision: hasExpectedRevision ? body.expected_revision! : currentRevision,
         enforceRevision: hasExpectedRevision,
       });
+      if (claim.status === "conflict") {
+        return c.json({ error: "turn_id already used with different payload" }, 409);
+      }
       if (claim.status === "in_progress") {
         const live = activeTurnRuns.get(runKey);
         if (live) {
@@ -5809,26 +5806,7 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
           }
           return attachToTurnRun(c, live, wantStream);
         }
-        // Only reclaim an unexpired lease if it was written before this server process booted
-        // (guaranteed orphaned by a prior restart/crash, never stepping on another live worker).
-        const receiptRow = store.getTurnRequest(attemptId, turnId);
-        if (receiptRow && receiptRow.updated_at < appBootedAt) {
-          store.failTurnRequest(attemptId, turnId);
-          claim = store.claimTurnRequest({
-            attemptId,
-            turnId,
-            payloadHash,
-            expectedRevision: hasExpectedRevision ? body.expected_revision! : currentRevision,
-            enforceRevision: hasExpectedRevision,
-          });
-        }
-      }
-      if (claim.status === "conflict") {
-        return c.json({ error: "turn_id already used with different payload" }, 409);
-      }
-      if (claim.status === "in_progress") {
-        const live = activeTurnRuns.get(runKey);
-        if (live) return attachToTurnRun(c, live, wantStream);
+        // Never steal an unexpired lease belonging to another live app instance; wait for lease expiry or completion.
         return c.json({ error: "turn already in progress" }, 409);
       }
       if (claim.status === "completed") {
@@ -5883,6 +5861,7 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
       targetPath = `/api/drill/explore${streamQuery}`;
       targetBody = {
         ...(turnId ? { _turn_id: turnId } : {}),
+        ...(expectedRevisionForward !== undefined ? { expected_revision: expectedRevisionForward } : {}),
         mode: "post_rep",
         initial: `Completed practice on: ${repPrompt} (Unit: ${unit?.text ?? unitId})`,
         reply: body.text ?? "",

@@ -811,7 +811,7 @@ export function submitAttemptTurn(
     },
     onDelta,
     onStatus,
-    { idempotent: Boolean(payload.turn_id) },
+    { idempotent: Boolean(payload.turn_id?.trim()) },
   );
 }
 

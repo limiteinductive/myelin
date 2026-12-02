@@ -4528,8 +4528,9 @@ Call record_turn_assessment ONCE right now for mode="${params.agentContext.mode}
           ...(hasFix && repFix ? { rep_fix: repFix } : {}),
         };
       }
-      if (raw.trim()) {
-        return { message: raw.trim(), suggested_units: [] };
+      const fallbackProse = unwrapPossibleJsonMarkdown(raw);
+      if (fallbackProse) {
+        return { message: fallbackProse, suggested_units: [] };
       }
     } catch (err) {
       if (isAbortError(err) || signal?.aborted) {
@@ -4798,7 +4799,8 @@ Call record_turn_assessment ONCE right now for mode="${params.agentContext.mode}
           ...(rep_fix ? { rep_fix } : {}),
         };
       }
-      if (raw.trim()) {
+      const fallbackExploreProse = unwrapPossibleJsonMarkdown(raw);
+      if (fallbackExploreProse) {
         this.emitPerf(
           this.buildPerf(t0, "explore", this.exploreModel, workerKind, true, {
             trace: agyTrace,
@@ -4807,7 +4809,7 @@ Call record_turn_assessment ONCE right now for mode="${params.agentContext.mode}
           }),
           onPerf,
         );
-        return { message: raw.trim(), suggested_units: [] };
+        return { message: fallbackExploreProse, suggested_units: [] };
       }
       this.emitPerf(this.buildPerf(t0, "explore", this.exploreModel, workerKind, false, { trace: agyTrace, error: "empty response" }), onPerf);
     } catch (err) {

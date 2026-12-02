@@ -27,16 +27,22 @@ export function isFailedBeat(b: Beat): boolean {
 /** Normalizes a beat's check list (or legacy single `check`), ensuring every item has a unique `id`. */
 export function normalizeBeatChecks(checks?: readonly ExploreCheck[], legacyCheck?: ExploreCheck): ExploreCheck[] {
   const raw = checks && checks.length > 0 ? checks : legacyCheck ? [legacyCheck] : [];
-  const used = new Set<string>();
-  for (const c of raw) {
-    if (c.id) used.add(c.id);
+  // Keep the first occurrence of each explicit ID; deduplicate any repeated or missing IDs with unused c1..cN.
+  const reserved = new Set<string>();
+  const keepExplicitAt = new Set<number>();
+  for (let i = 0; i < raw.length; i++) {
+    const id = raw[i]?.id?.trim();
+    if (id && !reserved.has(id)) {
+      reserved.add(id);
+      keepExplicitAt.add(i);
+    }
   }
   let nextNum = 1;
-  return raw.map((c) => {
-    if (c.id) return c;
-    while (used.has(`c${nextNum}`)) nextNum += 1;
+  return raw.map((c, i) => {
+    if (keepExplicitAt.has(i)) return c;
+    while (reserved.has(`c${nextNum}`)) nextNum += 1;
     const id = `c${nextNum}`;
-    used.add(id);
+    reserved.add(id);
     nextNum += 1;
     return { ...c, id };
   });

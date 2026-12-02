@@ -372,27 +372,88 @@ describe("PR 1A: durable post-rep turns, atomic transactions, learning_changes &
     expect(turn1Replay.status).toBe(200);
     expect(store.getAttempt(attemptId)?.post_turns?.length).toBe(1);
 
-    // Second post-rep turn.
-    const turn2Res = await app.request("/api/drill/explore", {
+    // Two concurrent distinct post-rep turns with the SAME expected_revision:
+    // admission passes for both, and commit-time optimistic concurrency MUST reject one with 409!
+    const [raceA, raceB] = await Promise.all([
+      app.request("/api/drill/turn", {
+        method: "POST",
+        headers: authed({ "content-type": "application/json" }),
+        body: JSON.stringify({
+          attempt_id: attemptId,
+          turn_id: uuidv7(),
+          expected_revision: 2,
+          intent: "post_rep",
+          text: "Does this also guarantee M2 >= 0 in floating point?",
+        }),
+      }),
+      app.request("/api/drill/turn", {
+        method: "POST",
+        headers: authed({ "content-type": "application/json" }),
+        body: JSON.stringify({
+          attempt_id: attemptId,
+          turn_id: uuidv7(),
+          expected_revision: 2,
+          intent: "post_rep",
+          text: "Concurrent stale revision floating point follow-up",
+        }),
+      }),
+    ]);
+    expect([raceA.status, raceB.status].sort()).toEqual([200, 409]);
+    expect(store.getAttempt(attemptId)?.post_turns?.length).toBe(2);
+
+    // Second app instance against the same DB MUST NOT steal an unexpired in_progress lease!
+    let releaseSlowTurn!: () => void;
+    const slowGate = new Promise<void>((r) => {
+      releaseSlowTurn = r;
+    });
+    const slowJudge = new FastJudge({
+      apiKey: "test-key",
+      fetchFn: async () => {
+        await slowGate;
+        return new Response(
+          JSON.stringify({ choices: [{ message: { content: JSON.stringify({ message: "Slow single winner." }) } }] }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      },
+    });
+    const app1 = createApp({ registry, stores, judge: slowJudge, dataDir: dir });
+    const app2 = createApp({ registry, stores, judge: slowJudge, dataDir: dir });
+    const sharedTurnId = uuidv7();
+    const firstInFlight = app1.request("/api/drill/turn", {
       method: "POST",
       headers: authed({ "content-type": "application/json" }),
       body: JSON.stringify({
-        mode: "post_rep",
-        initial: "Completed practice on: Derive Welford's online variance update.",
-        turns: [],
-        reply: "Does this also guarantee M2 >= 0 in floating point?",
-        rep_context: { attempt_id: attemptId, unit_id, depth: "rebuild", prompt: "Derive Welford's online variance update.", grade: "good" },
+        attempt_id: attemptId,
+        turn_id: sharedTurnId,
+        intent: "post_rep",
+        text: "Multi-instance single winner test",
       }),
     });
-    expect(turn2Res.status).toBe(200);
-    expect(store.getAttempt(attemptId)?.post_turns?.length).toBe(2);
+    // Wait a tick so app1 claims the SQLite lease.
+    await new Promise((r) => setTimeout(r, 20));
+    const secondAttempt = await app2.request("/api/drill/turn", {
+      method: "POST",
+      headers: authed({ "content-type": "application/json" }),
+      body: JSON.stringify({
+        attempt_id: attemptId,
+        turn_id: sharedTurnId,
+        intent: "post_rep",
+        text: "Multi-instance single winner test",
+      }),
+    });
+    expect(secondAttempt.status).toBe(409);
+    expect((await secondAttempt.json()) as { error?: string }).toMatchObject({ error: "turn already in progress" });
+    releaseSlowTurn();
+    const firstDone = await firstInFlight;
+    expect(firstDone.status).toBe(200);
+    expect(store.getAttempt(attemptId)?.post_turns?.length).toBe(3);
 
     // GET /api/drill/attempts/:id returns authoritative attempt with post_turns.
     const getAttRes = await app.request(`/api/drill/attempts/${attemptId}`, { headers: authed() });
     expect(getAttRes.status).toBe(200);
     const getAttBody = (await getAttRes.json()) as { attempt: { post_turns: unknown[]; revision: number } };
-    expect(getAttBody.attempt.post_turns.length).toBe(2);
-    expect(getAttBody.attempt.revision).toBe(3);
+    expect(getAttBody.attempt.post_turns.length).toBe(3);
+    expect(getAttBody.attempt.revision).toBe(4);
 
     // GET /api/drill/queue exposes recent_attempts with post_turns for cross-device hydration.
     const queueRes = await app.request("/api/drill/queue", { headers: authed() });
@@ -400,7 +461,7 @@ describe("PR 1A: durable post-rep turns, atomic transactions, learning_changes &
     const queueBody = (await queueRes.json()) as { recent_attempts: { attempt_id: string; post_turns: unknown[] }[] };
     const hydrated = queueBody.recent_attempts.find((a) => a.attempt_id === attemptId);
     expect(hydrated).toBeTruthy();
-    expect(hydrated?.post_turns.length).toBe(2);
+    expect(hydrated?.post_turns.length).toBe(3);
 
     // Idempotent promotion: calling /promote twice returns the exact same Exploration!
     const promo1 = await app.request(`/api/drill/attempts/${attemptId}/promote`, {
@@ -417,8 +478,8 @@ describe("PR 1A: durable post-rep turns, atomic transactions, learning_changes &
       already_promoted: boolean;
     };
     expect(p1Body.already_promoted).toBe(false);
-    // Origin prompt + 1 drill turn + 2 post_turns = 4 turns!
-    expect(p1Body.exploration.turns.length).toBe(4);
+    // Origin prompt + 1 drill turn + 3 post_turns = 5 turns!
+    expect(p1Body.exploration.turns.length).toBe(5);
     // Regression: promotion preserves check_context, checks, and branches on promoted post-rep turns!
     const promotedPostTurn = p1Body.exploration.turns[2]!;
     expect(promotedPostTurn.check_context).toContain("M_{2,k}");

@@ -84,4 +84,17 @@ describe("sse frame parser", () => {
     parser.flush();
     expect(out).toEqual([{ event: "done", data: '{"ok":true}' }]);
   });
+
+  it("handles CR-only SSE frames and CRLF split across chunks", () => {
+    const out: SseFrame[] = [];
+    const parser = createSseParser((f) => out.push(f));
+    parser.push('event: delta\rdata: {"text":"a"}\r\revent: done\r');
+    expect(out).toEqual([{ event: "delta", data: '{"text":"a"}' }]);
+    // Next chunk starts with \n completing CRLF, not a blank line!
+    parser.push('\ndata: {"ok":true}\r\n\r\n');
+    expect(out).toEqual([
+      { event: "delta", data: '{"text":"a"}' },
+      { event: "done", data: '{"ok":true}' },
+    ]);
+  });
 });

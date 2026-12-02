@@ -20,6 +20,13 @@ describe("ExploreAffordances helpers", () => {
     ]);
     expect(checks.map((c) => c.id)).toEqual(["c2", "c1", "c3"]);
 
+    // Regression: pre-fix persisted decks with duplicate explicit IDs also deduplicate cleanly.
+    const dupes = normalizeBeatChecks([
+      { id: "c2", prompt: "First" },
+      { id: "c2", prompt: "Second" },
+    ]);
+    expect(dupes.map((c) => c.id)).toEqual(["c2", "c1"]);
+
     const legacy = normalizeBeatChecks(undefined, { prompt: "Legacy single" });
     expect(legacy).toEqual([{ id: "c1", prompt: "Legacy single" }]);
   });

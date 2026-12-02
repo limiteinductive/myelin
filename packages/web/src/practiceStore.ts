@@ -65,6 +65,8 @@ export interface Beat {
   pendingId?: string;
   /** Durable idempotency receipt key persisted before sending so retries replay cleanly. */
   turnId?: string;
+  /** Durable server-assigned turn ID (e.g. post_turn_id / stored turn id) for exact reconciliation. */
+  serverTurnId?: string;
   /** Optimistic-concurrency attempt revision captured before sending this turn. */
   expectedRevision?: number;
   /** Preserves reveal/show-answer intent across retries so retry never turns a reveal into a graded check. */
@@ -79,6 +81,8 @@ export interface Beat {
 export interface UnitSession {
   scheduler: string;
   attemptId?: string;
+  /** Attempt ID already accounted for in sitting completion (prevents double-counting on concurrent refresh + response). */
+  completedAttemptId?: string;
   revision?: number;
   promotedExplorationId?: string | null;
   activeMs?: number;
@@ -277,6 +281,9 @@ function normalizeSession(s: Partial<UnitSession> | null | undefined): UnitSessi
   return {
     scheduler: typeof s.scheduler === "string" ? s.scheduler : "rwkv",
     ...(typeof s.attemptId === "string" && s.attemptId ? { attemptId: s.attemptId } : {}),
+    ...(typeof s.completedAttemptId === "string" && s.completedAttemptId
+      ? { completedAttemptId: s.completedAttemptId }
+      : {}),
     ...(typeof s.revision === "number" && s.revision >= 0 ? { revision: s.revision } : {}),
     ...(typeof s.promotedExplorationId === "string" && s.promotedExplorationId
       ? { promotedExplorationId: s.promotedExplorationId }
@@ -993,6 +1000,9 @@ export function createPracticeStore(userId: string, opts: { autoLoad?: boolean }
       const key = `explore:${exp.id}`;
       const sess = emptyUnitSession();
       sess.beats = beats;
+      // Preserve any parked composer draft/citations (e.g. when promotion was triggered by a deck branch click).
+      sess.draft = s.explore.draft;
+      sess.citations = [...s.explore.citations];
       s.sessions[key] = sess;
       s.explore = emptyExploreSession();
       const idx = s.explorations.findIndex((x) => x.id === exp.id);
@@ -1181,7 +1191,21 @@ export function createPracticeStore(userId: string, opts: { autoLoad?: boolean }
     }
   };
 
-  const applySittingCompletion = (s: PracticeState, unitId: string, extraCreditedIds?: string[]) => {
+  const applySittingCompletion = (
+    s: PracticeState,
+    unitId: string,
+    extraCreditedIds?: string[],
+    attemptId?: string | null,
+  ) => {
+    const sess = s.sessions[unitId];
+    const resolvedAttemptId = attemptId || sess?.attemptId || sess?.passedVerdict?.attempt_id || undefined;
+    // Strictly once per attempt so a concurrent refreshQueue recovery and live HTTP response never double-count.
+    if (resolvedAttemptId && sess?.completedAttemptId === resolvedAttemptId) {
+      return;
+    }
+    if (sess && resolvedAttemptId) {
+      sess.completedAttemptId = resolvedAttemptId;
+    }
     s.justCompletedId = unitId;
     if (s.manualPracticeUnitId === unitId) s.manualPracticeUnitId = null;
     const verdict = s.sessions[unitId]?.passedVerdict ?? null;
@@ -1682,6 +1706,7 @@ export function createPracticeStore(userId: string, opts: { autoLoad?: boolean }
                   if (lb.turnId) trailingFailed.unshift(lb);
                 }
                 const serverBeats: Beat[] = a.turns.map((t) => ({
+                  ...(t.id ? { serverTurnId: t.id } : {}),
                   user: t.user,
                   ...(t.kind ? { kind: t.kind } : {}),
                   coach: t.coach,
@@ -1689,8 +1714,9 @@ export function createPracticeStore(userId: string, opts: { autoLoad?: boolean }
                   ...(t.annotations && t.annotations.length > 0 ? { annotations: t.annotations } : {}),
                   ...(t.added && t.added.length > 0 ? { added: t.added } : {}),
                 }));
-                const newServerTailUsers = new Set(a.turns.slice(settledLocalCount).map((t) => t.user));
-                const keptTrailing = trailingFailed.filter((lb) => !newServerTailUsers.has(lb.user));
+                // Only drop a local failed retry if its exact turnId was committed on the server (never by bare text!).
+                const committedServerTurnIds = new Set(a.turns.map((t) => t.id).filter((id): id is string => Boolean(id)));
+                const keptTrailing = trailingFailed.filter((lb) => !lb.turnId || !committedServerTurnIds.has(lb.turnId));
                 localSess.beats = [...serverBeats, ...keptTrailing];
                 if (typeof a.revision === "number") localSess.revision = a.revision;
                 if (typeof a.active_ms === "number" && a.active_ms > (localSess.activeMs ?? 0)) localSess.activeMs = a.active_ms;
@@ -1706,15 +1732,43 @@ export function createPracticeStore(userId: string, opts: { autoLoad?: boolean }
           if (ra.status !== "passed") continue;
           const q = itemsById.get(ra.unit_id);
           const localSess = s.sessions[ra.unit_id];
+          const prevPostPool = localSess ? snapshot(localSess.postBeats) : [];
+          const usedPostIndices = new Set<number>();
+          const findMatchingLocalPost = (t: (typeof ra.post_turns)[number], coachText: string, idx?: number): Beat | undefined => {
+            if (prevPostPool.length === 0) return undefined;
+            if (t.id) {
+              const byId = prevPostPool.findIndex((b, bi) => !usedPostIndices.has(bi) && b.serverTurnId === t.id);
+              if (byId >= 0) {
+                usedPostIndices.add(byId);
+                return prevPostPool[byId];
+              }
+            }
+            const firstPrompt = t.checks?.[0]?.prompt ?? t.check?.prompt ?? null;
+            const matches = (b: Beat | undefined): boolean => {
+              if (!b || b.user !== t.user || b.coach !== coachText) return false;
+              const bPrompt = b.checks?.[0]?.prompt ?? b.check?.prompt ?? null;
+              return !firstPrompt || !bPrompt || bPrompt === firstPrompt;
+            };
+            if (typeof idx === "number" && !usedPostIndices.has(idx) && matches(prevPostPool[idx])) {
+              usedPostIndices.add(idx);
+              return prevPostPool[idx];
+            }
+            const byContent = prevPostPool.findIndex((b, bi) => !usedPostIndices.has(bi) && matches(b));
+            if (byContent >= 0) {
+              usedPostIndices.add(byContent);
+              return prevPostPool[byContent];
+            }
+            return undefined;
+          };
           const toPostBeat = (t: (typeof ra.post_turns)[number], idx?: number): Beat => {
             const fix = t.rep_fix_applied;
             const coachText =
               fix && fix.changes.length > 0
                 ? `${t.coach}\n\n**Applied:** ${fix.changes.join(" · ")}`
                 : t.coach;
-            const candidateLocal = typeof idx === "number" ? localSess?.postBeats[idx] : undefined;
-            const prevLocal = candidateLocal && candidateLocal.user === t.user ? candidateLocal : undefined;
+            const prevLocal = findMatchingLocalPost(t, coachText, idx);
             return {
+              ...(t.id ? { serverTurnId: t.id } : {}),
               user: t.user,
               coach: coachText,
               ...(t.question ? { question: t.question } : {}),
@@ -1773,7 +1827,7 @@ export function createPracticeStore(userId: string, opts: { autoLoad?: boolean }
                   }));
                 }
                 localSess.passedVerdict = ra.result;
-                applySittingCompletion(s, ra.unit_id, ra.result.credited_unit_ids);
+                applySittingCompletion(s, ra.unit_id, ra.result.credited_unit_ids, ra.attempt_id);
               }
               clearedStale = true;
             }
@@ -1955,10 +2009,13 @@ export function createPracticeStore(userId: string, opts: { autoLoad?: boolean }
           } else if (existing && !existing.beats.some((b) => b.pending)) {
             // Merge server-persisted turns or added-unit badges in-place so Solid <For> keeps Beat
             // object identity (avoiding check-deck remounts) and never clobbers unsent local drafts.
+            const prevLocalSnapshot = snapshot(existing.beats);
+            const usedLocalIndices = new Set<number>();
             for (let i = 0; i < e.turns.length; i++) {
               const srvTurn = e.turns[i]!;
               const localBeat = existing.beats[i];
               if (localBeat && localBeat.user === srvTurn.user && localBeat.coach === srvTurn.coach) {
+                usedLocalIndices.add(i);
                 const srvAdded = srvTurn.added;
                 if (srvAdded && srvAdded.length > (localBeat.added?.length ?? 0)) {
                   localBeat.added = srvAdded;
@@ -1985,16 +2042,24 @@ export function createPracticeStore(userId: string, opts: { autoLoad?: boolean }
                   stageChanged = true;
                 }
               } else {
-                // Only preserve client-side check selections/citations when the turn still belongs to the same user message
-                // (never leak checkResults across index shifts when the 60-turn server window rolls forward).
-                const sameUser = Boolean(localBeat && localBeat.user === srvTurn.user);
+                // Only preserve client-side check selections/citations when an unused prior beat matches
+                // BOTH user and coach prose (plus first check prompt), never by bare user text or shifted index.
+                const srvFirstPrompt = srvTurn.checks?.[0]?.prompt ?? srvTurn.check?.prompt ?? null;
+                const matchIdx = prevLocalSnapshot.findIndex((b, bi) => {
+                  if (usedLocalIndices.has(bi)) return false;
+                  if (b.user !== srvTurn.user || b.coach !== srvTurn.coach) return false;
+                  const bPrompt = b.checks?.[0]?.prompt ?? b.check?.prompt ?? null;
+                  return !srvFirstPrompt || !bPrompt || bPrompt === srvFirstPrompt;
+                });
+                const matchedLocal = matchIdx >= 0 ? prevLocalSnapshot[matchIdx] : undefined;
+                if (matchIdx >= 0) usedLocalIndices.add(matchIdx);
                 const nextBeat: Beat = {
-                  ...(sameUser && localBeat?.citations ? { citations: localBeat.citations } : {}),
-                  ...(sameUser && localBeat?.sketch ? { sketch: localBeat.sketch } : {}),
-                  ...(sameUser && localBeat?.checkResult
-                    ? { checkResult: localBeat.checkResult, checkResultSent: localBeat.checkResultSent }
+                  ...(matchedLocal?.citations ? { citations: matchedLocal.citations } : {}),
+                  ...(matchedLocal?.sketch ? { sketch: matchedLocal.sketch } : {}),
+                  ...(matchedLocal?.checkResult
+                    ? { checkResult: matchedLocal.checkResult, checkResultSent: matchedLocal.checkResultSent }
                     : {}),
-                  ...(sameUser && localBeat?.checkResults ? { checkResults: localBeat.checkResults } : {}),
+                  ...(matchedLocal?.checkResults ? { checkResults: matchedLocal.checkResults } : {}),
                   user: srvTurn.user,
                   coach: srvTurn.coach,
                   ...(srvTurn.question ? { question: srvTurn.question } : {}),

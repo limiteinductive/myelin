@@ -14,13 +14,13 @@ export interface ByteStreamLike {
 
 /**
  * Parses one raw SSE frame block into `{ event, data }`, or `null` if it carries no `data:` lines
- * (such as comments or empty keepalives). Follows the WHATWG SSE rule of stripping at most one
- * leading space after `data:`.
+ * (such as comments or empty keepalives). Supports LF, CRLF, and CR line endings per WHATWG SSE,
+ * stripping at most one leading space after `data:`.
  */
 export function parseSseFrame(frame: string): SseFrame | null {
   let event = "message";
   const dataLines: string[] = [];
-  for (const line of frame.split(/\r?\n/)) {
+  for (const line of frame.split(/\r\n|\r|\n/)) {
     if (line.startsWith("event:")) {
       const name = line.slice(6).trim();
       if (name) event = name;
@@ -33,32 +33,74 @@ export function parseSseFrame(frame: string): SseFrame | null {
 }
 
 /**
- * Stateful incremental SSE frame parser for streaming UTF-8 text chunks.
- * Splits on CRLF or LF double-newlines and delivers each complete `{ event, data }` frame via `onFrame`.
+ * Stateful incremental WHATWG SSE parser for streaming UTF-8 text chunks.
+ * Supports LF, CRLF, and CR-only line endings (including CRLF split across chunk boundaries)
+ * and delivers each complete `{ event, data }` frame via `onFrame`.
  */
 export function createSseParser(onFrame: (frame: SseFrame) => void): {
   push(chunk: string): void;
   flush(): void;
 } {
   let buf = "";
-  const drain = (flush: boolean) => {
-    let idx = buf.search(/\r?\n\r?\n/);
-    while (idx !== -1) {
-      const raw = buf.slice(0, idx);
-      const delimLen = buf.slice(idx).match(/^\r?\n\r?\n/)?.[0].length ?? 2;
-      buf = buf.slice(idx + delimLen);
-      if (raw.trim()) {
-        const parsed = parseSseFrame(raw);
-        if (parsed) onFrame(parsed);
-      }
-      idx = buf.search(/\r?\n\r?\n/);
-    }
-    if (flush && buf.trim()) {
-      const parsed = parseSseFrame(buf);
-      buf = "";
-      if (parsed) onFrame(parsed);
+  let event = "message";
+  let dataLines: string[] = [];
+
+  const dispatch = () => {
+    if (dataLines.length > 0) {
+      const frame: SseFrame = { event, data: dataLines.join("\n") };
+      event = "message";
+      dataLines = [];
+      onFrame(frame);
+    } else {
+      event = "message";
     }
   };
+
+  const processLine = (line: string) => {
+    if (line === "") {
+      dispatch();
+      return;
+    }
+    if (line.startsWith("event:")) {
+      const name = line.slice(6).trim();
+      if (name) event = name;
+    } else if (line.startsWith("data:")) {
+      dataLines.push(line.charCodeAt(5) === 32 ? line.slice(6) : line.slice(5));
+    }
+  };
+
+  const drain = (flush: boolean) => {
+    let i = 0;
+    let lineStart = 0;
+    const len = buf.length;
+    while (i < len) {
+      const ch = buf.charCodeAt(i);
+      if (ch === 13 /* \r */) {
+        if (i + 1 === len && !flush) {
+          // Hold trailing CR until next chunk so CRLF across chunk boundary is never split into CR + LF.
+          break;
+        }
+        processLine(buf.slice(lineStart, i));
+        i += i + 1 < len && buf.charCodeAt(i + 1) === 10 /* \n */ ? 2 : 1;
+        lineStart = i;
+      } else if (ch === 10 /* \n */) {
+        processLine(buf.slice(lineStart, i));
+        i += 1;
+        lineStart = i;
+      } else {
+        i += 1;
+      }
+    }
+    buf = buf.slice(lineStart);
+    if (flush) {
+      if (buf.length > 0) {
+        processLine(buf);
+        buf = "";
+      }
+      dispatch();
+    }
+  };
+
   return {
     push(chunk: string) {
       if (!chunk) return;
