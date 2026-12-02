@@ -1895,6 +1895,14 @@ export class EventStore {
     });
   }
 
+  /** Manually graduates/dismisses a single diagnostic note (e.g. from the Active Reflexes rail). */
+  dismissDiagnosticNote(id: string, now = Date.now()): boolean {
+    const res = this.db
+      .prepare("UPDATE diagnostic_notes SET status = 'graduated', updated_at = ? WHERE id = ? AND status = 'active'")
+      .run(now, id);
+    return Number(res.changes ?? 0) > 0;
+  }
+
   // --- Dream v2 Proposal Inbox (merge / split / reword / preference — strictly human-approved) ---
 
   private parseProposalRow(r: Record<string, unknown>): DreamProposalRecord {

@@ -1,12 +1,21 @@
-// Single-thing Right Rail: Proposal 1 — The Dependency Lens (Rests on -> This -> Unlocks).
-// All macro stats & timers live in ProgressView (reachable from the sidebar Overview link);
-// this rail stays completely quiet and focused on the active concept's local DAG neighborhood.
-import { createEffect, createMemo, createSignal, For, Match, onSettled, Show, Switch, useContext } from "solid-js";
-import { fetchProgress, type DependencyLensNode, type ProgressResponse } from "./drillApi.js";
+// Right Rail: Two global instruments —
+// 1. The Memory Horizon (Carbon's global temporal view: stance, Now/Today/Week/7d+ distribution,
+//    honest effort / verdict caption, and durable Holding 7d+ progress linking to Overview).
+// 2. Active Reflexes (Fable Proposal 6: cross-topic habits & active diagnostic slips with
+//    dot-track graduation progress, spoiler-masked mid-card whenever linked to the active unit).
+import { createEffect, createMemo, createSignal, For, onSettled, Show, useContext } from "solid-js";
+import {
+  dismissDiagnosticNote,
+  fetchProgress,
+  type ProgressHorizon,
+  type ProgressReflex,
+  type ProgressResponse,
+} from "./drillApi.js";
 import { PracticeContext } from "./practiceStore.js";
-import { fmtMinutes } from "./progressCopy.js";
-import { plainSidebarText } from "./sidebar.js";
+import { BALANCE_LABEL, caughtUpCaption, dueSplit, fmtMinutes } from "./progressCopy.js";
 import { inline } from "./text.js";
+
+const DEFAULT_VISIBLE_REFLEXES = 3;
 
 const CheckIcon = () => (
   <svg
@@ -41,23 +50,6 @@ const ChevronIcon = () => (
   </svg>
 );
 
-const JumpIcon = () => (
-  <svg
-    class="rp-jump"
-    width="11"
-    height="11"
-    viewBox="0 0 12 12"
-    fill="none"
-    stroke="currentColor"
-    stroke-width="1.5"
-    stroke-linecap="round"
-    stroke-linejoin="round"
-    aria-hidden="true"
-  >
-    <path d="M3.5 8.5 8.5 3.5M4.5 3.5h4v4" />
-  </svg>
-);
-
 export interface MobileProgressReadout {
   time?: string;
   due?: string;
@@ -87,6 +79,38 @@ export function formatMobileProgressReadout(args: {
   return { time, due, label: `${parts.join(", ")}, toggle progress` };
 }
 
+function fmtSignedDelta(n: number): string {
+  if (n > 0) return `+${n}/wk`;
+  if (n < 0) return `${n}/wk`;
+  return "";
+}
+
+function fallbackHorizon(d: ProgressResponse): ProgressHorizon {
+  const now = d.backlog.due.total;
+  const today = d.backlog.due_later_today;
+  const week = d.backlog.forecast_upcoming.reduce((a, b) => a + b, 0);
+  const total = d.mastery.total;
+  const long = Math.max(0, total - now - today - week);
+  return {
+    total,
+    now,
+    now_shaky: d.backlog.due.shaky,
+    now_review: d.backlog.due.review,
+    now_new: d.backlog.due.new,
+    today,
+    week,
+    long,
+    holding_7d: d.mastery.solid,
+    holding_7d_delta: 0,
+    anchored_1d: d.mastery.solid + d.mastery.learning,
+    anchored_1d_delta: 0,
+    week_days: d.backlog.forecast_upcoming_days.map((day, i) => ({
+      day,
+      count: d.backlog.forecast_upcoming[i] ?? 0,
+    })),
+  };
+}
+
 export function ProgressRail(props: {
   userId: string;
   open: boolean;
@@ -95,13 +119,18 @@ export function ProgressRail(props: {
   keepFresh?: boolean;
   overviewOpen?: boolean;
   onOpenOverview?: () => void;
+  onStartPractice?: () => void;
+  onExplore?: () => void;
   onData?: (data: ProgressResponse | null) => void;
   onCloseOverlay: () => void;
 }) {
   const practice = useContext(PracticeContext)!;
   const [data, setData] = createSignal<ProgressResponse | null>(null);
-  const [peeked, setPeeked] = createSignal<Record<string, boolean>>({});
   const [retryTick, setRetryTick] = createSignal(0);
+  const [expandedReflexId, setExpandedReflexId] = createSignal<string | null>(null);
+  const [showAllReflexes, setShowAllReflexes] = createSignal(false);
+  const [dismissedIds, setDismissedIds] = createSignal<Record<string, boolean>>({});
+  const [dismissingId, setDismissingId] = createSignal<string | null>(null);
   let railEl: HTMLElement | undefined;
 
   const tz = (() => {
@@ -119,17 +148,6 @@ export function ProgressRail(props: {
     return { unit: null as string | null, exploration: null as string | null };
   });
 
-  // Reset peeked axioms whenever the learner moves to a different unit or thread.
-  createEffect(
-    () => {
-      const f = focusParams();
-      return `${f.unit ?? ""}|${f.exploration ?? ""}`;
-    },
-    () => {
-      setPeeked({});
-    },
-  );
-
   const shouldFetch = () => props.open || Boolean(props.keepFresh);
 
   const refreshKey = createMemo(() => {
@@ -139,7 +157,8 @@ export function ProgressRail(props: {
     const exp = f.exploration ? practice.state.explorations.find((e) => e.id === f.exploration) : null;
     const expSig = exp ? `${exp.turns.length}:${exp.crystallized_turn_count ?? 0}:${exp.crystallized_units?.length ?? 0}` : "";
     const sess = f.unit ? practice.state.sessions[f.unit] : null;
-    const verdictSig = sess?.passedVerdict?.ok ? (sess.passedVerdict.probe_id ?? "ok") : "";
+    const v = sess?.passedVerdict;
+    const verdictSig = v ? `${v.ok ? 1 : 0}:${v.probe_id ?? ""}:${v.grade ?? ""}:${v.next_in_ms ?? ""}` : "";
     return `${props.userId}|${props.revision}|${f.unit ?? ""}|${f.exploration ?? ""}|${qLen}|${completed}|${expSig}|${verdictSig}`;
   });
 
@@ -158,7 +177,6 @@ export function ProgressRail(props: {
         })
         .catch(() => {
           if (ctrl.signal.aborted) return;
-          // One quiet retry if the initial fetch raced server startup or a transient hiccup.
           if (!data()) {
             retryTimer = setTimeout(() => setRetryTick((n) => n + 1), 1500);
           }
@@ -183,99 +201,106 @@ export function ProgressRail(props: {
     return () => window.removeEventListener("keydown", onKey);
   });
 
+  const stageKind = () => practice.state.stage.kind;
   const activeUnitId = createMemo(() => {
     const st = practice.state.stage;
     return st.kind === "unit" ? st.unitId : null;
   });
-
   const activeSession = createMemo(() => {
     const id = activeUnitId();
-    return id ? practice.state.sessions[id] ?? null : null;
+    return id ? (practice.state.sessions[id] ?? null) : null;
+  });
+  const activeVerdict = createMemo(() => activeSession()?.passedVerdict ?? null);
+  const verdictClosed = createMemo(() => Boolean(activeVerdict()?.ok));
+  const verdictIsAgain = createMemo(() => verdictClosed() && activeVerdict()?.grade === "again");
+  const creditedCount = createMemo(() => activeVerdict()?.credited_unit_ids?.length ?? 0);
+
+  // Quiet attention hygiene: softly dim the Horizon while the learner is actively drafting an answer.
+  const isDraftingMidAttempt = createMemo(() => {
+    if (stageKind() !== "unit" || verdictClosed()) return false;
+    const draft = activeSession()?.draft ?? "";
+    return draft.trim().length > 0;
   });
 
-  const verdictPassed = createMemo(() => Boolean(activeSession()?.passedVerdict?.ok));
-  const creditedIds = createMemo(() => new Set(activeSession()?.passedVerdict?.credited_unit_ids ?? []));
+  const horizon = createMemo<ProgressHorizon | null>(() => {
+    const d = data();
+    if (!d) return null;
+    return d.horizon ?? fallbackHorizon(d);
+  });
 
-  const isPeeked = (id: string) => Boolean(peeked()[id]);
-  const togglePeek = (id: string) => setPeeked((p) => ({ ...p, [id]: !p[id] }));
+  const allReflexes = createMemo<ProgressReflex[]>(() => {
+    const dismissed = dismissedIds();
+    return (data()?.reflexes ?? []).filter((r) => !dismissed[r.id]);
+  });
 
-  const jumpToUnit = (unitId: string) => {
+  // Spoiler guard: during an open mid-attempt drill card, mask any diagnostic reflex tied to this unit.
+  const maskedForCurrentUnit = createMemo<ProgressReflex[]>(() => {
+    const uid = activeUnitId();
+    if (!uid || verdictClosed()) return [];
+    return allReflexes().filter((r) => r.source === "diagnostic" && r.unit_ids.includes(uid));
+  });
+
+  const unmaskedReflexes = createMemo<ProgressReflex[]>(() => {
+    const maskedSet = new Set(maskedForCurrentUnit().map((r) => r.id));
+    return allReflexes().filter((r) => !maskedSet.has(r.id));
+  });
+
+  const visibleReflexes = createMemo<ProgressReflex[]>(() => {
+    const list = unmaskedReflexes();
+    return showAllReflexes() ? list : list.slice(0, DEFAULT_VISIBLE_REFLEXES);
+  });
+
+  const handleOpenOverview = () => {
+    props.onOpenOverview?.();
+    if (props.overlay) props.onCloseOverlay();
+  };
+
+  const handleStartPractice = () => {
+    props.onStartPractice?.();
+    if (props.overlay) props.onCloseOverlay();
+  };
+
+  const handleExplore = () => {
+    props.onExplore?.();
+    if (props.overlay) props.onCloseOverlay();
+  };
+
+  const handleJumpToUnit = (unitId: string) => {
     practice.selectUnit(unitId);
     if (props.overlay) props.onCloseOverlay();
   };
 
-  const renderFoundationRow = (
-    f: DependencyLensNode,
-    idx: number,
-    opts: { showVerdictState: boolean; isLastOverall: boolean },
-  ) => {
-    const refreshed = () => opts.showVerdictState && creditedIds().has(f.unit_id);
-    const effectiveStatus = () => (refreshed() ? "solid" : f.status);
-    const isShaky = () => effectiveStatus() !== "solid";
-    const statusLabel = () => (effectiveStatus() === "solid" ? "solid" : effectiveStatus() === "new" ? "new" : "shaky");
-    const open = () => isPeeked(f.unit_id);
+  const handleDismissReflex = async (reflex: ProgressReflex) => {
+    if (reflex.source !== "diagnostic" || dismissingId()) return;
+    setDismissingId(reflex.id);
+    try {
+      await dismissDiagnosticNote(reflex.id);
+      setDismissedIds((prev) => ({ ...prev, [reflex.id]: true }));
+      if (expandedReflexId() === reflex.id) setExpandedReflexId(null);
+      setRetryTick((n) => n + 1);
+    } catch {
+      /* ignore transient error */
+    } finally {
+      setDismissingId(null);
+    }
+  };
 
+  const renderReflexDots = (streak: number, target: number) => {
+    const count = Math.max(1, Math.min(5, target));
+    const filled = Math.max(0, Math.min(count, streak));
     return (
-      <div
-        class={{
-          "rp-lens-row": true,
-          "is-node": true,
-          "is-first": idx === 0,
-          "is-last": opts.isLastOverall,
-          "is-solid": opts.showVerdictState && !isShaky(),
-          "is-shaky": opts.showVerdictState && isShaky(),
-        }}
-      >
-        <span class="rp-node-dot" aria-hidden="true" />
-        <div class="rp-node-body">
-          <Show
-            when={opts.showVerdictState}
-            fallback={<div class="rp-node-title">{inline(f.title)}</div>}
-          >
-            <Show
-              when={isShaky()}
-              fallback={
-                <div class="rp-node-line">
-                  <span class="rp-node-title">{inline(f.title)}</span>
-                  <span class="rp-node-status">{statusLabel()}</span>
-                </div>
-              }
-            >
-              <button
-                type="button"
-                class="rp-node-line rp-node-jump"
-                data-tip={`Practice ${plainSidebarText(f.title)}`}
-                aria-label={`${plainSidebarText(f.title)}, ${statusLabel()}. Open this unit`}
-                onClick={() => jumpToUnit(f.unit_id)}
-              >
-                <span class="rp-node-title">{inline(f.title)}</span>
-                <span class="rp-node-status">
-                  {statusLabel()}
-                  <JumpIcon />
-                </span>
-              </button>
-            </Show>
-            <Show when={refreshed()}>
-              <div class="rp-node-note">Was due · refreshed by this rep</div>
-            </Show>
-          </Show>
-
-          <Show when={f.axiom && f.axiom.trim().length > 0}>
-            <button
-              type="button"
-              class={{ "rp-quiet-btn": true, "rp-peek": true, "is-open": open() }}
-              aria-expanded={open() ? "true" : "false"}
-              onClick={() => togglePeek(f.unit_id)}
-            >
-              <ChevronIcon />
-              {open() ? "Hide axiom" : "Peek axiom"}
-            </button>
-            <Show when={open()}>
-              <div class="rp-axiom">{inline(f.axiom!)}</div>
-            </Show>
-          </Show>
-        </div>
-      </div>
+      <span class="rp-reflex-dots" aria-hidden="true">
+        <For each={Array.from({ length: count }, (_, i) => i)}>
+          {(i) => (
+            <i
+              class={{
+                "is-done": i < filled,
+                "is-next": i === filled && filled < count,
+              }}
+            />
+          )}
+        </For>
+      </span>
     );
   };
 
@@ -287,224 +312,326 @@ export function ProgressRail(props: {
       <aside
         ref={railEl}
         class={{ "v2-rail": true, "rp-rail": true, "is-overlay": props.overlay }}
-        aria-label="Dependency lens"
+        aria-label="Progress and active reflexes"
       >
-        <Switch
+        {/* 1. THE MEMORY HORIZON (Global · Temporal) */}
+        <Show
+          when={data() && horizon()}
           fallback={
-            <section class="v2-rail-sec">
+            <section class="v2-rail-sec rp-horizon">
               <div class="v2-rail-head">
-                <span class="v2-rail-label">Dependency lens</span>
+                <span class="v2-rail-label">Memory horizon</span>
               </div>
-              <div class="rp-empty-note">
-                {focusParams().unit || focusParams().exploration
-                  ? "Loading dependencies…"
-                  : "Open a practice card to see what it rests on and unlocks."}
-              </div>
+              <div class="rp-empty-note">Loading schedule…</div>
             </section>
           }
         >
-          <Match
-            when={(() => {
-              const f = data()?.focus;
-              return f?.kind === "unit" ? f : null;
-            })()}
-          >
-            {(u) => {
-              const unit = () => u()!;
-              const foundations = () => unit().foundations ?? [];
-              const unlocks = () => unit().unlocks ?? [];
-              const refreshedCount = () => foundations().filter((f) => creditedIds().has(f.unit_id)).length;
-              const hasFoundations = () => foundations().length > 0;
-              const hasUnlocks = () => unlocks().length > 0;
-              const unitLabel = () => {
-                const raw = unit().label?.trim() || unit().topic?.trim();
-                return raw ? plainSidebarText(raw) : "Active concept";
-              };
+          {(() => {
+            const d = () => data()!;
+            const h = () => horizon()!;
+            const status = () => d().balance.status;
+            const isEmpty = () => h().total === 0;
+            const isPracticeStage = () => stageKind() === "unit" || stageKind() === "sitting-done";
+            const sittingRemaining = () => {
+              const q = practice.state.queue.length;
+              return q > 0 ? q : h().now;
+            };
 
-              return (
-                <>
-                  <Show when={verdictPassed()}>
-                    <section class="v2-rail-sec rp-lens-credit">
-                      <div class="rp-credit-line">
-                        <span class="rp-credit-mark">
-                          <CheckIcon />
-                        </span>
-                        <span class="v2-rail-lead">Cleared</span>
-                      </div>
-                      <Show when={refreshedCount() > 0}>
-                        <div class="v2-rail-cap">
-                          Also refreshed {refreshedCount()} due foundation{refreshedCount() === 1 ? "" : "s"}
-                        </div>
-                      </Show>
-                    </section>
-                  </Show>
+            const nowTip = () => {
+              if (h().now === 0) return "Nothing due right now";
+              return dueSplit(d().backlog.due);
+            };
+            const todayTip = () =>
+              h().today > 0 ? `${h().today} more due later today` : "Nothing else due today";
+            const weekTip = () => {
+              const days = h().week_days;
+              if (days.length === 0) return `${h().week} due over the next 6 days`;
+              return days.map((x) => `${x.day} ${x.count}`).join(" · ");
+            };
+            const longTip = () => `${h().long} ${h().long === 1 ? "unit" : "units"} scheduled 7+ days out`;
 
-                  <section class="v2-rail-sec">
-                    <div class="rp-lens">
-                      <Show when={hasFoundations()}>
-                        <div class="rp-lens-row is-eyebrow is-top">
-                          <span class="v2-rail-label">Rests on</span>
-                          <span class="rp-count">{foundations().length}</span>
-                        </div>
-                        <For each={foundations()}>
-                          {(f, i) =>
-                            renderFoundationRow(f, i(), {
-                              showVerdictState: verdictPassed(),
-                              isLastOverall: false,
-                            })
-                          }
-                        </For>
-                      </Show>
+            const useAnchored = () => h().holding_7d < 5 && h().anchored_1d > h().holding_7d;
+            const durableLabel = () => (useAnchored() ? "Anchored 1d+" : "Holding 7d+");
+            const durableCount = () => (useAnchored() ? h().anchored_1d : h().holding_7d);
+            const durableDelta = () => fmtSignedDelta(useAnchored() ? h().anchored_1d_delta : h().holding_7d_delta);
 
-                      <div class={{ "rp-lens-row": true, "is-eyebrow": true, "is-top": !hasFoundations() }}>
-                        <span class="v2-rail-label">This unit · {unit().depth}</span>
-                      </div>
-                      <div
-                        class={{
-                          "rp-lens-row": true,
-                          "is-node": true,
-                          "is-this": true,
-                          "is-cleared": verdictPassed(),
-                          "is-first": !hasFoundations(),
-                          "is-last": !hasUnlocks(),
-                          "is-only": !hasFoundations() && !hasUnlocks(),
-                        }}
-                      >
-                        <span class="rp-node-dot" aria-hidden="true" />
-                        <div class="rp-node-body">
-                          <div class="rp-node-title">{unitLabel()}</div>
-                          <Show when={!hasFoundations() && !hasUnlocks()}>
-                            <div class="rp-node-note">Standalone concept · no linked neighbors yet</div>
-                          </Show>
-                        </div>
-                      </div>
+            const effortLine = () => {
+              if (isEmpty()) return "Units enter here after your first exploration.";
+              if (verdictClosed()) {
+                if (verdictIsAgain()) return "Queued for end of sitting";
+                const n = creditedCount();
+                if (n > 0) {
+                  return `Cleared · refreshed ${n} due ${n === 1 ? "foundation" : "foundations"}`;
+                }
+                const cleared = d().backlog.cleared_today;
+                return cleared > 0 ? `Cleared · ${cleared} today` : "Cleared · moved rightward";
+              }
+              if (h().now === 0) {
+                const nextCap = caughtUpCaption(d().backlog, false);
+                const cleared = d().backlog.cleared_today;
+                return cleared > 0 ? `${nextCap} · ${cleared} cleared today` : nextCap;
+              }
+              const est = fmtMinutes(d().backlog.estimated_minutes * 60_000);
+              const split = dueSplit(d().backlog.due);
+              return split ? `~${est} · ${split}` : `~${est}`;
+            };
 
-                      <Show when={hasUnlocks()}>
-                        <div class="rp-lens-row is-eyebrow">
-                          <span class="v2-rail-label">Unlocks</span>
-                          <span class="rp-count">{unlocks().length}</span>
-                        </div>
-                        <For each={unlocks()}>
-                          {(next, i) => (
-                            <div
-                              class={{
-                                "rp-lens-row": true,
-                                "is-node": true,
-                                "is-unlock": true,
-                                "is-ready": verdictPassed(),
-                                "is-last": i() === unlocks().length - 1,
-                              }}
-                            >
-                              <span class="rp-node-dot" aria-hidden="true" />
-                              <div class="rp-node-body">
-                                <Show
-                                  when={verdictPassed()}
-                                  fallback={<div class="rp-node-title">{inline(next.title)}</div>}
-                                >
-                                  <button
-                                    type="button"
-                                    class="rp-node-line rp-node-jump"
-                                    data-tip={`Practice ${plainSidebarText(next.title)}`}
-                                    onClick={() => jumpToUnit(next.unit_id)}
-                                  >
-                                    <span class="rp-node-title">{inline(next.title)}</span>
-                                    <span class="rp-node-status">
-                                      <JumpIcon />
-                                    </span>
-                                  </button>
-                                  <div class="rp-node-note">Now reachable</div>
-                                </Show>
-                              </div>
-                            </div>
-                          )}
-                        </For>
-                      </Show>
-                    </div>
-                  </section>
-                </>
-              );
-            }}
-          </Match>
+            return (
+              <section
+                class={{
+                  "v2-rail-sec": true,
+                  "rp-horizon": true,
+                  "is-dimmed": isDraftingMidAttempt(),
+                }}
+              >
+                <div class="rp-hz-head">
+                  <span class={{ "rp-hz-stance": true, [`is-${status()}`]: true }}>
+                    <i class="rp-hz-dot" aria-hidden="true" />
+                    {BALANCE_LABEL[status()]}
+                  </span>
 
-          <Match
-            when={(() => {
-              const f = data()?.focus;
-              return f?.kind === "exploration" ? f : null;
-            })()}
-          >
-            {(e) => {
-              const exp = () => e()!;
-              const foundations = () => exp().foundations ?? [];
-              const units = () => exp().units ?? [];
-              return (
-                <section class="v2-rail-sec">
-                  <div class="rp-lens">
-                    <Show when={foundations().length > 0}>
-                      <div class="rp-lens-row is-eyebrow is-top">
-                        <span class="v2-rail-label">Rests on</span>
-                        <span class="rp-count">{foundations().length}</span>
-                      </div>
-                      <For each={foundations()}>
-                        {(f, i) =>
-                          renderFoundationRow(f, i(), {
-                            showVerdictState: false,
-                            isLastOverall: units().length === 0 && i() === foundations().length - 1,
-                          })
+                  <Show
+                    when={!isPracticeStage() && h().now > 0 && props.onStartPractice}
+                    fallback={
+                      <Show
+                        when={isPracticeStage() && status() === "explore" && h().now === 0 && props.onExplore}
+                        fallback={
+                          <span class={{ "rp-hz-meta": true, "is-quiet": d().backlog.cleared_today === 0 }}>
+                            {d().backlog.cleared_today > 0 ? `${d().backlog.cleared_today} cleared today` : "0 today"}
+                          </span>
                         }
-                      </For>
-                    </Show>
-
-                    <div class={{ "rp-lens-row": true, "is-eyebrow": true, "is-top": foundations().length === 0 }}>
-                      <span class="v2-rail-label">From this thread</span>
-                      <Show when={units().length > 0}>
-                        <span class="rp-count">{units().length}</span>
+                      >
+                        <button type="button" class="rp-quiet-btn rp-hz-act" onClick={handleExplore}>
+                          Explore
+                        </button>
                       </Show>
-                    </div>
-                    <Show
-                      when={units().length > 0}
-                      fallback={
-                        <div class="rp-empty-note">
-                          {exp().saving
-                            ? "Distilling new concepts into your graph…"
-                            : "No linked concepts from this thread yet."}
-                        </div>
-                      }
-                    >
-                      <For each={units()}>
-                        {(u, i) => (
-                          <div
-                            class={{
-                              "rp-lens-row": true,
-                              "is-node": true,
-                              "is-this": true,
-                              "is-first": foundations().length === 0 && i() === 0,
-                              "is-last": i() === units().length - 1,
-                              "is-only": foundations().length === 0 && units().length === 1,
-                            }}
-                          >
-                            <span class="rp-node-dot" aria-hidden="true" />
-                            <div class="rp-node-body">
-                              <button
-                                type="button"
-                                class="rp-node-line rp-node-jump"
-                                onClick={() => jumpToUnit(u.unit_id)}
-                              >
-                                <span class="rp-node-title">{inline(u.title)}</span>
-                                <span class="rp-node-status">
-                                  <JumpIcon />
-                                </span>
-                              </button>
-                            </div>
-                          </div>
-                        )}
-                      </For>
+                    }
+                  >
+                    <button type="button" class="rp-quiet-btn rp-hz-act" onClick={handleStartPractice}>
+                      Practice ({sittingRemaining()})
+                    </button>
+                  </Show>
+                </div>
+
+                <Show when={!isEmpty()}>
+                  {/* 6px proportional horizon strip strictly partitioning 100% of active units */}
+                  <div
+                    class="rp-hz-strip"
+                    role="img"
+                    aria-label={`Memory horizon across ${h().total} active units: ${h().now} due now, ${h().today} later today, ${h().week} this week, ${h().long} scheduled 7+ days out`}
+                  >
+                    <Show when={h().now > 0}>
+                      <span class="rp-hz-seg is-now" style={{ flex: h().now }} data-tip={nowTip()}>
+                        <Show when={h().now_shaky > 0}>
+                          <i class="is-shaky" style={{ flex: h().now_shaky }} />
+                        </Show>
+                        <Show when={h().now_review > 0}>
+                          <i class="is-review" style={{ flex: h().now_review }} />
+                        </Show>
+                        <Show when={h().now_new > 0}>
+                          <i class="is-new" style={{ flex: h().now_new }} />
+                        </Show>
+                      </span>
+                    </Show>
+                    <Show when={h().today > 0}>
+                      <span class="rp-hz-seg is-today" style={{ flex: h().today }} data-tip={todayTip()} />
+                    </Show>
+                    <Show when={h().week > 0}>
+                      <span class="rp-hz-seg is-week" style={{ flex: h().week }} data-tip={weekTip()} />
+                    </Show>
+                    <Show when={h().long > 0}>
+                      <span class="rp-hz-seg is-long" style={{ flex: h().long }} data-tip={longTip()} />
                     </Show>
                   </div>
-                </section>
-              );
-            }}
-          </Match>
-        </Switch>
+
+                  {/* 4-column tabular horizon buckets */}
+                  <div class="rp-hz-buckets">
+                    <div class="rp-hz-col" data-tip={nowTip()}>
+                      <span class="rp-hz-k">Now</span>
+                      <span class={{ "rp-hz-v": true, "is-warn": h().now_shaky > 0, "is-quiet": h().now === 0 }}>
+                        {h().now}
+                      </span>
+                    </div>
+                    <div class="rp-hz-col" data-tip={todayTip()}>
+                      <span class="rp-hz-k">Today</span>
+                      <span class={{ "rp-hz-v": true, "is-quiet": h().today === 0 }}>
+                        {h().today > 0 ? `+${h().today}` : "0"}
+                      </span>
+                    </div>
+                    <div class="rp-hz-col" data-tip={weekTip()}>
+                      <span class="rp-hz-k">Week</span>
+                      <span class={{ "rp-hz-v": true, "is-quiet": h().week === 0 }}>{h().week}</span>
+                    </div>
+                    <div class="rp-hz-col" data-tip={longTip()}>
+                      <span class="rp-hz-k">7d+</span>
+                      <span class={{ "rp-hz-v": true, "is-long": h().long > 0, "is-quiet": h().long === 0 }}>
+                        {h().long}
+                      </span>
+                    </div>
+                  </div>
+                </Show>
+
+                {/* Honest 1-line effort / verdict caption (swaps in-place with 0px shift) */}
+                <div
+                  class={{
+                    "rp-hz-cap": true,
+                    "is-verdict-pass": verdictClosed() && !verdictIsAgain(),
+                    "is-verdict-again": verdictIsAgain(),
+                  }}
+                >
+                  <Show when={verdictClosed() && !verdictIsAgain()}>
+                    <span class="rp-hz-check" aria-hidden="true">
+                      <CheckIcon />
+                    </span>
+                  </Show>
+                  <span>{effortLine()}</span>
+                </div>
+
+                {/* Durable progress footer -> opens full ProgressView Overview */}
+                <Show when={!isEmpty()}>
+                  <button
+                    type="button"
+                    class="rp-hz-foot"
+                    onClick={handleOpenOverview}
+                    data-tip="Open full progress overview"
+                  >
+                    <span class="rp-hz-foot-k">{durableLabel()}</span>
+                    <span class="rp-hz-foot-v">
+                      <b>
+                        {durableCount()}/{h().total}
+                      </b>
+                      <Show when={durableDelta()}>
+                        <span class="rp-hz-delta">{durableDelta()}</span>
+                      </Show>
+                      <ChevronIcon />
+                    </span>
+                  </button>
+                </Show>
+              </section>
+            );
+          })()}
+        </Show>
+
+        {/* 2. ACTIVE REFLEXES (Fable Proposal 6 — Global / Cross-topic Habits & Slips) */}
+        <section class="v2-rail-sec rp-reflex-sec">
+          <div class="v2-rail-head">
+            <span class="v2-rail-label">Active reflexes</span>
+            <Show when={allReflexes().length > 0}>
+              <span class="rp-count">{allReflexes().length}</span>
+            </Show>
+          </div>
+
+          <Show when={maskedForCurrentUnit().length > 0}>
+            <div class="rp-reflex-masked">
+              {maskedForCurrentUnit().length === 1
+                ? "1 reflex on this unit · reveals after check"
+                : `${maskedForCurrentUnit().length} reflexes on this unit · reveal after check`}
+            </div>
+          </Show>
+
+          <Show
+            when={visibleReflexes().length > 0}
+            fallback={
+              <Show when={maskedForCurrentUnit().length === 0}>
+                <div class="rp-empty-note">
+                  No active slips or reflexes right now. Recurring patterns caught across sittings appear here.
+                </div>
+              </Show>
+            }
+          >
+            <div class="rp-reflex-list">
+              <For each={visibleReflexes()}>
+                {(r) => {
+                  const isExpanded = () => expandedReflexId() === r.id;
+                  const matchesActivePostVerdict = () => {
+                    const uid = activeUnitId();
+                    return Boolean(uid && verdictClosed() && r.unit_ids.includes(uid));
+                  };
+                  const jumpUnitId = () => r.unit_ids.find((id) => id !== activeUnitId()) ?? null;
+                  return (
+                    <div
+                      class={{
+                        "rp-reflex-item": true,
+                        "is-open": isExpanded(),
+                        "is-hit-pass": matchesActivePostVerdict() && !verdictIsAgain(),
+                        "is-hit-again": matchesActivePostVerdict() && verdictIsAgain(),
+                      }}
+                    >
+                      <button
+                        type="button"
+                        class="rp-reflex-trigger"
+                        aria-expanded={isExpanded() ? "true" : "false"}
+                        onClick={() => setExpandedReflexId((cur) => (cur === r.id ? null : r.id))}
+                      >
+                        <div class={{ "rp-reflex-text": true, "is-clamped": !isExpanded() }}>
+                          {inline(isExpanded() ? r.full_text : r.text)}
+                        </div>
+                        <div class="rp-reflex-track">
+                          {renderReflexDots(r.streak, r.target)}
+                          <span class="rp-reflex-ratio">
+                            <Show when={matchesActivePostVerdict()}>
+                              <span class="rp-reflex-tag">
+                                {verdictIsAgain() ? "reset" : r.streak > 0 ? "clean" : "checked"}
+                              </span>
+                            </Show>
+                            {r.streak} / {r.target}
+                          </span>
+                        </div>
+                      </button>
+
+                      <Show when={isExpanded()}>
+                        <div class="rp-reflex-actions">
+                          <Show when={jumpUnitId()}>
+                            {(uid) => (
+                              <button
+                                type="button"
+                                class="rp-quiet-btn"
+                                onClick={() => handleJumpToUnit(uid()!)}
+                              >
+                                Practice unit
+                              </button>
+                            )}
+                          </Show>
+                          <Show when={r.source === "diagnostic"}>
+                            <button
+                              type="button"
+                              class="rp-quiet-btn"
+                              disabled={dismissingId() === r.id}
+                              onClick={() => void handleDismissReflex(r)}
+                            >
+                              {dismissingId() === r.id ? "Clearing…" : "Clear"}
+                            </button>
+                          </Show>
+                        </div>
+                      </Show>
+                    </div>
+                  );
+                }}
+              </For>
+            </div>
+          </Show>
+
+          <Show when={allReflexes().length > 0}>
+            <div class="rp-reflex-foot">
+              <span class="rp-reflex-rule">
+                {allReflexes().every((r) => r.target === 2)
+                  ? "Graduates at 2/2 clean"
+                  : allReflexes().every((r) => r.target === 5)
+                    ? "Graduates at 5/5"
+                    : "Auto-graduates on clean reps"}
+              </span>
+              <Show when={unmaskedReflexes().length > DEFAULT_VISIBLE_REFLEXES}>
+                <button
+                  type="button"
+                  class="rp-quiet-btn rp-reflex-more"
+                  onClick={() => setShowAllReflexes((v) => !v)}
+                >
+                  {showAllReflexes() ? "Show fewer" : `All ${unmaskedReflexes().length}`}
+                </button>
+              </Show>
+            </div>
+          </Show>
+        </section>
       </aside>
     </Show>
   );

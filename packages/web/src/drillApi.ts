@@ -536,6 +536,34 @@ export interface ProgressActivityDay {
 
 export type BalanceStatus = "practice" | "balanced" | "explore";
 
+export interface ProgressHorizon {
+  total: number;
+  now: number;
+  now_shaky: number;
+  now_review: number;
+  now_new: number;
+  today: number;
+  week: number;
+  long: number;
+  holding_7d: number;
+  holding_7d_delta: number;
+  anchored_1d: number;
+  anchored_1d_delta: number;
+  week_days: { day: string; count: number }[];
+}
+
+export interface ProgressReflex {
+  id: string;
+  source: "diagnostic" | "habit";
+  kind: "slip" | "confusion_pair" | "habit";
+  text: string;
+  full_text: string;
+  streak: number;
+  target: number;
+  unit_ids: string[];
+  updated_at: number;
+}
+
 export interface ProgressResponse {
   as_of: number;
   session: {
@@ -580,7 +608,20 @@ export interface ProgressResponse {
     topics_total: number;
     topics: ProgressTopic[];
   };
+  horizon?: ProgressHorizon;
+  reflexes?: ProgressReflex[];
   focus: ProgressFocusUnit | ProgressFocusExploration | null;
+}
+
+export function dismissDiagnosticNote(id: string): Promise<{ ok: boolean; id: string; dismissed: boolean }> {
+  return req<{ ok: boolean; id: string; dismissed: boolean }>(
+    `/api/memory/diagnostics/${encodeURIComponent(id)}/dismiss`,
+    {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: "{}",
+    },
+  );
 }
 
 export function fetchProgress(

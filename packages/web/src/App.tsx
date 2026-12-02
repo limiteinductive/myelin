@@ -951,6 +951,8 @@ function Workspace(props: { session: Me; go: (s: Screen) => void }) {
               keepFresh={narrow() || isProgress()}
               overviewOpen={isProgress()}
               onOpenOverview={practice.selectProgress}
+              onStartPractice={openPracticeFromProgress}
+              onExplore={practice.selectExplore}
               onData={setProgressData}
               onCloseOverlay={() => setRailOverlayOpen(false)}
             />

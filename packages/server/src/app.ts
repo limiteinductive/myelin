@@ -1955,11 +1955,106 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
     const balanceStatus: "practice" | "balanced" | "explore" =
       activeUnits.length === 0
         ? "explore"
-        : dueTotal >= 16 || dueShaky >= 8 || estimatedMinutes >= 20
+        : dueTotal >= 16 || dueShaky >= 8 || dueNew >= 8 || estimatedMinutes >= 20
           ? "practice"
-          : dueTotal <= 8 && dueShaky <= 2 && dueTotal + dueLaterToday <= 12
+          : dueTotal <= 8 && dueShaky <= 2 && dueNew < 4 && dueTotal + dueLaterToday <= 12
             ? "explore"
             : "balanced";
+
+    // Memory Horizon: strict partition of all active units across local-time buckets
+    // (Now -> Today -> Week -> 7d+) plus durable interval holding counts and 7-day net deltas.
+    const DAY_MS = 86_400_000;
+    const WEEK_MS = 7 * DAY_MS;
+    const horizonWeek = forecast.slice(1).reduce((a, b) => a + b, 0);
+    const horizonLong = Math.max(0, activeUnits.length - dueTotal - dueLaterToday - horizonWeek);
+    let holding7d = 0;
+    let anchored1d = 0;
+    for (const u of activeUnits) {
+      const iv = scores.get(u.id)?.scheduled_interval_ms ?? 0;
+      if (iv >= WEEK_MS) holding7d++;
+      if (iv >= DAY_MS) anchored1d++;
+    }
+    const weekAgo = now - WEEK_MS;
+    const pastUnits: Record<string, Unit> = {};
+    for (const u of activeUnits) {
+      if (u.found_at <= weekAgo) pastUnits[u.id] = u;
+    }
+    const pastEvidence: State["evidence"] = {};
+    for (const [eid, ev] of Object.entries(state.evidence)) {
+      if (ev.at <= weekAgo) pastEvidence[eid] = ev;
+    }
+    const pastCalibrated = computeCalibratedIntervals({ ...state, units: pastUnits, evidence: pastEvidence }, weekAgo);
+    let holding7dWeekAgo = 0;
+    let anchored1dWeekAgo = 0;
+    for (const u of Object.values(pastUnits)) {
+      const iv = pastCalibrated.get(u.id)?.scheduled_interval_ms ?? 0;
+      if (iv >= WEEK_MS) holding7dWeekAgo++;
+      if (iv >= DAY_MS) anchored1dWeekAgo++;
+    }
+    const horizon = {
+      total: activeUnits.length,
+      now: dueTotal,
+      now_shaky: dueShaky,
+      now_review: dueReview,
+      now_new: dueNew,
+      today: dueLaterToday,
+      week: horizonWeek,
+      long: horizonLong,
+      holding_7d: holding7d,
+      holding_7d_delta: holding7d - holding7dWeekAgo,
+      anchored_1d: anchored1d,
+      anchored_1d_delta: anchored1d - anchored1dWeekAgo,
+      week_days: forecastLabels.slice(1).map((day, i) => ({ day, count: forecast[i + 1] ?? 0 })),
+    };
+
+    // Active Reflexes (Proposal 6): cross-topic habits (`observe_only` units) + active diagnostic slips/confusions.
+    const cleanReflexSummary = (raw: string, maxLen = 112): string => {
+      const clean = raw.replace(/\s+/g, " ").trim();
+      if (clean.length <= maxLen) return clean;
+      let cut = maxLen - 4;
+      let inMath = false;
+      for (let i = 0; i < Math.min(clean.length, maxLen); i++) {
+        if (clean[i] === "$" && clean[i - 1] !== "\\") inMath = !inMath;
+        if (!inMath && clean[i] === " " && i >= 48) cut = i;
+      }
+      if (inMath) {
+        const close = clean.indexOf("$", cut);
+        if (close > cut && close < maxLen + 28) cut = close + 1;
+      }
+      return `${clean.slice(0, cut).trimEnd()}…`;
+    };
+    const observeHabitUnits = Object.values(state.units)
+      .filter((u) => u.status === "active" && u.observe_only)
+      .map((u) => {
+        const obsCount = Object.values(state.evidence).filter(
+          (ev) => ev.unit_id === u.id && (ev.source === "observation" || ev.slot === "in_context") && ev.grade !== "again",
+        ).length;
+        return {
+          id: u.id,
+          source: "habit" as const,
+          kind: "habit" as const,
+          text: cleanReflexSummary(u.text),
+          full_text: u.text.trim(),
+          streak: Math.min(5, obsCount),
+          target: 5,
+          unit_ids: [u.id],
+          updated_at: u.found_at,
+        };
+      });
+    const diagnosticReflexes = store.listDiagnosticNotes("active").map((n) => ({
+      id: n.id,
+      source: "diagnostic" as const,
+      kind: n.kind,
+      text: cleanReflexSummary(n.claim),
+      full_text: n.claim.trim(),
+      streak: n.clean_pass_streak,
+      target: n.pass_streak_to_clear,
+      unit_ids: n.unit_ids,
+      updated_at: n.updated_at,
+    }));
+    const reflexes = [...observeHabitUnits, ...diagnosticReflexes]
+      .sort((a, b) => b.streak - a.streak || b.updated_at - a.updated_at)
+      .slice(0, 12);
 
     // Helper to produce a clean, math-safe short node title for the Dependency Lens.
     const lensNodeTitle = (u: Unit): string => {
@@ -2167,6 +2262,8 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
         topics_total: topicMap.size,
         topics,
       },
+      horizon,
+      reflexes,
       focus,
     });
   });
@@ -6390,6 +6487,15 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
     } catch (e) {
       return c.json({ error: e instanceof Error ? e.message : "Could not run Dream consolidation." }, 502);
     }
+  });
+
+  app.post("/api/memory/diagnostics/:id/dismiss", (c) => {
+    const { user } = c.get("session");
+    const store = stores.get(user.id);
+    const id = c.req.param("id")?.trim();
+    if (!id) return c.json({ error: "id required" }, 400);
+    const dismissed = store.dismissDiagnosticNote(id);
+    return c.json({ ok: true, id, dismissed });
   });
 
   app.post("/api/units", async (c) => {
