@@ -34,14 +34,15 @@ export function parseSseFrame(frame: string): SseFrame | null {
 
 /**
  * Stateful incremental WHATWG SSE parser for streaming UTF-8 text chunks.
- * Supports LF, CRLF, and CR-only line endings (including CRLF split across chunk boundaries)
- * and delivers each complete `{ event, data }` frame via `onFrame`.
+ * Strict O(n) single-pass line scanner supporting LF, CRLF, and CR-only line endings
+ * (including CRLF split across chunk boundaries and immediate dispatch on CR-only open streams).
  */
 export function createSseParser(onFrame: (frame: SseFrame) => void): {
   push(chunk: string): void;
   flush(): void;
 } {
-  let buf = "";
+  let lineBuf = "";
+  let skipLeadingLf = false;
   let event = "message";
   let dataLines: string[] = [];
 
@@ -69,46 +70,52 @@ export function createSseParser(onFrame: (frame: SseFrame) => void): {
     }
   };
 
-  const drain = (flush: boolean) => {
-    let i = 0;
-    let lineStart = 0;
-    const len = buf.length;
-    while (i < len) {
-      const ch = buf.charCodeAt(i);
-      if (ch === 13 /* \r */) {
-        if (i + 1 === len && !flush) {
-          // Hold trailing CR until next chunk so CRLF across chunk boundary is never split into CR + LF.
-          break;
-        }
-        processLine(buf.slice(lineStart, i));
-        i += i + 1 < len && buf.charCodeAt(i + 1) === 10 /* \n */ ? 2 : 1;
-        lineStart = i;
-      } else if (ch === 10 /* \n */) {
-        processLine(buf.slice(lineStart, i));
-        i += 1;
-        lineStart = i;
-      } else {
-        i += 1;
-      }
-    }
-    buf = buf.slice(lineStart);
-    if (flush) {
-      if (buf.length > 0) {
-        processLine(buf);
-        buf = "";
-      }
-      dispatch();
-    }
-  };
-
   return {
     push(chunk: string) {
       if (!chunk) return;
-      buf += chunk;
-      drain(false);
+      let i = 0;
+      const len = chunk.length;
+      if (skipLeadingLf) {
+        skipLeadingLf = false;
+        if (chunk.charCodeAt(0) === 10 /* \n */) {
+          i = 1;
+        }
+      }
+      let segStart = i;
+      while (i < len) {
+        const ch = chunk.charCodeAt(i);
+        if (ch === 13 /* \r */ || ch === 10 /* \n */) {
+          const piece = chunk.slice(segStart, i);
+          const line = lineBuf ? lineBuf + piece : piece;
+          lineBuf = "";
+          processLine(line);
+          if (ch === 13) {
+            if (i + 1 < len) {
+              if (chunk.charCodeAt(i + 1) === 10) i += 2;
+              else i += 1;
+            } else {
+              skipLeadingLf = true;
+              i += 1;
+            }
+          } else {
+            i += 1;
+          }
+          segStart = i;
+        } else {
+          i += 1;
+        }
+      }
+      if (segStart < len) {
+        lineBuf += chunk.slice(segStart);
+      }
     },
     flush() {
-      drain(true);
+      skipLeadingLf = false;
+      if (lineBuf.length > 0) {
+        processLine(lineBuf);
+        lineBuf = "";
+      }
+      dispatch();
     },
   };
 }

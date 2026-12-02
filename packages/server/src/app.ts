@@ -13,6 +13,7 @@ import {
   makeEvent,
   marksOf,
   reachesPrerequisite,
+  replay,
   resolveUnit,
   runLeft,
   uuidv7,
@@ -2889,7 +2890,9 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
               { id: uuidv7(fixNow + 2), device_id: DRILL_DEVICE, ts: fixNow + 2 },
             ),
           ]);
-          const after = scoreAll(store.state, store.scheduler, fixNow + 3, store.listUnitDueOverrides());
+          // Replay uncommitted transaction events onto a projected state so scoreAll reflects the new grade immediately.
+          const projectedState = replay(store.read(store.state.seq, -1), store.scheduler, store.state);
+          const after = scoreAll(projectedState, store.scheduler, fixNow + 3, store.listUnitDueOverrides());
           nextInMs = after.scores.get(repUnit.id)?.next_in_ms ?? null;
         }
         if (changes.length > 0) {
@@ -4852,9 +4855,10 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
         ...mcq,
         assisted: Boolean(mcq.assisted || clarified.substantive_help),
       };
+      const mcqClarifyTurnId = (typeof body._turn_id === "string" && body._turn_id.trim()) || uuidv7(nowMcq + 1);
       const nextTurns = [
         ...existingAttempt.turns,
-        { user: questionTextMcq, coach: clarified.message },
+        { id: mcqClarifyTurnId, user: questionTextMcq, coach: clarified.message },
       ];
       if (clarified.revealed_answer) {
         const { scheduler: schedMcq, scores: scoresMcq } = scoreAll(store.state, store.scheduler, nowMcq, store.listUnitDueOverrides());
@@ -6009,13 +6013,20 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
           store.failTurnRequest(attemptId, turnId);
           throw new TurnHttpError(res.status, errBody);
         }
+        const isFailedTurnPayload = (val: unknown): boolean =>
+          Boolean(val && typeof val === "object" && (val as { failed?: unknown }).failed === true);
+
         if (ct.includes("application/json")) {
           const data = await res.json();
           if (workAc.signal.aborted) {
             store.failTurnRequest(attemptId, turnId);
             throw new Error("Turn cancelled");
           }
-          store.completeTurnRequest(attemptId, turnId, data);
+          if (isFailedTurnPayload(data)) {
+            store.failTurnRequest(attemptId, turnId);
+          } else {
+            store.completeTurnRequest(attemptId, turnId, data);
+          }
           return data;
         }
         if (ct.includes("text/event-stream") && res.body) {
@@ -6063,7 +6074,11 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
               store.failTurnRequest(attemptId, turnId);
               throw new Error("Turn cancelled");
             }
-            store.completeTurnRequest(attemptId, turnId, capturedDone);
+            if (isFailedTurnPayload(capturedDone)) {
+              store.failTurnRequest(attemptId, turnId);
+            } else {
+              store.completeTurnRequest(attemptId, turnId, capturedDone);
+            }
             return capturedDone;
           }
           store.failTurnRequest(attemptId, turnId);
@@ -6097,13 +6112,18 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
     const turnId = c.req.param("turnId").trim();
     const runKey = `${user.id}:${attemptId}:${turnId}`;
     const live = activeTurnRuns.get(runKey);
-    if (live && !live.ac.signal.aborted) {
-      live.ac.abort();
+    // Only fail the shared receipt when THIS instance owns and aborts the live worker;
+    // never revoke an unexpired lease belonging to a still-running worker in another instance.
+    if (live) {
+      if (!live.ac.signal.aborted) {
+        live.ac.abort();
+      }
+      if (attemptId && turnId) {
+        store.failTurnRequest(attemptId, turnId);
+      }
+      return c.json({ ok: true, cancelled: true });
     }
-    if (attemptId && turnId) {
-      store.failTurnRequest(attemptId, turnId);
-    }
-    return c.json({ ok: true });
+    return c.json({ ok: true, cancelled: false });
   });
   app.post("/api/drill/turn", (c) => handleCanonicalDrillTurn(c));
 

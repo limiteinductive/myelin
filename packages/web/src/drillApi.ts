@@ -820,6 +820,8 @@ export function cancelDrillTurn(attemptId: string, turnId: string): void {
   void fetch(`/api/drill/attempts/${encodeURIComponent(attemptId)}/turns/${encodeURIComponent(turnId)}/cancel`, {
     method: "POST",
     credentials: "same-origin",
+    headers: { "content-type": "application/json" },
+    body: "{}",
     keepalive: true,
   }).catch(() => {});
 }

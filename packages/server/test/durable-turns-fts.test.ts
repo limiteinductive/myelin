@@ -443,17 +443,85 @@ describe("PR 1A: durable post-rep turns, atomic transactions, learning_changes &
     });
     expect(secondAttempt.status).toBe(409);
     expect((await secondAttempt.json()) as { error?: string }).toMatchObject({ error: "turn already in progress" });
+    // Regression: cancelling on instance 2 (which does not own the live worker) MUST NOT revoke instance 1's lease!
+    const cancelOnOther = await app2.request(`/api/drill/attempts/${attemptId}/turns/${sharedTurnId}/cancel`, {
+      method: "POST",
+      headers: authed({ "content-type": "application/json" }),
+      body: "{}",
+    });
+    expect(cancelOnOther.status).toBe(200);
+    expect((await cancelOnOther.json()) as { cancelled?: boolean }).toMatchObject({ cancelled: false });
+    const replayAfterForeignCancel = await app2.request("/api/drill/turn", {
+      method: "POST",
+      headers: authed({ "content-type": "application/json" }),
+      body: JSON.stringify({
+        attempt_id: attemptId,
+        turn_id: sharedTurnId,
+        intent: "post_rep",
+        text: "Multi-instance single winner test",
+      }),
+    });
+    expect(replayAfterForeignCancel.status).toBe(409);
     releaseSlowTurn();
     const firstDone = await firstInFlight;
     expect(firstDone.status).toBe(200);
     expect(store.getAttempt(attemptId)?.post_turns?.length).toBe(3);
 
+    // Regression: HTTP 200 `{ failed: true }` must NOT mark the turn receipt completed — retrying the same turn_id recovers!
+    let flakyCalls = 0;
+    const flakyJudge = new FastJudge({
+      apiKey: "test-key",
+      fetchFn: async () => {
+        flakyCalls++;
+        if (flakyCalls === 1) {
+          return new Response(JSON.stringify({ error: "upstream down" }), {
+            status: 503,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        return new Response(
+          JSON.stringify({ choices: [{ message: { content: JSON.stringify({ message: "Recovered on retry." }) } }] }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      },
+    });
+    const flakyApp = createApp({ registry, stores, judge: flakyJudge, dataDir: dir });
+    const flakyTurnId = uuidv7();
+    const firstFlaky = await flakyApp.request("/api/drill/turn", {
+      method: "POST",
+      headers: authed({ "content-type": "application/json" }),
+      body: JSON.stringify({
+        attempt_id: attemptId,
+        turn_id: flakyTurnId,
+        intent: "post_rep",
+        text: "Retryable judge failure",
+      }),
+    });
+    expect(firstFlaky.status).toBe(200);
+    expect(((await firstFlaky.json()) as { failed?: boolean }).failed).toBe(true);
+    const secondFlaky = await flakyApp.request("/api/drill/turn", {
+      method: "POST",
+      headers: authed({ "content-type": "application/json" }),
+      body: JSON.stringify({
+        attempt_id: attemptId,
+        turn_id: flakyTurnId,
+        intent: "post_rep",
+        text: "Retryable judge failure",
+      }),
+    });
+    expect(secondFlaky.status).toBe(200);
+    const secondFlakyBody = (await secondFlaky.json()) as { failed?: boolean; message?: string };
+    expect(secondFlakyBody.failed).toBeFalsy();
+    expect(secondFlakyBody.message).toBe("Recovered on retry.");
+    expect(flakyCalls).toBe(2);
+    expect(store.getAttempt(attemptId)?.post_turns?.length).toBe(4);
+
     // GET /api/drill/attempts/:id returns authoritative attempt with post_turns.
     const getAttRes = await app.request(`/api/drill/attempts/${attemptId}`, { headers: authed() });
     expect(getAttRes.status).toBe(200);
     const getAttBody = (await getAttRes.json()) as { attempt: { post_turns: unknown[]; revision: number } };
-    expect(getAttBody.attempt.post_turns.length).toBe(3);
-    expect(getAttBody.attempt.revision).toBe(4);
+    expect(getAttBody.attempt.post_turns.length).toBe(4);
+    expect(getAttBody.attempt.revision).toBe(5);
 
     // GET /api/drill/queue exposes recent_attempts with post_turns for cross-device hydration.
     const queueRes = await app.request("/api/drill/queue", { headers: authed() });
@@ -461,7 +529,7 @@ describe("PR 1A: durable post-rep turns, atomic transactions, learning_changes &
     const queueBody = (await queueRes.json()) as { recent_attempts: { attempt_id: string; post_turns: unknown[] }[] };
     const hydrated = queueBody.recent_attempts.find((a) => a.attempt_id === attemptId);
     expect(hydrated).toBeTruthy();
-    expect(hydrated?.post_turns.length).toBe(3);
+    expect(hydrated?.post_turns.length).toBe(4);
 
     // Idempotent promotion: calling /promote twice returns the exact same Exploration!
     const promo1 = await app.request(`/api/drill/attempts/${attemptId}/promote`, {
@@ -478,8 +546,8 @@ describe("PR 1A: durable post-rep turns, atomic transactions, learning_changes &
       already_promoted: boolean;
     };
     expect(p1Body.already_promoted).toBe(false);
-    // Origin prompt + 1 drill turn + 3 post_turns = 5 turns!
-    expect(p1Body.exploration.turns.length).toBe(5);
+    // Origin prompt + 1 drill turn + 4 post_turns = 6 turns!
+    expect(p1Body.exploration.turns.length).toBe(6);
     // Regression: promotion preserves check_context, checks, and branches on promoted post-rep turns!
     const promotedPostTurn = p1Body.exploration.turns[2]!;
     expect(promotedPostTurn.check_context).toContain("M_{2,k}");

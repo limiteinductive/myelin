@@ -2175,7 +2175,9 @@ export function DrillView() {
         payloadText,
         sketch: target.sketch ?? null,
         testMe,
-        showPivot: Boolean(target.showPivot),
+        showPivot: Boolean(
+          target.showPivot || (target.showPivot === undefined && target.user.trim() === "Show answer."),
+        ),
         clarify: target.kind === "clarify",
         submittedStarter: target.kind === "starter",
         signal: ctrl.signal,
@@ -2307,7 +2309,10 @@ export function DrillView() {
     if (!last || last.pending || !last.failed || !last.turnId) return;
     const isResumable =
       last.interrupted === true ||
-      (last.interrupted === undefined && /interrupted before response finished/i.test(last.coach || ""));
+      (last.interrupted === undefined &&
+        /interrupted|stream ended|failed to fetch|load failed|network|turn already in progress|timed out/i.test(
+          last.coach || "",
+        ));
     if (!isResumable) return;
     const resumeKey = `${sessionKey()}:${last.turnId}`;
     if (autoResumedTurnKeys.has(resumeKey)) return;

@@ -255,6 +255,15 @@ const LEGACY_SESSIONS_KEY = "myelin:v2:sessions:v1";
 const LEGACY_SITTING_KEY = "myelin:v2:sitting:v1";
 const PERSIST_DEBOUNCE_MS = 400;
 
+function checkDeckSignature(turn: {
+  checks?: readonly { prompt: string }[] | undefined;
+  check?: { prompt: string } | undefined;
+}): string {
+  if (turn.checks && turn.checks.length > 0) return turn.checks.map((c) => c.prompt).join("\0");
+  if (turn.check) return turn.check.prompt;
+  return "";
+}
+
 function cleanBeats(beats: Beat[], dropSketches: boolean): Beat[] {
   // Never drop an in-flight user message on refresh/unload: persist pending turns as retryable failed beats.
   const persisted = beats.map((b): Beat => {
@@ -1743,11 +1752,12 @@ export function createPracticeStore(userId: string, opts: { autoLoad?: boolean }
                 return prevPostPool[byId];
               }
             }
-            const firstPrompt = t.checks?.[0]?.prompt ?? t.check?.prompt ?? null;
+            const srvSig = checkDeckSignature(t);
             const matches = (b: Beat | undefined): boolean => {
               if (!b || b.user !== t.user || b.coach !== coachText) return false;
-              const bPrompt = b.checks?.[0]?.prompt ?? b.check?.prompt ?? null;
-              return !firstPrompt || !bPrompt || bPrompt === firstPrompt;
+              if (t.id && b.serverTurnId && b.serverTurnId !== t.id) return false;
+              const bSig = checkDeckSignature(b);
+              return bSig === srvSig || (bSig === "" && !b.checkResult && !b.checkResults);
             };
             if (typeof idx === "number" && !usedPostIndices.has(idx) && matches(prevPostPool[idx])) {
               usedPostIndices.add(idx);
@@ -1790,12 +1800,17 @@ export function createPracticeStore(userId: string, opts: { autoLoad?: boolean }
             const serverNewerRev = ra.revision > (localSess.revision ?? 0);
             if (!hasPendingPost && (serverHasMorePost || (serverNewerRev && ra.post_turns.length >= settledLocalPostCount))) {
               if (ra.post_turns.length > 0) {
-                // Merge in-place when settled beats already match so Solid <For> keeps Beat object identity
-                // and does not remount earlier check decks (which would reset their active tick).
+                // Merge in-place ONLY when serverTurnId, prose, and check deck signature all match so Solid <For>
+                // keeps Beat identity without ever retaining stale check prompts/selections from a different turn.
                 for (let i = 0; i < ra.post_turns.length; i++) {
                   const next = toPostBeat(ra.post_turns[i]!, i);
                   const cur = localSess.postBeats[i];
-                  if (cur && !cur.pending && cur.user === next.user && cur.coach === next.coach) {
+                  const curSig = cur ? checkDeckSignature(cur) : "";
+                  const nextSig = checkDeckSignature(next);
+                  const sameServerId = !next.serverTurnId || !cur?.serverTurnId || cur.serverTurnId === next.serverTurnId;
+                  const sameChecks = curSig === nextSig || (curSig === "" && !cur?.checkResult && !cur?.checkResults);
+                  if (cur && !cur.pending && sameServerId && cur.user === next.user && cur.coach === next.coach && sameChecks) {
+                    if (next.serverTurnId && !cur.serverTurnId) cur.serverTurnId = next.serverTurnId;
                     if (next.question && !cur.question) cur.question = next.question;
                     if (next.check && !cur.check) cur.check = next.check;
                     if (next.checkContext && !cur.checkContext) cur.checkContext = next.checkContext;
@@ -2013,8 +2028,11 @@ export function createPracticeStore(userId: string, opts: { autoLoad?: boolean }
             const usedLocalIndices = new Set<number>();
             for (let i = 0; i < e.turns.length; i++) {
               const srvTurn = e.turns[i]!;
+              const srvSig = checkDeckSignature(srvTurn);
               const localBeat = existing.beats[i];
-              if (localBeat && localBeat.user === srvTurn.user && localBeat.coach === srvTurn.coach) {
+              const localSig = localBeat ? checkDeckSignature(localBeat) : "";
+              const sameChecks = localSig === srvSig || (localSig === "" && !localBeat?.checkResult && !localBeat?.checkResults);
+              if (localBeat && localBeat.user === srvTurn.user && localBeat.coach === srvTurn.coach && sameChecks) {
                 usedLocalIndices.add(i);
                 const srvAdded = srvTurn.added;
                 if (srvAdded && srvAdded.length > (localBeat.added?.length ?? 0)) {
@@ -2043,13 +2061,12 @@ export function createPracticeStore(userId: string, opts: { autoLoad?: boolean }
                 }
               } else {
                 // Only preserve client-side check selections/citations when an unused prior beat matches
-                // BOTH user and coach prose (plus first check prompt), never by bare user text or shifted index.
-                const srvFirstPrompt = srvTurn.checks?.[0]?.prompt ?? srvTurn.check?.prompt ?? null;
+                // user prose, coach prose, AND full check deck signature (never across different checks).
                 const matchIdx = prevLocalSnapshot.findIndex((b, bi) => {
                   if (usedLocalIndices.has(bi)) return false;
                   if (b.user !== srvTurn.user || b.coach !== srvTurn.coach) return false;
-                  const bPrompt = b.checks?.[0]?.prompt ?? b.check?.prompt ?? null;
-                  return !srvFirstPrompt || !bPrompt || bPrompt === srvFirstPrompt;
+                  const bSig = checkDeckSignature(b);
+                  return bSig === srvSig || (bSig === "" && !b.checkResult && !b.checkResults);
                 });
                 const matchedLocal = matchIdx >= 0 ? prevLocalSnapshot[matchIdx] : undefined;
                 if (matchIdx >= 0) usedLocalIndices.add(matchIdx);

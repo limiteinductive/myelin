@@ -85,15 +85,18 @@ describe("sse frame parser", () => {
     expect(out).toEqual([{ event: "done", data: '{"ok":true}' }]);
   });
 
-  it("handles CR-only SSE frames and CRLF split across chunks", () => {
+  it("handles CR-only open streams immediately and CRLF split across chunks", () => {
     const out: SseFrame[] = [];
     const parser = createSseParser((f) => out.push(f));
-    parser.push('event: delta\rdata: {"text":"a"}\r\revent: done\r');
-    expect(out).toEqual([{ event: "delta", data: '{"text":"a"}' }]);
-    // Next chunk starts with \n completing CRLF, not a blank line!
+    // Complete CR-only event MUST dispatch immediately without waiting for another byte or flush!
+    parser.push('event: delta\rdata: live\r\r');
+    expect(out).toEqual([{ event: "delta", data: "live" }]);
+
+    // Trailing CR followed by LF in the next chunk completes CRLF without dispatching an extra blank line.
+    parser.push('event: done\r');
     parser.push('\ndata: {"ok":true}\r\n\r\n');
     expect(out).toEqual([
-      { event: "delta", data: '{"text":"a"}' },
+      { event: "delta", data: "live" },
       { event: "done", data: '{"ok":true}' },
     ]);
   });
