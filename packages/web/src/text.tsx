@@ -1,6 +1,6 @@
 // Message text to elements: paragraphs, headings, lists, blockquotes, fenced code, multi-line
 // display math ($$...$$), inline math ($...$), inline code, bold and italic. No raw HTML parsed.
-import { createSignal, onSettled } from "solid-js";
+import { createSignal, For, onSettled, Show } from "solid-js";
 import type { JSX } from "@solidjs/web";
 import { mathHtml } from "./math.js";
 
@@ -324,41 +324,116 @@ function MathBlock(props: { tex: string }) {
   );
 }
 
-export function Body(props: { text: string }) {
+function renderBlock(b: Block): JSX.Element {
+  switch (b.kind) {
+    case "code":
+      return <CodeBlock text={b.text} />;
+    case "math":
+      return <MathBlock tex={b.tex} />;
+    case "h":
+      return <h3 class="v2-msg-heading">{inline(b.text)}</h3>;
+    case "quote":
+      return <blockquote class="v2-msg-quote">{inline(b.text)}</blockquote>;
+    case "ul":
+      return (
+        <ul class="v2-msg-list">
+          {b.items.map((it) => (
+            <li>{inline(it)}</li>
+          ))}
+        </ul>
+      );
+    case "ol":
+      return (
+        <ol class="v2-msg-list">
+          {b.items.map((it) => (
+            <li>{inline(it)}</li>
+          ))}
+        </ol>
+      );
+    case "hr":
+      return <hr class="v2-msg-hr" />;
+    default:
+      return <p>{inline(b.text)}</p>;
+  }
+}
+
+function CollapsibleHeadingSection(props: { heading: string; body: Block[] }) {
+  const [collapsed, setCollapsed] = createSignal(false);
   return (
-    <>
-      {blocks(props.text).map((b) => {
-        switch (b.kind) {
-          case "code":
-            return <CodeBlock text={b.text} />;
-          case "math":
-            return <MathBlock tex={b.tex} />;
-          case "h":
-            return <h3 class="v2-msg-heading">{inline(b.text)}</h3>;
-          case "quote":
-            return <blockquote class="v2-msg-quote">{inline(b.text)}</blockquote>;
-          case "ul":
-            return (
-              <ul class="v2-msg-list">
-                {b.items.map((it) => (
-                  <li>{inline(it)}</li>
-                ))}
-              </ul>
-            );
-          case "ol":
-            return (
-              <ol class="v2-msg-list">
-                {b.items.map((it) => (
-                  <li>{inline(it)}</li>
-                ))}
-              </ol>
-            );
-          case "hr":
-            return <hr class="v2-msg-hr" />;
-          default:
-            return <p>{inline(b.text)}</p>;
-        }
-      })}
-    </>
+    <div class={{ "v2-msg-sec": true, "is-collapsed": collapsed() }}>
+      <button
+        type="button"
+        class="v2-msg-sec-head"
+        aria-expanded={collapsed() ? "false" : "true"}
+        onClick={() => setCollapsed((v) => !v)}
+      >
+        <svg
+          class="v2-msg-sec-chev"
+          width="11"
+          height="11"
+          viewBox="0 0 12 12"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="1.6"
+          stroke-linecap="round"
+          stroke-linejoin="round"
+          aria-hidden="true"
+        >
+          <path d="M4.5 2.75 7.75 6 4.5 9.25" />
+        </svg>
+        <span class="v2-msg-sec-title">{inline(props.heading)}</span>
+      </button>
+      <Show when={!collapsed()}>
+        <div class="v2-msg-sec-body">
+          <For each={props.body}>{(b) => renderBlock(b)}</For>
+        </div>
+      </Show>
+    </div>
+  );
+}
+
+export function Body(props: { text: string; collapsibleHeadings?: boolean }) {
+  const parsed = () => blocks(props.text);
+  const grouped = () => {
+    const list = parsed();
+    if (!props.collapsibleHeadings || !list.some((b) => b.kind === "h")) {
+      return null;
+    }
+    const intro: Block[] = [];
+    const sections: { heading: string; body: Block[] }[] = [];
+    let current: { heading: string; body: Block[] } | null = null;
+    for (const b of list) {
+      if (b.kind === "h") {
+        current = { heading: b.text, body: [] };
+        sections.push(current);
+      } else if (current) {
+        current.body.push(b);
+      } else {
+        intro.push(b);
+      }
+    }
+    return { intro, sections };
+  };
+
+  return (
+    <Show
+      when={grouped()}
+      fallback={<For each={parsed()}>{(b) => renderBlock(b)}</For>}
+    >
+      {(g) => (
+        <>
+          <For each={g().intro}>{(b) => renderBlock(b)}</For>
+          <For each={g().sections}>
+            {(sec) =>
+              sec.body.length > 0 ? (
+                <CollapsibleHeadingSection heading={sec.heading} body={sec.body} />
+              ) : (
+                <h3 class="v2-msg-heading">{inline(sec.heading)}</h3>
+              )
+            }
+          </For>
+        </>
+      )}
+    </Show>
   );
 }

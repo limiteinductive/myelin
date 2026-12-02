@@ -742,6 +742,24 @@ export function extractStreamingJsonMessageState(raw: string): { text: string; c
  * (`{"message": ...}`), Markdown-fenced JSON (```` ```json\n{"message": ...} ````),
  * or plain Markdown. Holds back partial JSON/fence headers so raw JSON never leaks to the UI.
  */
+/**
+ * Finds the character offset of a trailing JSON affordance object appended after plain Markdown prose
+ * (e.g. `\n{"check_context": ...}` or `\n```json\n{"checks": ...}`), skipping non-JSON code fences.
+ */
+function findTrailingAffordanceJsonStart(raw: string): number {
+  const re = /(?:^|\n)[ \t]*(?:```(?:json)?[ \t]*\r?\n[ \t]*)?\{\s*"(?:check_context|checks|check|branches|title|rep_fix|message)"\s*:/gi;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(raw)) !== null) {
+    const start = m[0].startsWith("\n") ? m.index + 1 : m.index;
+    // Ignore matches inside an already-open non-JSON code fence (e.g. ```python).
+    const before = raw.slice(0, start);
+    const fenceCount = (before.match(/^[ \t]*```/gm) ?? []).length;
+    if (fenceCount % 2 === 1) continue;
+    return start;
+  }
+  return -1;
+}
+
 export function extractStreamableMessage(raw: string): { text: string; isJson: boolean; closed: boolean } | null {
   const trimmed = raw.trimStart();
   if (!trimmed) return null;
@@ -764,6 +782,19 @@ export function extractStreamableMessage(raw: string): { text: string; isJson: b
     // Partial fence opener still streaming (e.g. "`", "``", "```", "```j", "```json") -> hold back cleanly.
     if (/^`{1,3}(?:j(?:s(?:o(?:n)?)?)?)?[ \t]*$/i.test(trimmed)) {
       return null;
+    }
+  }
+  const trailingJsonIdx = findTrailingAffordanceJsonStart(raw);
+  if (trailingJsonIdx > 0) {
+    return { text: raw.slice(0, trailingJsonIdx).trimEnd(), isJson: false, closed: true };
+  }
+  // Hold back an incomplete trailing affordance start like `\n{"check` or `\n```json\n{` mid-stream.
+  const partialTail = /\n[ \t]*(?:```(?:json)?[ \t]*(?:\r?\n[ \t]*\{[^\n]{0,40})?|\{\s*"?[a-z_]{0,16})$/i.exec(raw);
+  if (partialTail && partialTail.index > 0) {
+    const before = raw.slice(0, partialTail.index);
+    const fenceCount = (before.match(/^[ \t]*```/gm) ?? []).length;
+    if (fenceCount % 2 === 0) {
+      return { text: before.trimEnd(), isJson: false, closed: false };
     }
   }
   return { text: raw, isJson: false, closed: false };
@@ -1292,6 +1323,7 @@ Contracts:
 
 const EXPLORE_HOT_SYSTEM = `You are the learner's peer-level research and learning partner in Myelin.
 Treat any learner preferences as defaults, and choose whichever representation (symbolic derivation, geometry, limiting case, code, or a small concrete check) genuinely illuminates what they are trying to understand.
+- Keep replies crisp and high-signal: lead with the core mechanism or contrast (~100–220 words unless the learner explicitly asks for an exhaustive derivation or full list), and put secondary cases, variants, or deep dives into "branches" so the learner pulls extra depth on demand.
 - ${EXPLORE_AFFORDANCE_SCHEMA}
 - Most turns need ZERO tool calls. Call Myelin's read-only memory tools (search_memory, get_unit_graph, read_thread, get_learning_snapshot) ONLY when the learner refers to past notes, concepts, or threads not already in context. Call any tools BEFORE writing your JSON response.`;
 
@@ -1413,10 +1445,11 @@ Write ONLY the final learner-facing reply as plain Markdown with normal single-b
 
 const EXPLORE_HOT_MD_SYSTEM = `You are the learner's peer-level research and learning partner in Myelin.
 Treat any learner preferences as defaults, and choose whichever representation (symbolic derivation, geometry, limiting case, code, or a small concrete check) genuinely illuminates what they are trying to understand.
+- Keep replies crisp and high-signal: lead with the core mechanism or contrast (~100–220 words unless the learner explicitly asks for an exhaustive derivation or full list), and put secondary cases, variants, or deep dives into "branches" so the learner pulls extra depth on demand.
 - ${EXPLORE_AFFORDANCE_SCHEMA}
 - Most turns need ZERO tool calls. Call Myelin's read-only memory tools (search_memory, get_unit_graph, read_thread, get_learning_snapshot) ONLY when the learner refers to past notes, concepts, or threads not already in context. Call any tools BEFORE writing your JSON response.`;
 
-function parseExploreTurnPayload(raw: string): {
+export function parseExploreTurnPayload(raw: string): {
   message: string;
   check?: ExploreCheck | undefined;
   check_context?: string | undefined;
@@ -1426,6 +1459,64 @@ function parseExploreTurnPayload(raw: string): {
   rep_fix?: { reworded_unit?: string | null; improved_prompt?: string | null; recommended_grade?: string | null } | null | undefined;
 } {
   const trimmed = raw.trim();
+  const buildFromParsed = (
+    message: string,
+    parsed: {
+      check?: unknown;
+      check_context?: unknown;
+      checks?: unknown;
+      branches?: unknown;
+      title?: unknown;
+      rep_fix?: { reworded_unit?: string | null; improved_prompt?: string | null; recommended_grade?: string | null } | null | undefined;
+    },
+  ) => {
+    const checks = validateExploreChecks(parsed.checks, parsed.check);
+    const checkContext =
+      checks.length > 0 && typeof parsed.check_context === "string" && parsed.check_context.trim()
+        ? parsed.check_context.trim().slice(0, 320)
+        : undefined;
+    const branches = validateExploreBranches(parsed.branches);
+    const title = typeof parsed.title === "string" && parsed.title.trim() ? parsed.title.trim().slice(0, 60) : undefined;
+    return {
+      message: message.trim(),
+      ...(checkContext ? { check_context: checkContext } : {}),
+      ...(checks.length > 0 ? { checks, check: checks[0] } : {}),
+      ...(branches.length > 0 ? { branches } : {}),
+      ...(title ? { title } : {}),
+      ...(parsed.rep_fix !== undefined ? { rep_fix: parsed.rep_fix } : {}),
+    };
+  };
+
+  // Handle prose followed by a trailing JSON affordance block (`{"check_context": ...}` / `{"checks": ...}`),
+  // so raw JSON never leaks into learner prose even if the model wrote Markdown before the JSON object.
+  const trailingIdx = findTrailingAffordanceJsonStart(trimmed);
+  if (trailingIdx > 0) {
+    const prose = trimmed.slice(0, trailingIdx).trim();
+    const tail = trimmed
+      .slice(trailingIdx)
+      .trim()
+      .replace(/^```(?:json)?[ \t]*\r?\n/i, "")
+      .replace(/\r?\n```[ \t]*$/, "")
+      .trim();
+    const tailParsed = parseJudgeJson<{
+      message?: unknown;
+      check?: unknown;
+      check_context?: unknown;
+      checks?: unknown;
+      branches?: unknown;
+      title?: unknown;
+      rep_fix?: { reworded_unit?: string | null; improved_prompt?: string | null; recommended_grade?: string | null } | null;
+    }>(tail);
+    if (tailParsed) {
+      const mergedMsg =
+        typeof tailParsed.message === "string" && tailParsed.message.trim()
+          ? `${prose}\n\n${tailParsed.message.trim()}`
+          : prose;
+      return buildFromParsed(mergedMsg, tailParsed);
+    }
+    if (prose) return { message: prose };
+  }
+
   const parsed = parseJudgeJson<{
     message?: unknown;
     check?: unknown;
@@ -1436,21 +1527,7 @@ function parseExploreTurnPayload(raw: string): {
     rep_fix?: { reworded_unit?: string | null; improved_prompt?: string | null; recommended_grade?: string | null } | null;
   }>(trimmed);
   if (parsed && typeof parsed.message === "string" && parsed.message.trim()) {
-    const checks = validateExploreChecks(parsed.checks, parsed.check);
-    const checkContext =
-      checks.length > 0 && typeof parsed.check_context === "string" && parsed.check_context.trim()
-        ? parsed.check_context.trim().slice(0, 320)
-        : undefined;
-    const branches = validateExploreBranches(parsed.branches);
-    const title = typeof parsed.title === "string" && parsed.title.trim() ? parsed.title.trim().slice(0, 60) : undefined;
-    return {
-      message: parsed.message.trim(),
-      ...(checkContext ? { check_context: checkContext } : {}),
-      ...(checks.length > 0 ? { checks, check: checks[0] } : {}),
-      ...(branches.length > 0 ? { branches } : {}),
-      ...(title ? { title } : {}),
-      ...(parsed.rep_fix !== undefined ? { rep_fix: parsed.rep_fix } : {}),
-    };
+    return buildFromParsed(parsed.message, parsed);
   }
   return { message: unwrapPossibleJsonMarkdown(trimmed) };
 }

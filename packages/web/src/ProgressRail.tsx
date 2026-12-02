@@ -3,10 +3,11 @@
 //   1. what to do now: the posture, its one action, and what the due pile costs;
 //   2. where every unit sits in time: one line and a four-row ledger that adds up to the total;
 //   3. the way into the full Overview.
-import { createEffect, createMemo, createSignal, onSettled, Show, useContext } from "solid-js";
-import { fetchProgress, type ProgressHorizon, type ProgressResponse } from "./drillApi.js";
+import { createEffect, createMemo, createSignal, For, onSettled, Show, useContext } from "solid-js";
+import { fetchProgress, type AddedUnit, type ProgressHorizon, type ProgressResponse } from "./drillApi.js";
 import { PracticeContext } from "./practiceStore.js";
 import { BALANCE_LABEL, caughtUpCaption, dueSplit, effortCaption, fmtMinutes } from "./progressCopy.js";
+import { inline } from "./text.js";
 
 const CheckIcon = () => (
   <svg
@@ -229,6 +230,54 @@ export function ProgressRail(props: {
     return d.horizon ?? fallbackHorizon(d);
   });
 
+  // Units added to practice from the currently open Exploration or Briefing thread.
+  // Shown quietly below Memory Horizon so they never interrupt the conversation stream.
+  const [removingUnitId, setRemovingUnitId] = createSignal<string | null>(null);
+  const threadAddedUnits = createMemo<AddedUnit[]>(() => {
+    const st = practice.state.stage;
+    if (st.kind !== "exploration" && st.kind !== "explore" && st.kind !== "frontier") return [];
+    const seen = new Set<string>();
+    const out: AddedUnit[] = [];
+    const push = (u: AddedUnit) => {
+      if (!u.unit_id || seen.has(u.unit_id)) return;
+      seen.add(u.unit_id);
+      out.push(u);
+    };
+    if (st.kind === "exploration") {
+      const exp =
+        practice.state.explorations.find((e) => e.id === st.explorationId) ??
+        practice.state.archivedExplorations.find((e) => e.id === st.explorationId);
+      for (const u of exp?.crystallized_units ?? []) push(u);
+      for (const b of practice.state.sessions[`explore:${st.explorationId}`]?.beats ?? []) {
+        for (const u of b.added ?? []) push(u);
+      }
+    } else if (st.kind === "explore") {
+      for (const b of practice.state.explore.beats) {
+        for (const u of b.added ?? []) push(u);
+      }
+    } else if (st.kind === "frontier") {
+      for (const b of practice.state.sessions[`briefing:${st.frontierId}`]?.beats ?? []) {
+        for (const u of b.added ?? []) push(u);
+      }
+    }
+    return out;
+  });
+
+  const activeThreadAddedCount = createMemo(
+    () => threadAddedUnits().filter((u) => !practice.state.removedUnits[u.unit_id]).length,
+  );
+
+  const handleRemoveThreadUnit = async (unitId: string) => {
+    if (practice.state.removedUnits[unitId] || removingUnitId() === unitId) return;
+    setRemovingUnitId(unitId);
+    try {
+      await practice.undoAddedUnit(unitId);
+      setRetryTick((n) => n + 1);
+    } finally {
+      setRemovingUnitId(null);
+    }
+  };
+
   const handleOpenOverview = () => {
     props.onOpenOverview?.();
     if (props.overlay) props.onCloseOverlay();
@@ -424,6 +473,42 @@ export function ProgressRail(props: {
               </section>
             );
           })()}
+        </Show>
+
+        {/* Exploration / Briefing only: units added to practice from this thread */}
+        <Show when={threadAddedUnits().length > 0}>
+          <section class="v2-rail-sec rp-added-sec" aria-label="Added to practice from this thread">
+            <div class="rp-added-head">
+              <span class="rp-added-label">Added to practice</span>
+              <span class="rp-added-count">{activeThreadAddedCount()}</span>
+            </div>
+            <ul class="rp-added-list">
+              <For each={threadAddedUnits()} keyed={(u) => u.unit_id}>
+                {(u) => {
+                  const removed = () => Boolean(practice.state.removedUnits[u().unit_id]);
+                  const removing = () => removingUnitId() === u().unit_id;
+                  return (
+                    <li class={{ "rp-added-item": true, "is-removed": removed() }}>
+                      <div class="rp-added-text">{inline(u().text)}</div>
+                      <Show
+                        when={!removed()}
+                        fallback={<span class="rp-added-removed">Removed</span>}
+                      >
+                        <button
+                          type="button"
+                          class="rp-added-remove"
+                          disabled={removing()}
+                          onClick={() => void handleRemoveThreadUnit(u().unit_id)}
+                        >
+                          {removing() ? "Removing…" : "Remove"}
+                        </button>
+                      </Show>
+                    </li>
+                  );
+                }}
+              </For>
+            </ul>
+          </section>
         </Show>
       </aside>
     </Show>

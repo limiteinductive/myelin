@@ -2,7 +2,16 @@ import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { AgyJudgeWorker, extractStreamingJsonMessage, FastJudge, inferGrade, isHedgedAttempt, parseJudgeJson } from "../src/judge.js";
+import {
+  AgyJudgeWorker,
+  extractStreamableMessage,
+  extractStreamingJsonMessage,
+  FastJudge,
+  inferGrade,
+  isHedgedAttempt,
+  parseExploreTurnPayload,
+  parseJudgeJson,
+} from "../src/judge.js";
 
 describe("FastJudge evaluation & prompt contracts", () => {
   it("evaluates clean passes directly via LLM without any /decisions gate", async () => {
@@ -983,5 +992,25 @@ for await (const line of rl) {
     expect(bodies[0]).not.toContain("Should not leak here");
     expect(bodies[1]).toContain("Worked step shown on miss: Take mean over the last dimension D.");
     expect(bodies[1]).toContain("Feedback explanation: LayerNorm reduces over the feature dimension.");
+  });
+
+  it("separates prose from trailing JSON affordances without leaking raw JSON during streaming or final parse", () => {
+    const raw = [
+      "### Back to Muon",
+      "In $M = U \\Sigma V^\\top$, setting $\\Sigma \\to I$ gives $UV^\\top$.",
+      "",
+      '{"check_context": "Consider the SVD $M = U \\\\Sigma V^\\\\top$:", "checks": [{"difficulty": "easy", "prompt": "What does $M$ do geometrically?", "choices": [{"id": "a", "text": "Rotate, stretch, rotate", "why": "Yes."}, {"id": "b", "text": "Only stretch", "why": "No."}], "answer_id": "a"}], "branches": [{"title": "Newton-Schulz iteration", "detail": "How Muon approximates $UV^\\top$."}]}',
+    ].join("\n");
+
+    const streamed = extractStreamableMessage(raw);
+    expect(streamed?.text).toBe("### Back to Muon\nIn $M = U \\Sigma V^\\top$, setting $\\Sigma \\to I$ gives $UV^\\top$.");
+    expect(streamed?.closed).toBe(true);
+
+    const parsed = parseExploreTurnPayload(raw);
+    expect(parsed.message).toBe("### Back to Muon\nIn $M = U \\Sigma V^\\top$, setting $\\Sigma \\to I$ gives $UV^\\top$.");
+    expect(parsed.message).not.toContain("check_context");
+    expect(parsed.check_context).toContain("Consider the SVD");
+    expect(parsed.checks?.length).toBe(1);
+    expect(parsed.branches?.length).toBe(1);
   });
 });

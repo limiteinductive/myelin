@@ -450,6 +450,90 @@ function AddedUnitsList(props: {
   );
 }
 
+function extractTurnFoldPreview(text: string): string {
+  const lines = text
+    .split("\n")
+    .map((l) => l.trim())
+    .filter((l) => l && !l.startsWith("```") && !l.startsWith("$$"));
+  const first = (lines[0] ?? text).replace(/^#{1,6}\s+/, "").replace(/^[-*+]\s+/, "").replace(/^\d+[.)]\s+/, "");
+  const clean = first.replace(/\s+/g, " ").trim();
+  if (clean.length <= 96) return clean;
+  let cut = 92;
+  let inMath = false;
+  for (let i = 0; i < Math.min(clean.length, 96); i++) {
+    if (clean[i] === "$" && clean[i - 1] !== "\\") inMath = !inMath;
+    if (!inMath && clean[i] === " " && i >= 48) cut = i;
+  }
+  if (inMath) {
+    const close = clean.indexOf("$", cut);
+    if (close > cut && close < 120) cut = close + 1;
+  }
+  return `${clean.slice(0, cut).trimEnd()}…`;
+}
+
+/**
+ * Renders a settled coach reply with click-to-collapse headings (open by default) and, for older
+ * long turns in an Exploration thread, auto-folds to a calm clickable 1-line summary bar.
+ */
+function CollapsibleCoachBody(props: { text: string; autoFold: boolean }) {
+  const eligible = () => props.autoFold && props.text.trim().length > 420;
+  const [folded, setFolded] = createSignal(eligible());
+  const [userToggled, setUserToggled] = createSignal(false);
+  let wasEligible = eligible();
+
+  createEffect(
+    () => eligible(),
+    (nowEligible) => {
+      if (nowEligible && !wasEligible && !userToggled()) {
+        setFolded(true);
+      } else if (!nowEligible) {
+        setFolded(false);
+      }
+      wasEligible = nowEligible;
+    },
+  );
+
+  const isFolded = () => eligible() && folded();
+
+  return (
+    <Show
+      when={!isFolded()}
+      fallback={
+        <button
+          type="button"
+          class="v2-turn-fold"
+          aria-expanded="false"
+          onClick={() => {
+            setUserToggled(true);
+            setFolded(false);
+          }}
+        >
+          <FoldChevron />
+          <span class="v2-turn-fold-text">{inline(extractTurnFoldPreview(props.text))}</span>
+          <span class="v2-turn-fold-hint">Show</span>
+        </button>
+      }
+    >
+      <div class="v2-verdict-body" data-citable="true">
+        <Show when={eligible()}>
+          <button
+            type="button"
+            class="v2-turn-fold-hide"
+            aria-expanded="true"
+            onClick={() => {
+              setUserToggled(true);
+              setFolded(true);
+            }}
+          >
+            Hide turn
+          </button>
+        </Show>
+        <Body text={props.text} collapsibleHeadings />
+      </div>
+    </Show>
+  );
+}
+
 export function DrillView() {
   const practice = useContext(PracticeContext);
 
@@ -483,7 +567,6 @@ export function DrillView() {
   const [citeComment, setCiteComment] = createSignal("");
   const [pinningMap, setPinningMap] = createSignal(false);
   const [pinnedMap, setPinnedMap] = createSignal(false);
-  const [manualAddedIds, setManualAddedIds] = createSignal<string[]>([]);
 
   // Active stage accessors backed directly by PracticeStore (fine-grained, single source of truth).
   const isExplore = () => practice.state.stage.kind === "explore";
@@ -517,33 +600,6 @@ export function DrillView() {
     mcqResult()?.selected_choice_id ??
     (mcqSubmitting() && mcqSubmitting() !== "__idk__" ? mcqSubmitting() : null) ??
     (mcqOpen() ? (unitSession()?.mcqSelectedChoiceId ?? null) : null);
-  const exploreAddedIds = createMemo(() => {
-    const ids = new Set<string>();
-    if (!isExploreMode() && !activeFrontier()) return ids;
-    const exp = activeExploration();
-    if (exp?.crystallized_units) {
-      for (const u of exp.crystallized_units) {
-        if (!practice.state.removedUnits[u.unit_id]) ids.add(u.unit_id);
-      }
-    }
-    for (const b of beats()) {
-      if (!b.added) continue;
-      for (const u of b.added) {
-        if (!practice.state.removedUnits[u.unit_id]) ids.add(u.unit_id);
-      }
-    }
-    for (const id of manualAddedIds()) {
-      if (!practice.state.removedUnits[id]) ids.add(id);
-    }
-    return ids;
-  });
-  const dueFromExplore = createMemo(() => {
-    const ids = exploreAddedIds();
-    if (ids.size === 0) return [];
-    return practice.state.queue.filter(
-      (u) => u.due && !practice.state.sittingCompletedIds[u.unit_id] && ids.has(u.unit_id),
-    );
-  });
 
   // Mutators targeting the current stage (or an explicitly captured ownerKey for async requests).
   const setDraftFor = (key: string, value: string) => {
@@ -707,7 +763,6 @@ export function DrillView() {
     setPinnedMap(false);
     setBumpOpen(false);
     setPreviewDelayMs(null);
-    setManualAddedIds([]);
     setError(null);
     setMcqSubmitting(null);
     setMcqError(null);
@@ -951,7 +1006,21 @@ export function DrillView() {
       const topic = activeExploration()?.title ?? activeFrontier()?.title ?? null;
       const created = await createQuickUnit({ text: pill.text, topic, told: true });
       if (disposed) return;
-      setManualAddedIds((prev) => (prev.includes(created.unit_id) ? prev : [...prev, created.unit_id]));
+      if (isExploreMode() || activeFrontier()) {
+        const key = sessionKey();
+        updateBeatsFor(key, (list) => {
+          const target = list[list.length - 1];
+          if (!target) return;
+          const addedUnit: AddedUnit = {
+            unit_id: created.unit_id,
+            text: created.text,
+            kind: "concept",
+            observe_only: created.observe_only,
+          };
+          if (!target.added) target.added = [addedUnit];
+          else if (!target.added.some((x) => x.unit_id === created.unit_id)) target.added.push(addedUnit);
+        });
+      }
       setPinnedMap(true);
       void practice.refreshQueue({ preserveOrder: true });
       setTimeout(() => {
@@ -4253,9 +4322,10 @@ export function DrillView() {
                       >
                         <Switch
                           fallback={
-                            <div class="v2-verdict-body" data-citable="true">
-                              <Body text={beat.coach} />
-                            </div>
+                            <CollapsibleCoachBody
+                              text={beat.coach}
+                              autoFold={isExploreMode() && idx() < beats().length - 1}
+                            />
                           }
                         >
                           <Match when={beat.pending}>
@@ -4298,12 +4368,14 @@ export function DrillView() {
                           </Match>
                         </Switch>
 
-                        <AddedUnitsList
-                          items={beat.added}
-                          removingId={removingId()}
-                          onUndo={(u) => void handleUndoAddedUnit(u)}
-                          foldable={idx() < beats().length - 1}
-                        />
+                        <Show when={!isExploreMode() && !activeFrontier()}>
+                          <AddedUnitsList
+                            items={beat.added}
+                            removingId={removingId()}
+                            onUndo={(u) => void handleUndoAddedUnit(u)}
+                            foldable={idx() < beats().length - 1}
+                          />
+                        </Show>
 
                         <Show
                           when={beat.question && !beat.pending && !failed()}
@@ -4407,9 +4479,10 @@ export function DrillView() {
                       >
                         <Switch
                           fallback={
-                            <div class="v2-verdict-body" data-citable="true">
-                              <Body text={beat.coach} />
-                            </div>
+                            <CollapsibleCoachBody
+                              text={beat.coach}
+                              autoFold={idx() < postBeats().length - 1}
+                            />
                           }
                         >
                           <Match when={beat.pending}>
@@ -4520,26 +4593,6 @@ export function DrillView() {
           </div>
         </Show>
 
-        {/* Thread-level crystallization summary & optional immediate settle for saved Explorations */}
-        <Show when={activeExploration()}>
-          {(exp) => {
-            const crystallizedList = () => exp()?.crystallized_units ?? [];
-            return (
-              <Show when={crystallizedList().length > 0}>
-                <div class="v2-explore-settle">
-                  <div class="v2-explore-crystallized">
-                    <AddedUnitsList
-                      items={crystallizedList()}
-                      removingId={removingId()}
-                      onUndo={(u) => void handleUndoAddedUnit(u)}
-                    />
-                  </div>
-                </div>
-              </Show>
-            );
-          }}
-        </Show>
-
         {/* The ONE active pad at the bottom (hidden once rep passes or while editing a derivation in place) */}
         <Show when={!passedVerdict()?.ok && editingBeatIdx() === null && !isMcq()}>
           <Show
@@ -4606,11 +4659,7 @@ export function DrillView() {
                 </div>
 
                 <div class="v2-pad-foot">
-                  <div class="v2-pad-tools">
-                    <Show when={(isExploreMode() || activeFrontier()) && dueFromExplore().length > 0}>
-                      <span class="v2-pad-map-count">{dueFromExplore().length} to practice</span>
-                    </Show>
-                  </div>
+                  <div class="v2-pad-tools" />
 
                   <div class="v2-pad-actions">
                     <Show when={!isNonUnit() && !busy()}>
