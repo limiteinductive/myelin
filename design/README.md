@@ -76,6 +76,7 @@ Myelin is a tool for learning any subject with an AI tutor in one ongoing conver
 - Draw them as inline SVG at 18px with a 1.75px stroke in the current text colour.
 - Give every icon-only button an accessible label. Make everything else a word.
 - Never place decorative colored status dots (`●`) beside headings, labels, or list rows — let typography, hierarchy, and whitespace carry state without dashboard clutter.
+- Do not add redundant action labels like `Show`, `Hide`, `Expand`, or `Collapse` to collapsible rows or sections. Make the interactive affordance itself self-evident (chevron, layout, hover response, direct click-to-toggle) instead.
 
 ## Assets
 

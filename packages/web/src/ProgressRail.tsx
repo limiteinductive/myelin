@@ -3,9 +3,8 @@
 //      quiet band saying where the sitting stands;
 //   2. the split line under it (shaky, review, new), which a card's verdict replaces in place;
 //   3. the scale: one mark per unit, grouped by when it next comes due, stepping down from now
-//      to later, with a one-line readout of whatever the pointer is on;
-//   4. the way into the full Overview;
-//   5. in an Exploration or Briefing, the units this thread added to practice.
+//      to later;
+//   4. in an Exploration or Briefing, the units this thread added to practice.
 import { createEffect, createMemo, createSignal, For, onCleanup, onSettled, Show, useContext } from "solid-js";
 import { fetchProgress, type AddedUnit, type ProgressHorizon, type ProgressResponse } from "./drillApi.js";
 import { PracticeContext } from "./practiceStore.js";
@@ -315,11 +314,6 @@ export function ProgressRail(props: {
     }
   };
 
-  const handleOpenOverview = () => {
-    props.onOpenOverview?.();
-    if (props.overlay) props.onCloseOverlay();
-  };
-
   const handleStartPractice = () => {
     props.onStartPractice?.();
     if (props.overlay) props.onCloseOverlay();
@@ -459,17 +453,6 @@ export function ProgressRail(props: {
               },
               long: () => `${units(h().long)} not due for a week or more`,
             };
-            const kindSay: Record<DueKind, () => string> = {
-              shaky: () => `${h().now_shaky} shaky, due now`,
-              review: () => `${h().now_review} to review, due now`,
-              new: () => `${h().now_new} new, due now`,
-            };
-            const readout = () => {
-              const f = focus();
-              if (f?.kind) return kindSay[f.kind]();
-              if (f) return zoneSay[f.zone]();
-              return fit().perMark > 1 ? `One mark per ${fit().perMark} units` : "One mark per unit, from now to later";
-            };
             const scaleLabel = () =>
               `${h().now} due now${dueSplit(d().backlog.due) ? ` (${dueSplit(d().backlog.due)})` : ""}, ` +
               `${h().today} later today, ${h().week} this week, ${h().long} in a week or more`;
@@ -556,6 +539,7 @@ export function ProgressRail(props: {
                               "is-hot": focus()?.zone === z.zone,
                             }}
                             data-zone={z.zone}
+                            title={zoneSay[z.zone]()}
                           >
                             <Show when={z.count > 0}>
                               <span class="rp-zone-fig">{z.count}</span>
@@ -584,20 +568,7 @@ export function ProgressRail(props: {
                       <span>Now</span>
                       <span>Later</span>
                     </div>
-                    <div class="rp-read" aria-hidden="true">
-                      {readout()}
-                    </div>
                   </div>
-
-                  <button
-                    type="button"
-                    class="rp-total"
-                    onClick={handleOpenOverview}
-                    data-tip="Open the full progress overview"
-                    data-tip-side="bottom"
-                  >
-                    <b>{h().total}</b> {h().total === 1 ? "unit" : "units"} in practice
-                  </button>
                 </Show>
               </section>
             );

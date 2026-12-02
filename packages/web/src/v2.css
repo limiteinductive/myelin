@@ -4704,57 +4704,6 @@ body,
   text-transform: uppercase;
   color: color-mix(in srgb, var(--v2-ink-3) 80%, transparent);
 }
-.rp-read {
-  height: 18px;
-  margin-top: 8px;
-  overflow: hidden;
-  white-space: nowrap;
-  text-overflow: ellipsis;
-  font: var(--v2-type-meta);
-  line-height: 18px;
-  letter-spacing: var(--v2-track-meta);
-  font-variant-numeric: tabular-nums;
-  color: var(--v2-ink-2);
-}
-
-/* 4. The way into the Overview: an inset hover surface, no arrow. */
-.rp-total {
-  appearance: none;
-  display: block;
-  box-sizing: border-box;
-  width: calc(100% + 16px);
-  margin: 12px -8px 0;
-  padding: 6px 8px;
-  border: 0;
-  border-radius: 8px;
-  background: transparent;
-  font: var(--v2-type-meta);
-  letter-spacing: var(--v2-track-meta);
-  font-variant-numeric: tabular-nums;
-  text-align: left;
-  color: var(--v2-ink-3);
-  cursor: pointer;
-  transition: background-color 120ms ease, color 120ms ease;
-}
-.rp-total b {
-  font-weight: 500;
-  color: var(--v2-ink-2);
-}
-.rp-total:hover,
-.rp-total:hover b {
-  background: var(--v2-quiet-fill);
-  color: var(--v2-ink-1);
-}
-.rp-total:hover b {
-  background: none;
-}
-.rp-total:focus {
-  outline: none;
-}
-.rp-total:focus-visible {
-  outline: 1px solid var(--v2-border-strong);
-}
-
 .rp-empty {
   margin: 10px 0 0;
   font: var(--v2-type-body-sm);
@@ -4883,7 +4832,6 @@ body,
   .rp-kind,
   .rp-zone-fig,
   .rp-run,
-  .rp-total,
   .rp-added-item,
   .rp-added-remove {
     transition: none;
