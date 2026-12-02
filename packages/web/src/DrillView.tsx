@@ -413,32 +413,41 @@ function beatCheckResultFor(
   return undefined;
 }
 
-function collectUnsentCheckResults(beats: readonly Beat[]): ExploreCheckResult[] {
-  const out: ExploreCheckResult[] = [];
-  for (const b of beats) {
+interface CapturedCheckResult {
+  beatIdx: number;
+  checkId: string | null; // null = legacy beat.checkResult
+  result: ExploreCheckResult;
+}
+
+function collectUnsentCheckResults(beats: readonly Beat[]): CapturedCheckResult[] {
+  const out: CapturedCheckResult[] = [];
+  for (let i = 0; i < beats.length; i++) {
+    const b = beats[i]!;
     if (b.pending || isFailedBeat(b)) continue;
     if (b.checkResults) {
-      for (const entry of Object.values(b.checkResults)) {
+      for (const [checkId, entry] of Object.entries(b.checkResults)) {
         if (entry && !entry.sent) {
           const { sent: _sent, ...clean } = entry;
-          out.push(clean);
+          out.push({ beatIdx: i, checkId, result: clean });
         }
       }
     } else if (b.checkResult && !b.checkResultSent) {
-      out.push(b.checkResult);
+      out.push({ beatIdx: i, checkId: null, result: b.checkResult });
     }
   }
   return out;
 }
 
-function markBeatCheckResultsSent(beats: Beat[]): void {
-  for (const b of beats) {
-    if (b.checkResults) {
-      for (const entry of Object.values(b.checkResults)) {
-        if (entry && !entry.sent) entry.sent = true;
-      }
+function markCapturedCheckResultsSent(beats: Beat[], captured: readonly CapturedCheckResult[]): void {
+  for (const c of captured) {
+    const b = beats[c.beatIdx];
+    if (!b) continue;
+    if (c.checkId !== null) {
+      const entry = b.checkResults?.[c.checkId];
+      if (entry) entry.sent = true;
+    } else if (b.checkResult) {
+      b.checkResultSent = true;
     }
-    if (b.checkResult && !b.checkResultSent) b.checkResultSent = true;
   }
 }
 
@@ -457,11 +466,19 @@ function ExploreTurnAffordances(props: {
   isLatest: boolean;
   busy: boolean;
   onSelectChoice: (check: ExploreCheck, checkIdx: number, choice: ExploreCheckChoice) => void;
-  onAskWhy: (promptText: string) => void;
+  onAskWhy: (promptText: string, hasMoreChecks: boolean) => void;
   onSelectBranch: (branchTitle: string) => void;
+  onDeckInteract?: (() => void) | undefined;
 }) {
   const deck = createMemo(() => normalizeBeatChecks(props.checks, props.check));
   const branchRows = createMemo(() => (props.branches ?? []).map(normalizeExploreBranch));
+  const [askingCheckKey, setAskingCheckKey] = createSignal<string | null>(null);
+  createEffect(
+    () => props.busy,
+    (isBusy) => {
+      if (!isBusy && askingCheckKey() !== null) setAskingCheckKey(null);
+    },
+  );
 
   const resultFor = (chk: ExploreCheck, idx: number) =>
     beatCheckResultFor(props.checkResults, props.checkResult, chk.id ?? `c${idx + 1}`, idx);
@@ -550,7 +567,11 @@ function ExploreTurnAffordances(props: {
             <div
               ref={cardEl}
               class={{ "v2-exp-check": true, "is-deck": isDeck() }}
-              onKeyDown={handleCardKeyDown}
+              onPointerDown={() => props.onDeckInteract?.()}
+              onKeyDown={(e) => {
+                props.onDeckInteract?.();
+                handleCardKeyDown(e);
+              }}
             >
               <Show when={isDeck()}>
                 <div class="v2-exp-deck-head">
@@ -685,24 +706,29 @@ function ExploreTurnAffordances(props: {
                           <Show when={settled() && selectedChoice()}>
                             {(sel) => {
                               const isRight = () => sel().id === chk.answer_id;
+                              const checkKey = () => chk.id ?? `c${i() + 1}`;
+                              const isAskingThis = () => props.busy && askingCheckKey() === checkKey();
                               return (
                                 <div class={{ "v2-exp-check-why": true, "is-right": isRight(), "is-wrong": !isRight() }} data-citable="true">
                                   <span class="v2-exp-check-why-text">{inline(sel().why)}</span>
-                                  <Show when={(!isRight() && !props.busy) || nextIdx() !== null}>
+                                  <Show when={(!isRight() && (!props.busy || isAskingThis())) || nextIdx() !== null}>
                                     <div class="v2-exp-check-actions">
-                                      <Show when={!isRight() && !props.busy}>
+                                      <Show when={!isRight() && (!props.busy || isAskingThis())}>
                                         <button
                                           type="button"
                                           class="v2-exp-check-ask"
+                                          disabled={isAskingThis()}
                                           onClick={() => {
+                                            if (props.busy) return;
                                             const corr = correctChoice();
                                             const ask = corr
                                               ? `Why is "${corr.text}" right rather than "${sel().text}"?`
                                               : `Can you explain why "${sel().text}" wasn't right?`;
-                                            props.onAskWhy(ask);
+                                            setAskingCheckKey(checkKey());
+                                            props.onAskWhy(ask, nextIdx() !== null);
                                           }}
                                         >
-                                          Ask why
+                                          {isAskingThis() ? "Asking…" : "Ask why"}
                                         </button>
                                       </Show>
                                       <Show when={nextIdx() !== null}>
@@ -878,6 +904,15 @@ export function DrillView() {
   let loadAbort: AbortController | null = null;
   let activeAbort: AbortController | null = null;
   let postAbort: AbortController | null = null;
+  let deckInteractSeq = 0;
+  const noteDeckInteract = () => {
+    deckInteractSeq += 1;
+  };
+  const isInteractingWithDeckSince = (seqAtStart: number): boolean => {
+    if (deckInteractSeq > seqAtStart) return true;
+    const active = document.activeElement as HTMLElement | null;
+    return Boolean(active?.closest(".v2-exp-check"));
+  };
   let advanceTimer: ReturnType<typeof setTimeout> | null = null;
   let disposed = false;
   // Choosing an option involves no typing, so an MCQ rep is timed from when its card was shown.
@@ -2143,7 +2178,10 @@ export function DrillView() {
     return { kind: "drill", res };
   };
 
-  const submitBeat = async (overrideText?: string, opts?: { showPivot?: boolean; clarify?: boolean; submittedStarter?: boolean }) => {
+  const submitBeat = async (
+    overrideText?: string,
+    opts?: { showPivot?: boolean; clarify?: boolean; submittedStarter?: boolean; fromDeck?: boolean },
+  ) => {
     const showPivot = Boolean(opts?.showPivot);
     const clarify = Boolean(opts?.clarify);
     const submittedStarter = Boolean(opts?.submittedStarter);
@@ -2167,7 +2205,8 @@ export function DrillView() {
     const pendingCitations: Citation[] = rawCitations;
     const payloadText = formatCitedMessage(pendingCitations, text);
     const priorBeats = snapshot(beats());
-    const unsentCheckResults: ExploreCheckResult[] = modeExplore ? collectUnsentCheckResults(priorBeats) : [];
+    const capturedChecks: CapturedCheckResult[] = modeExplore ? collectUnsentCheckResults(priorBeats) : [];
+    const deckSeqAtStart = deckInteractSeq;
     const latencyMs = !modeExplore && !frontier ? currentActiveLatencyMs() : null;
     const attemptId = !modeExplore && !frontier && unitRep ? ensureAttemptId(ownerKey) : undefined;
     if (!clarify) pauseActivity();
@@ -2208,7 +2247,7 @@ export function DrillView() {
     }
     requestAnimationFrame(() => {
       autoGrow();
-      scrollPadIntoView();
+      if (!opts?.fromDeck) scrollPadIntoView();
     });
 
     const onDelta = (partial: string) => {
@@ -2240,7 +2279,7 @@ export function DrillView() {
         expectedRevision,
         latencyMs,
         priorBeats,
-        checkResults: unsentCheckResults,
+        checkResults: capturedChecks.map((c) => c.result),
         payloadText,
         sketch: null,
         showPivot,
@@ -2310,8 +2349,8 @@ export function DrillView() {
         practice.promoteExploreToSaved(out.exploration, settled);
       } else {
         updateBeatsFor(ownerKey, (list) => {
-          if (!failed && unsentCheckResults.length > 0) {
-            markBeatCheckResultsSent(list);
+          if (!failed && capturedChecks.length > 0) {
+            markCapturedCheckResultsSent(list, capturedChecks);
           }
           const idx = list.findIndex((b) => b.pending && b.pendingId === pendingId);
           if (idx >= 0) list[idx] = settled;
@@ -2338,7 +2377,7 @@ export function DrillView() {
       }
       requestAnimationFrame(() => {
         autoGrow();
-        scrollPadIntoView();
+        if (!isInteractingWithDeckSince(deckSeqAtStart)) scrollPadIntoView();
       });
     } catch (e) {
       const aborted = ctrl.signal.aborted || (e instanceof DOMException && e.name === "AbortError");
@@ -2374,7 +2413,7 @@ export function DrillView() {
       });
       requestAnimationFrame(() => {
         autoGrow();
-        scrollPadIntoView();
+        if (!isInteractingWithDeckSince(deckSeqAtStart)) scrollPadIntoView();
       });
     } finally {
       if (activeAbort === ctrl) {
@@ -2909,7 +2948,7 @@ export function DrillView() {
     }
   };
 
-  const sendPostFollowUp = async (retryIdx?: number, overrideText?: string) => {
+  const sendPostFollowUp = async (retryIdx?: number, overrideText?: string, opts?: { fromDeck?: boolean }) => {
     const r = rep();
     const ownerKey = sessionKey();
     if (!r || postBusy()) return;
@@ -2923,7 +2962,8 @@ export function DrillView() {
     if (!payloadText) return;
 
     const priorPost = typeof retryIdx === "number" ? allPost.slice(0, retryIdx) : allPost;
-    const unsentCheckResults: ExploreCheckResult[] = collectUnsentCheckResults(priorPost);
+    const capturedChecks: CapturedCheckResult[] = collectUnsentCheckResults(priorPost);
+    const deckSeqAtStart = deckInteractSeq;
     const cleanDrillBeats = snapshot(beats())
       .filter((b) => !b.pending && !isFailedBeat(b))
       .map((b): Beat => ({
@@ -2994,7 +3034,9 @@ export function DrillView() {
         d.postBeats.push(pendingBeat);
       }
     });
-    requestAnimationFrame(() => postInputEl?.scrollIntoView({ block: "nearest", behavior: "smooth" }));
+    if (!opts?.fromDeck) {
+      requestAnimationFrame(() => postInputEl?.scrollIntoView({ block: "nearest", behavior: "smooth" }));
+    }
 
     try {
       const res = await exploreDrill(
@@ -3019,7 +3061,7 @@ export function DrillView() {
             probe_id: vNow?.probe_id ?? null,
             grade: vNow?.grade ?? "good",
           },
-          ...(unsentCheckResults.length > 0 ? { check_results: unsentCheckResults } : {}),
+          ...(capturedChecks.length > 0 ? { check_results: capturedChecks.map((c) => c.result) } : {}),
         },
         ctrl.signal,
         (partial) => {
@@ -3084,8 +3126,8 @@ export function DrillView() {
       }
       practice.updateUnitSession(ownerKey, (d) => {
         if (typeof res.revision === "number") d.revision = res.revision;
-        if (!res.failed && unsentCheckResults.length > 0) {
-          markBeatCheckResultsSent(d.postBeats);
+        if (!res.failed && capturedChecks.length > 0) {
+          markCapturedCheckResultsSent(d.postBeats, capturedChecks);
         }
         const idx = d.postBeats.findIndex((b) => b.pending && b.pendingId === pendingId);
         if (idx >= 0) d.postBeats[idx] = resolved;
@@ -3094,7 +3136,7 @@ export function DrillView() {
       if (res.added_units.length > 0 || (fix && fix.changes.length > 0)) {
         void practice.refreshQueue({ preserveOrder: true });
       }
-      if (practice.stageKey() === ownerKey) {
+      if (practice.stageKey() === ownerKey && !isInteractingWithDeckSince(deckSeqAtStart)) {
         requestAnimationFrame(() => {
           postInputEl?.scrollIntoView({ block: "nearest", behavior: "smooth" });
           postInputEl?.focus();
@@ -3117,7 +3159,7 @@ export function DrillView() {
           };
         }
       });
-      if (!disposed && practice.stageKey() === ownerKey) {
+      if (!disposed && practice.stageKey() === ownerKey && !isInteractingWithDeckSince(deckSeqAtStart)) {
         requestAnimationFrame(() => postInputEl?.focus());
       }
     } finally {
@@ -3199,6 +3241,9 @@ export function DrillView() {
               user: t.user,
               coach: t.coach,
               ...(t.question ? { question: t.question } : {}),
+              ...(t.check ? { check: t.check } : {}),
+              ...(t.checks && t.checks.length > 0 ? { checks: t.checks } : {}),
+              ...(t.branches && t.branches.length > 0 ? { branches: t.branches } : {}),
               ...(t.added && t.added.length > 0 ? { added: t.added } : {}),
             }))
           : promotedBeats;
@@ -4334,8 +4379,9 @@ export function DrillView() {
                             isLatest={idx() === beats().length - 1}
                             busy={busy()}
                             onSelectChoice={(chk, cIdx, choice) => selectBeatCheckChoice("beats", idx(), chk, cIdx, choice)}
-                            onAskWhy={(qText) => void submitBeat(qText)}
+                            onAskWhy={(qText, hasMore) => void submitBeat(qText, { fromDeck: hasMore })}
                             onSelectBranch={(branchTitle) => void submitBeat(branchTitle)}
+                            onDeckInteract={noteDeckInteract}
                           />
                         </Show>
 
@@ -4462,8 +4508,9 @@ export function DrillView() {
                             isLatest={idx() === postBeats().length - 1}
                             busy={postBusy()}
                             onSelectChoice={(chk, cIdx, choice) => selectBeatCheckChoice("post", idx(), chk, cIdx, choice)}
-                            onAskWhy={(qText) => void sendPostFollowUp(undefined, qText)}
+                            onAskWhy={(qText, hasMore) => void sendPostFollowUp(undefined, qText, { fromDeck: hasMore })}
                             onSelectBranch={(branchTitle) => void sendPostFollowUp(undefined, branchTitle)}
+                            onDeckInteract={noteDeckInteract}
                           />
                         </Show>
                       </div>

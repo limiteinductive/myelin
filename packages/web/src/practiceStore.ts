@@ -1687,7 +1687,27 @@ export function createPracticeStore(userId: string, opts: { autoLoad?: boolean }
             const serverNewerRev = ra.revision > (localSess.revision ?? 0);
             if (!hasPendingPost && (serverHasMorePost || (serverNewerRev && ra.post_turns.length >= settledLocalPostCount))) {
               if (ra.post_turns.length > 0) {
-                localSess.postBeats = ra.post_turns.map(toPostBeat);
+                // Merge in-place when settled beats already match so Solid <For> keeps Beat object identity
+                // and does not remount earlier check decks (which would reset their active tick).
+                for (let i = 0; i < ra.post_turns.length; i++) {
+                  const next = toPostBeat(ra.post_turns[i]!, i);
+                  const cur = localSess.postBeats[i];
+                  if (cur && !cur.pending && cur.user === next.user && cur.coach === next.coach) {
+                    if (next.question && !cur.question) cur.question = next.question;
+                    if (next.check && !cur.check) cur.check = next.check;
+                    if (next.checks && next.checks.length > 0 && !(cur.checks && cur.checks.length > 0)) cur.checks = next.checks;
+                    if (next.branches && next.branches.length > 0 && !(cur.branches && cur.branches.length > 0)) cur.branches = next.branches;
+                    if (next.added && next.added.length > (cur.added?.length ?? 0)) cur.added = next.added;
+                    if (next.failed && !cur.failed) cur.failed = true;
+                  } else if (i < localSess.postBeats.length) {
+                    localSess.postBeats[i] = next;
+                  } else {
+                    localSess.postBeats.push(next);
+                  }
+                }
+                if (localSess.postBeats.length > ra.post_turns.length) {
+                  localSess.postBeats.splice(ra.post_turns.length);
+                }
               }
               localSess.revision = ra.revision;
               if (ra.promoted_exploration_id) localSess.promotedExplorationId = ra.promoted_exploration_id;
@@ -1869,44 +1889,47 @@ export function createPracticeStore(userId: string, opts: { autoLoad?: boolean }
             s.sessions[eKey] = restored;
             stageChanged = true;
           } else if (existing && !existing.beats.some((b) => b.pending)) {
-            // Merge server-persisted turns or added-unit badges without clobbering unsent local drafts.
-            if (e.turns.length > existing.beats.length) {
-              existing.beats = e.turns.map((t, i) => ({
-                ...(existing.beats[i] ?? {}),
-                user: t.user,
-                coach: t.coach,
-                ...(t.question ? { question: t.question } : {}),
-                ...(t.check ? { check: t.check } : {}),
-                ...(t.checks && t.checks.length > 0 ? { checks: t.checks } : {}),
-                ...(t.branches && t.branches.length > 0 ? { branches: t.branches } : {}),
-                ...(t.added && t.added.length > 0 ? { added: t.added } : {}),
-              }));
-              stageChanged = true;
-            } else {
-              for (let i = 0; i < e.turns.length; i++) {
-                const srvTurn = e.turns[i];
-                const srvAdded = srvTurn?.added;
-                const localBeat = existing.beats[i];
-                if (localBeat && srvAdded && srvAdded.length > (localBeat.added?.length ?? 0)) {
+            // Merge server-persisted turns or added-unit badges in-place so Solid <For> keeps Beat
+            // object identity (avoiding check-deck remounts) and never clobbers unsent local drafts.
+            for (let i = 0; i < e.turns.length; i++) {
+              const srvTurn = e.turns[i]!;
+              const localBeat = existing.beats[i];
+              if (localBeat && localBeat.user === srvTurn.user && localBeat.coach === srvTurn.coach) {
+                const srvAdded = srvTurn.added;
+                if (srvAdded && srvAdded.length > (localBeat.added?.length ?? 0)) {
                   localBeat.added = srvAdded;
                   stageChanged = true;
                 }
-                if (localBeat && srvTurn?.question && !localBeat.question) {
+                if (srvTurn.question && !localBeat.question) {
                   localBeat.question = srvTurn.question;
                   stageChanged = true;
                 }
-                if (localBeat && srvTurn?.check && !localBeat.check) {
+                if (srvTurn.check && !localBeat.check) {
                   localBeat.check = srvTurn.check;
                   stageChanged = true;
                 }
-                if (localBeat && srvTurn?.checks && srvTurn.checks.length > 0 && !(localBeat.checks && localBeat.checks.length > 0)) {
+                if (srvTurn.checks && srvTurn.checks.length > 0 && !(localBeat.checks && localBeat.checks.length > 0)) {
                   localBeat.checks = srvTurn.checks;
                   stageChanged = true;
                 }
-                if (localBeat && srvTurn?.branches && srvTurn.branches.length > 0 && !(localBeat.branches && localBeat.branches.length > 0)) {
+                if (srvTurn.branches && srvTurn.branches.length > 0 && !(localBeat.branches && localBeat.branches.length > 0)) {
                   localBeat.branches = srvTurn.branches;
                   stageChanged = true;
                 }
+              } else {
+                const nextBeat: Beat = {
+                  ...(localBeat ?? {}),
+                  user: srvTurn.user,
+                  coach: srvTurn.coach,
+                  ...(srvTurn.question ? { question: srvTurn.question } : {}),
+                  ...(srvTurn.check ? { check: srvTurn.check } : {}),
+                  ...(srvTurn.checks && srvTurn.checks.length > 0 ? { checks: srvTurn.checks } : {}),
+                  ...(srvTurn.branches && srvTurn.branches.length > 0 ? { branches: srvTurn.branches } : {}),
+                  ...(srvTurn.added && srvTurn.added.length > 0 ? { added: srvTurn.added } : {}),
+                };
+                if (i < existing.beats.length) existing.beats[i] = nextBeat;
+                else existing.beats.push(nextBeat);
+                stageChanged = true;
               }
             }
           }

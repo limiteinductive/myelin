@@ -4952,10 +4952,14 @@ button:hover .rp-node-status > .rp-jump {
   white-space: nowrap;
 }
 @media (hover: hover) {
-  .v2-exp-check-ask:hover {
+  .v2-exp-check-ask:hover:not(:disabled) {
     color: var(--v2-ink-1);
     background: var(--v2-quiet-fill);
   }
+}
+.v2-exp-check-ask:disabled {
+  color: var(--v2-ink-3);
+  cursor: default;
 }
 .v2-exp-check-ask:focus-visible {
   outline: 2px solid var(--v2-accent);
