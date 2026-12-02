@@ -612,7 +612,8 @@ export function ExploreTurnAffordances(props: {
                       const isRight = () => Boolean(selectedChoice()) && pickedId() === chk.answer_id;
                       const whyText = () => {
                         const picked = selectedChoice();
-                        if (picked) return picked.why;
+                        // The lead above the text already says "Correct", so a right pick shows only the reason.
+                        if (picked) return isRight() && picked.why?.trim() ? neutralWhy(picked.why) : picked.why;
                         const right = correctChoice();
                         return right ? neutralWhy(right.why) : "";
                       };
@@ -686,9 +687,17 @@ export function ExploreTurnAffordances(props: {
                               </Show>
                               <Show when={settled() && (whyText() || showAskBtn())}>
                                 <div
-                                  class={{ "v2-exp-check-why": true, "is-right": isRight() }}
+                                  class={{
+                                    "v2-exp-check-why": true,
+                                    "is-right": isRight(),
+                                    "is-wrong": !isRight() && Boolean(selectedChoice()),
+                                    "is-idk": !selectedChoice(),
+                                  }}
                                   data-citable="true"
                                 >
+                                  <span class="v2-exp-check-why-lead">
+                                    {isRight() ? "Correct" : selectedChoice() ? "Not quite" : "Answer"}
+                                  </span>
                                   <Show when={whyText()}>
                                     <p class="v2-exp-check-why-text">{inline(whyText())}</p>
                                   </Show>

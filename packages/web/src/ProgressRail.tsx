@@ -44,6 +44,24 @@ const ChevronIcon = () => (
   </svg>
 );
 
+/** Hangs in the mark gutter of an added unit and turns down when the row is open. */
+const DiscloseIcon = () => (
+  <svg
+    class="rp-added-chev"
+    width="8"
+    height="12"
+    viewBox="0 0 8 12"
+    fill="none"
+    stroke="currentColor"
+    stroke-width="1.5"
+    stroke-linecap="round"
+    stroke-linejoin="round"
+    aria-hidden="true"
+  >
+    <path d="M2.5 2.75 5.75 6 2.5 9.25" />
+  </svg>
+);
+
 type Bucket = "now" | "today" | "week" | "long";
 
 /** One ledger row: the bucket's key (the tone of its stretch of the line), when, and how many. */
@@ -487,21 +505,35 @@ export function ProgressRail(props: {
                 {(u) => {
                   const removed = () => Boolean(practice.state.removedUnits[u().unit_id]);
                   const removing = () => removingUnitId() === u().unit_id;
+                  // Two lines at rest; the row opens to the full text and its one action.
+                  const [open, setOpen] = createSignal(false);
                   return (
-                    <li class={{ "rp-added-item": true, "is-removed": removed() }}>
-                      <div class="rp-added-text">{inline(u().text)}</div>
-                      <Show
-                        when={!removed()}
-                        fallback={<span class="rp-added-removed">Removed</span>}
+                    <li class={{ "rp-added-item": true, "is-open": open(), "is-removed": removed() }}>
+                      <button
+                        type="button"
+                        class="rp-added-row"
+                        aria-expanded={open() ? "true" : "false"}
+                        onClick={() => setOpen((v) => !v)}
                       >
-                        <button
-                          type="button"
-                          class="rp-added-remove"
-                          disabled={removing()}
-                          onClick={() => void handleRemoveThreadUnit(u().unit_id)}
-                        >
-                          {removing() ? "Removing…" : "Remove"}
-                        </button>
+                        <DiscloseIcon />
+                        <span class="rp-added-text">{inline(u().text)}</span>
+                      </button>
+                      <Show when={open()}>
+                        <div class="rp-added-foot">
+                          <Show
+                            when={!removed()}
+                            fallback={<span class="rp-added-removed">Removed</span>}
+                          >
+                            <button
+                              type="button"
+                              class="rp-added-remove"
+                              disabled={removing()}
+                              onClick={() => void handleRemoveThreadUnit(u().unit_id)}
+                            >
+                              {removing() ? "Removing…" : "Remove"}
+                            </button>
+                          </Show>
+                        </div>
                       </Show>
                     </li>
                   );

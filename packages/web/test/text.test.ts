@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { blocks, INLINE, LEARNER_INLINE, inlineCodeClass } from "../src/text.js";
+import { blocks, INLINE, LEARNER_INLINE, inlineCodeClass, splitTableRow } from "../src/text.js";
 
 describe("inline math regex", () => {
   const splitPieces = (s: string) => s.split(INLINE).filter(Boolean);
@@ -117,5 +117,170 @@ describe("blocks markdown parser", () => {
       { kind: "math", tex: "x + y = z" },
       { kind: "code", text: "x = 1" },
     ]);
+  });
+});
+
+describe("GFM tables", () => {
+  it("parses a standard table with math in headers and bold in cells", () => {
+    const md = [
+      "| Property | Eigenvalues $\\lambda_i$ of $M$ | Singular values $\\sigma_i$ of $M$ |",
+      "| :--- | :--- | :--- |",
+      "| Shape of $M$ | Must be **square** ($n \\times n$) | **Any** $n \\times m$ matrix |",
+      "| Values | Can be negative or complex | Always **real and** $\\ge 0$ |",
+      "| Basis | Eigenvectors need not be orthogonal (may not even exist) | $U$ and $V$ are always **orthonormal** |",
+    ].join("\n");
+    expect(blocks(md)).toEqual([
+      {
+        kind: "table",
+        headers: ["Property", "Eigenvalues $\\lambda_i$ of $M$", "Singular values $\\sigma_i$ of $M$"],
+        align: ["left", "left", "left"],
+        rows: [
+          ["Shape of $M$", "Must be **square** ($n \\times n$)", "**Any** $n \\times m$ matrix"],
+          ["Values", "Can be negative or complex", "Always **real and** $\\ge 0$"],
+          [
+            "Basis",
+            "Eigenvectors need not be orthogonal (may not even exist)",
+            "$U$ and $V$ are always **orthonormal**",
+          ],
+        ],
+      },
+    ]);
+  });
+
+  it("reads column alignment from the separator row, with or without outer pipes", () => {
+    expect(blocks("| a | b | c | d |\n| :--- | :---: | ---: | --- |\n| 1 | 2 | 3 | 4 |")).toEqual([
+      {
+        kind: "table",
+        headers: ["a", "b", "c", "d"],
+        align: ["left", "center", "right", null],
+        rows: [["1", "2", "3", "4"]],
+      },
+    ]);
+    expect(blocks("Optimizer | Step\n--- | ---:\nSGD | $\\eta g_t$\nAdam | $\\eta \\hat m_t / \\sqrt{\\hat v_t}$")).toEqual([
+      {
+        kind: "table",
+        headers: ["Optimizer", "Step"],
+        align: [null, "right"],
+        rows: [
+          ["SGD", "$\\eta g_t$"],
+          ["Adam", "$\\eta \\hat m_t / \\sqrt{\\hat v_t}$"],
+        ],
+      },
+    ]);
+  });
+
+  it("does not split cells on pipes inside inline math", () => {
+    expect(splitTableRow("| $|x|$ | $\\|x\\|_2$ | $P(A|B)$ |").cells).toEqual(["$|x|$", "$\\|x\\|_2$", "$P(A|B)$"]);
+    const md = [
+      "| Norm | Definition |",
+      "| --- | --- |",
+      "| Absolute value | $|x|$ |",
+      "| Euclidean | $\\|x\\|_2 = \\sqrt{\\sum_i |x_i|^2}$ |",
+      "| Conditional | $P(A|B) = P(A \\cap B) / P(B)$ |",
+    ].join("\n");
+    expect(blocks(md)).toEqual([
+      {
+        kind: "table",
+        headers: ["Norm", "Definition"],
+        align: [null, null],
+        rows: [
+          ["Absolute value", "$|x|$"],
+          ["Euclidean", "$\\|x\\|_2 = \\sqrt{\\sum_i |x_i|^2}$"],
+          ["Conditional", "$P(A|B) = P(A \\cap B) / P(B)$"],
+        ],
+      },
+    ]);
+  });
+
+  it("does not split on pipes inside inline code and unescapes \\| outside math", () => {
+    expect(splitTableRow("| `a | b` | x \\| y | `p \\| q` | $a \\| b$ |").cells).toEqual([
+      "`a | b`",
+      "x | y",
+      "`p | q`",
+      "$a \\| b$",
+    ]);
+    expect(blocks("| Op | Meaning |\n| --- | --- |\n| `a | b` | bitwise or |\n| a \\| b | literal pipe |")).toEqual([
+      {
+        kind: "table",
+        headers: ["Op", "Meaning"],
+        align: [null, null],
+        rows: [
+          ["`a | b`", "bitwise or"],
+          ["a | b", "literal pipe"],
+        ],
+      },
+    ]);
+  });
+
+  it("still splits currency cells where the dollars are not math", () => {
+    expect(splitTableRow("| Basic | $10 | $20 |").cells).toEqual(["Basic", "$10", "$20"]);
+    expect(splitTableRow("| Fee | \\$5 | $x$ |").cells).toEqual(["Fee", "\\$5", "$x$"]);
+  });
+
+  it("reports structural pipes and keeps empty cells", () => {
+    expect(splitTableRow("a | b")).toEqual({ cells: ["a", "b"], pipes: 1 });
+    expect(splitTableRow("| a |  | c |")).toEqual({ cells: ["a", "", "c"], pipes: 4 });
+    expect(splitTableRow("the value $P(A|B)$ here")).toEqual({ cells: ["the value $P(A|B)$ here"], pipes: 0 });
+  });
+
+  it("starts a table directly under a heading or paragraph and ends it at the next prose line", () => {
+    const md = [
+      "### Eigen vs singular",
+      "Here is the comparison:",
+      "| Property | Value |",
+      "|---|---|",
+      "| Shape | square |",
+      "| Sign | any |",
+      "The exact link: $\\sigma_i = \\sqrt{\\lambda_i(M^T M)}$, so $P(A|B)$ style pipes in prose are fine.",
+      "- a list item after",
+    ].join("\n");
+    expect(blocks(md)).toEqual([
+      { kind: "h", text: "Eigen vs singular" },
+      { kind: "p", text: "Here is the comparison:" },
+      {
+        kind: "table",
+        headers: ["Property", "Value"],
+        align: [null, null],
+        rows: [
+          ["Shape", "square"],
+          ["Sign", "any"],
+        ],
+      },
+      {
+        kind: "p",
+        text: "The exact link: $\\sigma_i = \\sqrt{\\lambda_i(M^T M)}$, so $P(A|B)$ style pipes in prose are fine.",
+      },
+      { kind: "ul", items: ["a list item after"] },
+    ]);
+  });
+
+  it("ends a table at a heading, list, or rule and pads or trims ragged rows", () => {
+    const md = ["| a | b |", "| - | - |", "| 1 |", "| 1 | 2 | 3 |", "## Next", "| x | y |", "|:-:|:-:|", "---"].join("\n");
+    expect(blocks(md)).toEqual([
+      {
+        kind: "table",
+        headers: ["a", "b"],
+        align: [null, null],
+        rows: [
+          ["1", ""],
+          ["1", "2"],
+        ],
+      },
+      { kind: "h", text: "Next" },
+      { kind: "table", headers: ["x", "y"], align: ["center", "center"], rows: [] },
+      { kind: "hr" },
+    ]);
+  });
+
+  it("leaves pipe text without a matching separator row as a normal paragraph", () => {
+    expect(blocks("Use a | b for alternation.\nThen $|x| \\ge 0$ always.")).toEqual([
+      { kind: "p", text: "Use a | b for alternation.\nThen $|x| \\ge 0$ always." },
+    ]);
+    // Column count mismatch between header and separator is not a table.
+    expect(blocks("| a | b | c |\n| --- | --- |\n| 1 | 2 | 3 |")).toEqual([
+      { kind: "p", text: "| a | b | c |\n| --- | --- |\n| 1 | 2 | 3 |" },
+    ]);
+    // A lone rule under a line with no pipes stays a paragraph and a rule.
+    expect(blocks("Total\n---")).toEqual([{ kind: "p", text: "Total" }, { kind: "hr" }]);
   });
 });

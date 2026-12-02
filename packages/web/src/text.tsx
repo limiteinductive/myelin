@@ -1,8 +1,10 @@
-// Message text to elements: paragraphs, headings, lists, blockquotes, fenced code, multi-line
-// display math ($$...$$), inline math ($...$), inline code, bold and italic. No raw HTML parsed.
+// Message text to elements: paragraphs, headings, lists, blockquotes, GFM tables, fenced code,
+// multi-line display math ($$...$$), inline math ($...$), inline code, bold and italic. No raw HTML parsed.
 import { createSignal, For, onSettled, Show } from "solid-js";
 import type { JSX } from "@solidjs/web";
 import { mathHtml } from "./math.js";
+
+export type TableAlign = "left" | "center" | "right" | null;
 
 type Block =
   | { kind: "p"; text: string }
@@ -12,7 +14,110 @@ type Block =
   | { kind: "quote"; text: string }
   | { kind: "ul"; items: string[] }
   | { kind: "ol"; items: string[] }
+  | { kind: "table"; headers: string[]; align: TableAlign[]; rows: string[][] }
   | { kind: "hr" };
+
+const INLINE_CODE_PAT = "`[^`\\n]+`";
+const INLINE_MATH_PAT = String.raw`(?<!\\)\$(?=[^\s$])(?:\\\$|[^$\n])*?(?:\\\$|[^\s$\\])\$(?!\d)`;
+
+// Spans a table cell delimiter can never cut through: exactly the code and math tokens inline() renders.
+const CELL_PROTECTED = new RegExp(`${INLINE_CODE_PAT}|\\$\\$[^$\\n]+?\\$\\$|${INLINE_MATH_PAT}`, "y");
+
+/**
+ * Splits one GFM table row into trimmed cells. A `|` inside inline math (`$P(A|B)$`, `$\\|x\\|_2$`)
+ * or inline code (`` `a | b` ``) is content, not a delimiter. `\\|` becomes a literal `|` in prose and
+ * in code spans (GFM), and stays untouched inside math where it is the TeX norm bar.
+ * `pipes` counts the structural delimiters found, outer pipes included.
+ */
+export function splitTableRow(line: string): { cells: string[]; pipes: number } {
+  const src = line.trim();
+  const cells: string[] = [];
+  let cur = "";
+  let pipes = 0;
+  let endsWithPipe = false;
+  let i = 0;
+  while (i < src.length) {
+    const ch = src[i]!;
+    if (ch === "\\" && i + 1 < src.length) {
+      const next = src[i + 1]!;
+      cur += next === "|" ? "|" : ch + next;
+      endsWithPipe = false;
+      i += 2;
+      continue;
+    }
+    if (ch === "`" || ch === "$") {
+      CELL_PROTECTED.lastIndex = i;
+      const m = CELL_PROTECTED.exec(src);
+      if (m) {
+        cur += ch === "`" ? m[0].replace(/\\\|/g, "|") : m[0];
+        endsWithPipe = false;
+        i += m[0].length;
+        continue;
+      }
+    }
+    if (ch === "|") {
+      cells.push(cur.trim());
+      cur = "";
+      pipes += 1;
+      endsWithPipe = true;
+      i += 1;
+      continue;
+    }
+    cur += ch;
+    endsWithPipe = false;
+    i += 1;
+  }
+  cells.push(cur.trim());
+  if (src.startsWith("|")) cells.shift();
+  if (endsWithPipe && cells.length > 0) cells.pop();
+  return { cells, pipes };
+}
+
+/** `| :--- | :---: | ---: |` or `--- | ---`: the row that turns the line above it into a table header. */
+function tableAlignRow(line: string): TableAlign[] | null {
+  const trimmed = line.trim();
+  if (!/^[|:\-\s]+$/.test(trimmed)) return null;
+  const { cells, pipes } = splitTableRow(trimmed);
+  if (pipes === 0 || cells.length === 0) return null;
+  const align: TableAlign[] = [];
+  for (const cell of cells) {
+    if (!/^:?-+:?$/.test(cell)) return null;
+    const left = cell.startsWith(":");
+    const right = cell.endsWith(":");
+    align.push(left && right ? "center" : right ? "right" : left ? "left" : null);
+  }
+  return align;
+}
+
+// A line that opens another block always ends a table, even if it happens to contain a pipe.
+const TABLE_BREAK = /^(?:#{1,6}\s|>|[-*+]\s|\d+[.)]\s|(?:---+|\*\*\*+|___+)$)/;
+
+/**
+ * Reads a GFM table whose header sits at `lines[start]`. Returns the block and the index of the first
+ * line after it, or null when the next line is not a matching alignment row. Body rows run until a
+ * blank line, another block opener, or a line with no cell delimiter, so prose directly under a
+ * table (no blank line) stays a paragraph.
+ */
+function readTable(lines: string[], start: number): { block: Block; next: number } | null {
+  if (start + 1 >= lines.length) return null;
+  const head = splitTableRow(lines[start]!);
+  if (head.pipes === 0 || head.cells.length === 0) return null;
+  const align = tableAlignRow(lines[start + 1]!);
+  if (!align || align.length !== head.cells.length) return null;
+  const width = head.cells.length;
+  const rows: string[][] = [];
+  let i = start + 2;
+  for (; i < lines.length; i++) {
+    const trimmed = lines[i]!.trim();
+    if (!trimmed || (!trimmed.startsWith("|") && TABLE_BREAK.test(trimmed))) break;
+    const row = splitTableRow(trimmed);
+    if (row.pipes === 0) break;
+    const cells = row.cells.slice(0, width);
+    while (cells.length < width) cells.push("");
+    rows.push(cells);
+  }
+  return { block: { kind: "table", headers: head.cells, align, rows }, next: i };
+}
 
 function parseTextSegment(seg: string, out: Block[]): void {
   const lines = seg.split("\n");
@@ -46,11 +151,27 @@ function parseTextSegment(seg: string, out: Block[]): void {
     flushList();
   };
 
-  for (const rawLine of lines) {
+  const takeTable = (at: number): number | null => {
+    const table = readTable(lines, at);
+    if (!table) return null;
+    flushAll();
+    out.push(table.block);
+    return table.next - 1;
+  };
+
+  for (let li = 0; li < lines.length; li++) {
+    const rawLine = lines[li]!;
     const trimmed = rawLine.trim();
     if (!trimmed) {
       flushAll();
       continue;
+    }
+    if (trimmed.startsWith("|")) {
+      const end = takeTable(li);
+      if (end !== null) {
+        li = end;
+        continue;
+      }
     }
     const hMatch = /^#{1,6}\s+(.+?)\s*#*$/.exec(trimmed);
     if (hMatch) {
@@ -93,6 +214,14 @@ function parseTextSegment(seg: string, out: Block[]): void {
       listItems[listItems.length - 1] = `${listItems[listItems.length - 1]}\n${trimmed}`;
       continue;
     }
+    // Header row written without a leading pipe (`a | b` over `--- | ---`)
+    if (trimmed.includes("|")) {
+      const end = takeTable(li);
+      if (end !== null) {
+        li = end;
+        continue;
+      }
+    }
     flushQ();
     flushList();
     pBuf.push(trimmed);
@@ -124,8 +253,6 @@ export function blocks(text: string): Block[] {
   return out;
 }
 
-const INLINE_CODE_PAT = "`[^`\\n]+`";
-const INLINE_MATH_PAT = String.raw`(?<!\\)\$(?=[^\s$])(?:\\\$|[^$\n])*?(?:\\\$|[^\s$\\])\$(?!\d)`;
 const BOLD_PAT = String.raw`\*\*(?:${INLINE_MATH_PAT}|${INLINE_CODE_PAT}|[^*\n])+?\*\*`;
 const EMPH_STAR_PAT = String.raw`(?<![\w*])\*(?:${INLINE_MATH_PAT}|${INLINE_CODE_PAT}|[^*\s\n])(?:${INLINE_MATH_PAT}|${INLINE_CODE_PAT}|[^*\n])*?\*(?![\w*])`;
 const EMPH_UNDER_PAT = String.raw`(?<![\w_])_(?:${INLINE_MATH_PAT}|${INLINE_CODE_PAT}|[^_\s\n])(?:${INLINE_MATH_PAT}|${INLINE_CODE_PAT}|[^_\n])*?_(?![\w_])`;
@@ -324,10 +451,100 @@ function MathBlock(props: { tex: string }) {
   );
 }
 
+const LABEL_CELL_MAX = 28;
+
+function TableBlock(props: { headers: string[]; align: TableAlign[]; rows: string[][] }) {
+  let scrollEl: HTMLDivElement | undefined;
+  let tableEl: HTMLTableElement | undefined;
+  const [overflowLeft, setOverflowLeft] = createSignal(false);
+  const [overflowRight, setOverflowRight] = createSignal(false);
+
+  const syncOverflow = () => {
+    if (!scrollEl) return;
+    const maxScroll = scrollEl.scrollWidth - scrollEl.clientWidth;
+    if (maxScroll <= 2) {
+      setOverflowLeft(false);
+      setOverflowRight(false);
+      return;
+    }
+    setOverflowLeft(scrollEl.scrollLeft > 2);
+    setOverflowRight(scrollEl.scrollLeft < maxScroll - 2);
+  };
+
+  onSettled(() => {
+    syncOverflow();
+    let cancelled = false;
+    if (typeof document !== "undefined" && document.fonts?.ready) {
+      void document.fonts.ready.then(() => {
+        if (!cancelled) syncOverflow();
+      });
+    }
+    if (!scrollEl || typeof ResizeObserver === "undefined") {
+      return () => {
+        cancelled = true;
+      };
+    }
+    // The scroller tracks the column width, the table tracks its own content (late KaTeX fonts).
+    const ro = new ResizeObserver(syncOverflow);
+    ro.observe(scrollEl);
+    if (tableEl) ro.observe(tableEl);
+    return () => {
+      cancelled = true;
+      ro.disconnect();
+    };
+  });
+
+  const scrollable = () => overflowLeft() || overflowRight();
+  const hasHead = () => props.headers.some((h) => h !== "");
+  // A first column of short row labels ("Shape of $M$", "Values") is kept on one line.
+  const labelCol = () =>
+    props.headers.length > 1 && props.rows.length > 0 && props.rows.every((r) => (r[0] ?? "").length <= LABEL_CELL_MAX);
+
+  return (
+    <div
+      class={{ "v2-msg-table": true, "has-label-col": labelCol() }}
+      data-overflow-left={overflowLeft() ? "true" : undefined}
+      data-overflow-right={overflowRight() ? "true" : undefined}
+    >
+      <div
+        ref={scrollEl}
+        class="v2-msg-table-scroll"
+        tabindex={scrollable() ? 0 : undefined}
+        onScroll={syncOverflow}
+      >
+        <table ref={tableEl} style={{ "--v2-table-cols": String(props.headers.length) }}>
+          <Show when={hasHead()}>
+            <thead>
+              <tr>
+                {props.headers.map((h, c) => (
+                  <th scope="col" data-align={props.align[c] ?? undefined}>
+                    {inline(h)}
+                  </th>
+                ))}
+              </tr>
+            </thead>
+          </Show>
+          <tbody>
+            {props.rows.map((row) => (
+              <tr>
+                {row.map((cell, c) => (
+                  <td data-align={props.align[c] ?? undefined}>{inline(cell)}</td>
+                ))}
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  );
+}
+
 function renderBlock(b: Block): JSX.Element {
   switch (b.kind) {
     case "code":
       return <CodeBlock text={b.text} />;
+    case "table":
+      return <TableBlock headers={b.headers} align={b.align} rows={b.rows} />;
     case "math":
       return <MathBlock tex={b.tex} />;
     case "h":

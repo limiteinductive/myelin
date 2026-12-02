@@ -1555,6 +1555,130 @@ body,
   margin: 6px 0;
 }
 
+/* GFM tables in coach prose: ruled, not boxed. Flush with the text column, one firm rule under a
+   quiet header, soft hairlines between rows, and scroll-aware edge fades when columns outgrow the stage. */
+.v2-msg-table {
+  position: relative;
+  margin: 4px 0;
+  min-width: 0;
+  max-width: 100%;
+  border-radius: 6px;
+}
+.v2-msg-table:first-child {
+  margin-top: 0;
+}
+.v2-msg-table:last-child {
+  margin-bottom: 0;
+}
+.v2-msg-table:has(> .v2-msg-table-scroll:focus-visible) {
+  outline: 1px solid var(--v2-border-strong);
+  outline-offset: 4px;
+}
+.v2-msg-table-scroll {
+  --ml: 0px;
+  --mr: 0px;
+  overflow-x: auto;
+  overflow-y: hidden;
+  -webkit-overflow-scrolling: touch;
+  scrollbar-width: thin;
+  scrollbar-color: transparent transparent;
+  transition: scrollbar-color 180ms ease;
+  -webkit-mask-image: linear-gradient(to right, transparent, #000 var(--ml), #000 calc(100% - var(--mr)), transparent);
+  mask-image: linear-gradient(to right, transparent, #000 var(--ml), #000 calc(100% - var(--mr)), transparent);
+}
+.v2-msg-table-scroll:focus {
+  outline: none;
+}
+.v2-msg-table[data-overflow-left="true"] > .v2-msg-table-scroll {
+  --ml: 28px;
+}
+.v2-msg-table[data-overflow-right="true"] > .v2-msg-table-scroll {
+  --mr: 28px;
+}
+.v2-msg-table:hover > .v2-msg-table-scroll,
+.v2-msg-table:focus-within > .v2-msg-table-scroll {
+  scrollbar-color: color-mix(in srgb, var(--v2-fg) 18%, transparent) transparent;
+}
+/* A table is as wide as its content asks for: a few short columns stay compact so figures sit near
+   their labels, fuller ones grow to the stage and wrap, and one whose columns would drop under a
+   readable width scrolls sideways instead of crushing its cells. */
+.v2-msg-table table {
+  width: auto;
+  min-width: calc(var(--v2-table-cols, 2) * 6rem);
+  border-collapse: collapse;
+  border-spacing: 0;
+  font: var(--v2-type-body-sm);
+  font-variant-numeric: tabular-nums;
+  color: var(--v2-ink-2);
+  text-align: left;
+  text-wrap: pretty;
+}
+.v2-msg-table :is(th, td) {
+  padding: 9px 14px;
+  text-align: left;
+  vertical-align: baseline;
+  border-bottom: 1px solid var(--v2-hairline-soft);
+  overflow-wrap: break-word;
+}
+.v2-msg-table :is(th, td):first-child {
+  padding-left: 0;
+}
+.v2-msg-table :is(th, td):last-child {
+  padding-right: 0;
+}
+.v2-msg-table th {
+  padding-top: 2px;
+  padding-bottom: 8px;
+  font: var(--v2-type-label);
+  line-height: 18px;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: var(--v2-track-meta);
+  color: var(--v2-ink-3);
+  vertical-align: bottom;
+  border-bottom-color: var(--v2-border-strong);
+}
+.v2-msg-table td:first-child {
+  color: var(--v2-ink-1);
+}
+.v2-msg-table :is(th, td)[data-align="center"] {
+  text-align: center;
+}
+.v2-msg-table :is(th, td)[data-align="right"] {
+  text-align: right;
+}
+.v2-msg-table strong {
+  font-weight: 600;
+  color: var(--v2-ink-1);
+}
+/* Short row labels keep to one line, so the squeeze of a full table falls on its prose columns. */
+.v2-msg-table.has-label-col td:first-child {
+  white-space: nowrap;
+}
+/* A formula in a cell never breaks mid-expression; the table scrolls before the math wraps. */
+.v2-msg-table :is(th, td) .myl-math:not(.app-math-display) {
+  white-space: nowrap;
+}
+/* Header math reads as part of the label, not louder than it. */
+.v2-msg-table th .katex,
+[data-theme="dark"] .v2-msg-table th .katex {
+  color: inherit;
+}
+.v2-msg-table .app-math-display .katex-display {
+  min-width: 0;
+}
+@media (max-width: 600px) {
+  .v2-msg-table :is(th, td) {
+    padding-left: 10px;
+    padding-right: 10px;
+  }
+  .v2-msg-table :is(th, td):first-child {
+    padding-left: 0;
+  }
+  .v2-msg-table :is(th, td):last-child {
+    padding-right: 0;
+  }
+}
+
 /* Click-to-collapse headings inside settled coach replies (open by default) */
 .v2-msg-sec {
   display: flex;
@@ -4666,15 +4790,19 @@ body,
   color: var(--v2-ink-1);
 }
 
-/* Exploration / Briefing only: units added to practice from this thread */
-.rp-added-sec {
-  padding-top: 24px;
-}
+/* Exploration / Briefing only: units added to practice from this thread.
+   Same row grammar as the Horizon above: a 24px head (label on the indent, count on the figure
+   axis), then one row per unit with its mark in the gutter and its text on the indent. A unit
+   rests at two lines so three to five of them stay a list, not a wall; its row is an inset hover
+   surface like the Overview link, and opening it gives the full text and the one action, Remove.
+   Rows are padded 8px, so texts sit 16px apart, 12px under the head, and the list hands its last
+   8px back to the section's own 24px. */
 .rp-added-head {
   display: flex;
-  align-items: baseline;
+  align-items: center;
   justify-content: space-between;
   gap: 12px;
+  min-height: 24px;
   padding-left: var(--rp-indent);
 }
 .rp-added-label {
@@ -4691,72 +4819,143 @@ body,
 }
 .rp-added-list {
   list-style: none;
-  margin: 14px 0 0;
+  margin: 0 0 -8px;
   padding: 0;
+}
+.rp-added-row {
+  appearance: none;
+  box-sizing: border-box;
+  width: calc(100% + 2 * var(--rp-inset));
+  margin: 0 calc(-1 * var(--rp-inset));
+  padding: 8px var(--rp-inset);
+  border: 0;
+  border-radius: var(--rp-surface-radius);
+  background: transparent;
   display: flex;
-  flex-direction: column;
-  gap: 14px;
+  align-items: flex-start;
+  gap: calc(var(--rp-indent) - var(--rp-mark));
+  font: var(--v2-type-label);
+  font-weight: 400;
+  line-height: 20px;
+  color: var(--v2-ink-2);
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 140ms ease, color 140ms ease;
 }
-.rp-added-item {
-  position: relative;
-  padding-left: var(--rp-indent);
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
+.rp-added-row:hover {
+  background: var(--v2-quiet-fill);
 }
-.rp-added-item::before {
-  content: "";
-  position: absolute;
-  left: 1px;
-  top: 7px;
-  width: 5px;
-  height: 5px;
-  border-radius: 50%;
-  background: color-mix(in srgb, var(--v2-ink-2) 55%, transparent);
+.rp-added-row:focus {
+  outline: none;
 }
-.rp-added-item.is-removed::before {
-  background: var(--v2-hairline);
+.rp-added-row:focus-visible {
+  outline: 1px solid var(--v2-border-strong);
+  outline-offset: 1px;
+}
+/* The 12px chevron is centred on the first 20px line. */
+.rp-added-chev {
+  flex: none;
+  margin-top: 4px;
+  color: var(--v2-ink-3);
+  opacity: 0.6;
+  transition: transform 180ms var(--rp-ease), opacity 120ms ease, color 120ms ease;
+}
+.rp-added-row:hover .rp-added-chev,
+.rp-added-item.is-open .rp-added-chev {
+  opacity: 1;
+}
+.rp-added-row:hover .rp-added-chev {
+  color: var(--v2-ink-1);
+}
+.rp-added-item.is-open .rp-added-chev {
+  transform: rotate(90deg);
 }
 .rp-added-text {
-  font: 400 13px/19px var(--v2-font-sans);
-  color: var(--v2-ink-2);
+  flex: 1;
+  min-width: 0;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  line-clamp: 2;
+  overflow: hidden;
   overflow-wrap: anywhere;
+}
+.rp-added-item.is-open .rp-added-row {
+  color: var(--v2-ink-1);
+}
+.rp-added-item.is-open .rp-added-text {
+  display: block;
+  -webkit-line-clamp: unset;
+  line-clamp: unset;
+  overflow: visible;
   text-wrap: pretty;
 }
-.rp-added-item.is-removed .rp-added-text {
+/* Math sits in the sentence: the text's own ink, a touch over its size, free to break at a relation. */
+.rp-added-text .katex,
+[data-theme="dark"] .rp-added-text .katex {
+  font-size: 1.04em;
+  color: inherit;
+}
+.rp-added-text .myl-math:not(.app-math-display) {
+  white-space: normal;
+}
+.rp-added-text strong {
+  font-weight: 500;
+}
+.rp-added-item.is-removed .rp-added-row,
+.rp-added-item.is-removed.is-open .rp-added-row {
   color: var(--v2-ink-3);
+}
+.rp-added-item.is-removed .rp-added-text {
   text-decoration: line-through;
+  text-decoration-color: var(--v2-hairline);
+}
+.rp-added-item.is-removed .rp-added-chev {
+  opacity: 0.4;
+}
+/* The action line: 16px text in a 24px row, pulled up 4px so it reads 8px under the unit. */
+.rp-added-foot {
+  display: flex;
+  align-items: center;
+  min-height: 24px;
+  margin-top: -4px;
+  padding-left: var(--rp-indent);
 }
 .rp-added-remove,
 .rp-added-removed {
-  align-self: flex-start;
   font: var(--v2-type-meta);
+  font-weight: 400;
   letter-spacing: var(--v2-track-meta);
   color: var(--v2-ink-3);
 }
 .rp-added-remove {
   appearance: none;
+  margin: 0 -6px;
+  padding: 4px 6px;
   border: 0;
+  border-radius: 6px;
   background: transparent;
-  padding: 0;
   cursor: pointer;
-  opacity: 0.65;
-  transition: opacity 120ms ease, color 120ms ease;
-}
-.rp-added-item:hover .rp-added-remove,
-.rp-added-remove:focus-visible {
-  opacity: 1;
+  transition: color 120ms ease, background-color 120ms ease;
 }
 .rp-added-remove:hover:not(:disabled) {
   color: var(--v2-ink-1);
+  background: var(--v2-quiet-fill);
+}
+.rp-added-remove:focus {
+  outline: none;
+}
+.rp-added-remove:focus-visible {
+  outline: 1px solid var(--v2-border-strong);
 }
 .rp-added-remove:disabled {
   cursor: default;
-  opacity: 0.45;
+  opacity: 0.6;
 }
 @media (prefers-reduced-motion: reduce) {
   .rp-horizon,
   .rp-hz-chev,
+  .rp-added-chev,
   .rp-hz-seg,
   .rp-hz-row {
     transition: none;
@@ -5147,25 +5346,50 @@ body,
   outline-offset: -2px;
 }
 
-/* Settled footer: the explanation takes the full width; "Ask why" sits under it on the same left axis. */
+/* Settled footer. The choices above already show right and wrong, so the explanation stays in
+   reading ink: one tinted rule down its left edge and a one-word lead carry the verdict, and the
+   prose and its math share the same calm colour. The text starts on the choices' mark column
+   (2px rule + 9px), and "Ask why" sits under it on the same axis. */
 .v2-exp-check-why {
-  margin-top: 10px;
+  --why-tint: var(--v2-ink-3);
+  --why-rule: var(--v2-border-strong);
+  margin-top: 16px;
+  padding: 1px 0 1px 9px;
+  border-left: 2px solid var(--why-rule);
   display: flex;
   flex-direction: column;
   align-items: flex-start;
-  gap: 8px;
   font: var(--v2-type-body-sm);
   color: var(--v2-ink-2);
 }
 .v2-exp-check-why.is-right {
-  color: var(--v2-success);
+  --why-tint: color-mix(in srgb, var(--v2-success) 82%, var(--v2-ink-1));
+  --why-rule: color-mix(in srgb, var(--v2-success) 55%, transparent);
+}
+.v2-exp-check-why.is-wrong {
+  --why-tint: color-mix(in srgb, var(--v2-danger) 82%, var(--v2-ink-1));
+  --why-rule: color-mix(in srgb, var(--v2-danger) 55%, transparent);
+}
+.v2-exp-check-why-lead {
+  font: var(--v2-type-meta);
+  letter-spacing: var(--v2-track-meta);
+  color: var(--why-tint);
+  user-select: none;
+  -webkit-user-select: none;
 }
 .v2-exp-check-why-text {
-  margin: 0;
+  margin: 4px 0 0;
   min-width: 0;
-  max-width: 100%;
+  max-width: min(100%, var(--v2-measure));
   text-wrap: pretty;
   overflow-wrap: anywhere;
+}
+.v2-exp-check-why-text strong {
+  font-weight: 600;
+  color: var(--v2-ink-1);
+}
+.v2-exp-check-why .v2-exp-check-ask {
+  margin-top: 12px;
 }
 .v2-exp-check-ask {
   appearance: none;
