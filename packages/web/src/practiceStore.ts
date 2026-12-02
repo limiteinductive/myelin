@@ -67,6 +67,10 @@ export interface Beat {
   turnId?: string;
   /** Optimistic-concurrency attempt revision captured before sending this turn. */
   expectedRevision?: number;
+  /** Preserves reveal/show-answer intent across retries so retry never turns a reveal into a graded check. */
+  showPivot?: boolean;
+  /** True when the turn failed due to a reload or transient transport drop (eligible for auto-resume). */
+  interrupted?: boolean;
   /** Transient tool-activity status shown while pending (e.g. "Searching past notes…"). */
   statusLabel?: string;
   failed?: boolean;
@@ -251,11 +255,12 @@ function cleanBeats(beats: Beat[], dropSketches: boolean): Beat[] {
   // Never drop an in-flight user message on refresh/unload: persist pending turns as retryable failed beats.
   const persisted = beats.map((b): Beat => {
     if (b.pending) {
-      const { pending: _p, pendingId: _id, ...rest } = b;
+      const { pending: _p, pendingId: _id, statusLabel: _sl, ...rest } = b;
       return {
         ...rest,
         coach: b.coach.trim() ? b.coach : "Interrupted before response finished — retry?",
         failed: true,
+        interrupted: true,
       };
     }
     if (b.pendingId) {
@@ -531,7 +536,6 @@ export interface PracticeStore {
   removeFrontierById(id: string): Promise<void>;
   archiveExplorationById(id: string): Promise<void>;
   unarchiveExplorationById(id: string): Promise<void>;
-  crystallizeExplorationById(id: string, opts?: { throwOnError?: boolean }): Promise<AddedUnit[]>;
 
   markUnitCompleted(unitId: string, extraCreditedIds?: string[]): void;
   syncDueOverride(unitId: string, delayMs: number): void;
@@ -608,6 +612,7 @@ export function createPracticeStore(userId: string, opts: { autoLoad?: boolean }
   let disposed = false;
   let queueSeq = 0;
   let queueAbort: AbortController | null = null;
+  let pendingSelectInitial = false;
   let frontierSeq = 0;
   let frontierAbort: AbortController | null = null;
   let explorationSeq = 0;
@@ -615,6 +620,7 @@ export function createPracticeStore(userId: string, opts: { autoLoad?: boolean }
   let warmTimer: ReturnType<typeof setTimeout> | null = null;
   let warmRetries = 0;
   let celebrateTimer: ReturnType<typeof setTimeout> | null = null;
+  let wakeTimer: ReturnType<typeof setTimeout> | null = null;
 
   // Derived views (memoized once per change).
   // Frozen Committed Sitting: locks up to SITTING_LIMIT due cards in sittingIds (fixed tick positions)
@@ -823,7 +829,7 @@ export function createPracticeStore(userId: string, opts: { autoLoad?: boolean }
 
   const crystallizingIds = new Set<string>();
 
-  const crystallizeExplorationById = async (id: string, opts?: { throwOnError?: boolean }): Promise<AddedUnit[]> => {
+  const crystallizeExplorationById = async (id: string): Promise<AddedUnit[]> => {
     if (!id || crystallizingIds.has(id)) return [];
     crystallizingIds.add(id);
     try {
@@ -842,8 +848,7 @@ export function createPracticeStore(userId: string, opts: { autoLoad?: boolean }
         void refreshQueue({ preserveOrder: true });
       }
       return res.added_units;
-    } catch (err) {
-      if (opts?.throwOnError) throw err;
+    } catch {
       return [];
     } finally {
       crystallizingIds.delete(id);
@@ -1176,82 +1181,86 @@ export function createPracticeStore(userId: string, opts: { autoLoad?: boolean }
     }
   };
 
+  const applySittingCompletion = (s: PracticeState, unitId: string, extraCreditedIds?: string[]) => {
+    s.justCompletedId = unitId;
+    if (s.manualPracticeUnitId === unitId) s.manualPracticeUnitId = null;
+    const verdict = s.sessions[unitId]?.passedVerdict ?? null;
+    const grade = verdict?.grade ?? "good";
+    const nextIn = verdict?.next_in_ms ?? null;
+    const mcqOutcome = verdict?.mcq_result?.outcome ?? null;
+    const isMcq = Boolean(mcqOutcome || s.sessions[unitId]?.rep?.modality === "mcq");
+    const byId = new Map(s.queue.map((u) => [u.unit_id, u]));
+    const inSitting = s.sittingIds.includes(unitId);
+    const wasRetry = Boolean(s.sittingRetryIds[unitId]);
+    const order = s.sittingOrder.length > 0 ? s.sittingOrder : s.sittingIds;
+    const otherRemaining = order.filter((id) => {
+      if (id === unitId || s.sittingCompletedIds[id]) return false;
+      const q = byId.get(id);
+      return Boolean(q && (q.due || s.sittingRetryIds[id]));
+    }).length;
+
+    if (inSitting) {
+      s.sittingPracticedIds[unitId] = true;
+      delete s.sittingRescheduledIds[unitId];
+      if (!isMcq) {
+        s.sittingDirectCompletions += 1;
+      }
+    }
+
+    // Two-stage relearning: on a miss/reveal with >=2 other sitting cards left, queue AT MOST 1
+    // cold retry at the tail of sittingOrder while keeping the unit's fixed tick slot in sittingIds.
+    // For MCQ miss/reveal, also require 2 intervening direct completions before presenting the tail retry.
+    if (grade === "again" && inSitting && !s.sittingRetriedIds[unitId] && otherRemaining >= 2) {
+      s.sittingRetriedIds[unitId] = true;
+      s.sittingRetryIds[unitId] = true;
+      if (isMcq) {
+        s.sittingRetryMinCompletions[unitId] = s.sittingDirectCompletions + 2;
+      }
+      delete s.sittingCompletedIds[unitId];
+      s.sittingOutcomes[unitId] = "retry";
+      s.sittingOrder = [...order.filter((id) => id !== unitId), unitId];
+    } else {
+      delete s.sittingRetryIds[unitId];
+      delete s.sittingRetryMinCompletions[unitId];
+      s.sittingCompletedIds[unitId] = true;
+      if (inSitting) {
+        const isAssistedMcq = mcqOutcome === "assisted_correct";
+        s.sittingOutcomes[unitId] = grade === "again" || isAssistedMcq ? "missed" : "pass";
+        if (wasRetry && grade !== "again" && !isMcq && !s.sittingReconstructed.some((r) => r.unitId === unitId)) {
+          const label = byId.get(unitId)?.text || s.sessions[unitId]?.rep?.text || unitId;
+          s.sittingReconstructed.push({ unitId, label });
+        }
+      }
+    }
+
+    const item = s.queue.find((u) => u.unit_id === unitId);
+    if (item && (nextIn === null || nextIn > 0)) {
+      item.due = false;
+      if (nextIn !== null) item.next_in_ms = nextIn;
+    }
+    if (extraCreditedIds && extraCreditedIds.length > 0) {
+      for (const cid of extraCreditedIds) {
+        if (!cid || cid === unitId) continue;
+        const extra = s.queue.find((u) => u.unit_id === cid);
+        if (extra) extra.due = false;
+        // Only mark committed sitting slots that were actually rescheduled indirectly (never inflate count).
+        if (s.sittingIds.includes(cid) && !s.sittingCompletedIds[cid] && !s.sittingPracticedIds[cid]) {
+          delete s.sittingRetryIds[cid];
+          delete s.sittingRetryMinCompletions[cid];
+          s.sittingCompletedIds[cid] = true;
+          s.sittingOutcomes[cid] = "rescheduled";
+          s.sittingRescheduledIds[cid] = true;
+        }
+      }
+    }
+    pruneUnseparatedRetries(s);
+  };
+
   const markUnitCompleted = (unitId: string, extraCreditedIds?: string[]) => {
     if (celebrateTimer) clearTimeout(celebrateTimer);
     setState((s) => {
-      s.justCompletedId = unitId;
       s.celebratingId = unitId;
-      if (s.manualPracticeUnitId === unitId) s.manualPracticeUnitId = null;
-      const verdict = s.sessions[unitId]?.passedVerdict ?? null;
-      const grade = verdict?.grade ?? "good";
-      const nextIn = verdict?.next_in_ms ?? null;
-      const mcqOutcome = verdict?.mcq_result?.outcome ?? null;
-      const isMcq = Boolean(mcqOutcome || s.sessions[unitId]?.rep?.modality === "mcq");
-      const byId = new Map(s.queue.map((u) => [u.unit_id, u]));
-      const inSitting = s.sittingIds.includes(unitId);
-      const wasRetry = Boolean(s.sittingRetryIds[unitId]);
-      const order = s.sittingOrder.length > 0 ? s.sittingOrder : s.sittingIds;
-      const otherRemaining = order.filter((id) => {
-        if (id === unitId || s.sittingCompletedIds[id]) return false;
-        const q = byId.get(id);
-        return Boolean(q && (q.due || s.sittingRetryIds[id]));
-      }).length;
-
-      if (inSitting) {
-        s.sittingPracticedIds[unitId] = true;
-        delete s.sittingRescheduledIds[unitId];
-        if (!isMcq) {
-          s.sittingDirectCompletions += 1;
-        }
-      }
-
-      // Two-stage relearning: on a miss/reveal with >=2 other sitting cards left, queue AT MOST 1
-      // cold retry at the tail of sittingOrder while keeping the unit's fixed tick slot in sittingIds.
-      // For MCQ miss/reveal, also require 2 intervening direct completions before presenting the tail retry.
-      if (grade === "again" && inSitting && !s.sittingRetriedIds[unitId] && otherRemaining >= 2) {
-        s.sittingRetriedIds[unitId] = true;
-        s.sittingRetryIds[unitId] = true;
-        if (isMcq) {
-          s.sittingRetryMinCompletions[unitId] = s.sittingDirectCompletions + 2;
-        }
-        delete s.sittingCompletedIds[unitId];
-        s.sittingOutcomes[unitId] = "retry";
-        s.sittingOrder = [...order.filter((id) => id !== unitId), unitId];
-      } else {
-        delete s.sittingRetryIds[unitId];
-        delete s.sittingRetryMinCompletions[unitId];
-        s.sittingCompletedIds[unitId] = true;
-        if (inSitting) {
-          const isAssistedMcq = mcqOutcome === "assisted_correct";
-          s.sittingOutcomes[unitId] = grade === "again" || isAssistedMcq ? "missed" : "pass";
-          if (wasRetry && grade !== "again" && !isMcq && !s.sittingReconstructed.some((r) => r.unitId === unitId)) {
-            const label = byId.get(unitId)?.text || s.sessions[unitId]?.rep?.text || unitId;
-            s.sittingReconstructed.push({ unitId, label });
-          }
-        }
-      }
-
-      const item = s.queue.find((u) => u.unit_id === unitId);
-      if (item && (nextIn === null || nextIn > 0)) {
-        item.due = false;
-        if (nextIn !== null) item.next_in_ms = nextIn;
-      }
-      if (extraCreditedIds && extraCreditedIds.length > 0) {
-        for (const cid of extraCreditedIds) {
-          if (!cid || cid === unitId) continue;
-          const extra = s.queue.find((u) => u.unit_id === cid);
-          if (extra) extra.due = false;
-          // Only mark committed sitting slots that were actually rescheduled indirectly (never inflate count).
-          if (s.sittingIds.includes(cid) && !s.sittingCompletedIds[cid] && !s.sittingPracticedIds[cid]) {
-            delete s.sittingRetryIds[cid];
-            delete s.sittingRetryMinCompletions[cid];
-            s.sittingCompletedIds[cid] = true;
-            s.sittingOutcomes[cid] = "rescheduled";
-            s.sittingRescheduledIds[cid] = true;
-          }
-        }
-      }
-      pruneUnseparatedRetries(s);
+      applySittingCompletion(s, unitId, extraCreditedIds);
     });
     markDirty();
     celebrateTimer = setTimeout(() => {
@@ -1499,6 +1508,7 @@ export function createPracticeStore(userId: string, opts: { autoLoad?: boolean }
   };
 
   const refreshQueue = async (opts: { selectInitial?: boolean; preserveOrder?: boolean } = {}) => {
+    if (opts.selectInitial) pendingSelectInitial = true;
     queueAbort?.abort();
     const ctrl = new AbortController();
     queueAbort = ctrl;
@@ -1508,6 +1518,8 @@ export function createPracticeStore(userId: string, opts: { autoLoad?: boolean }
       const committedIds = snapshot(state).sittingIds;
       const res = await fetchDrillQueue(ctrl.signal, committedIds);
       if (disposed || seq !== queueSeq || ctrl.signal.aborted) return;
+      const shouldSelectInitial = Boolean(opts.selectInitial) || pendingSelectInitial;
+      pendingSelectInitial = false;
 
       const curSnap = snapshot(state);
       const hasCompleteIds = Array.isArray(res.active_ids) || res.total_units <= res.items.length;
@@ -1657,11 +1669,19 @@ export function createPracticeStore(userId: string, opts: { autoLoad?: boolean }
             const localSess = s.sessions[a.unit_id];
             if (localSess && localSess.attemptId === a.attempt_id && !localSess.beats.some((b) => b.pending)) {
               const settledLocalCount = localSess.beats.filter((b) => !b.pending && !b.failed).length;
+              const settledServerCount = a.turns.filter((t) => !t.failed).length;
               const serverRev = typeof a.revision === "number" ? a.revision : 0;
-              const serverHasMore = a.turns.length > settledLocalCount;
-              const serverNewer = serverRev > (localSess.revision ?? 0) && a.turns.length >= settledLocalCount;
+              const serverHasMore = settledServerCount > settledLocalCount;
+              const serverNewer = serverRev > (localSess.revision ?? 0) && settledServerCount >= settledLocalCount;
               if (serverHasMore || serverNewer) {
-                localSess.beats = a.turns.map((t) => ({
+                // Keep any trailing local retryable beat (unsent / failed with turnId) that wasn't committed on the server.
+                const trailingFailed: Beat[] = [];
+                for (let k = localSess.beats.length - 1; k >= 0; k--) {
+                  const lb = localSess.beats[k]!;
+                  if (!lb.failed) break;
+                  if (lb.turnId) trailingFailed.unshift(lb);
+                }
+                const serverBeats: Beat[] = a.turns.map((t) => ({
                   user: t.user,
                   ...(t.kind ? { kind: t.kind } : {}),
                   coach: t.coach,
@@ -1669,6 +1689,9 @@ export function createPracticeStore(userId: string, opts: { autoLoad?: boolean }
                   ...(t.annotations && t.annotations.length > 0 ? { annotations: t.annotations } : {}),
                   ...(t.added && t.added.length > 0 ? { added: t.added } : {}),
                 }));
+                const newServerTailUsers = new Set(a.turns.slice(settledLocalCount).map((t) => t.user));
+                const keptTrailing = trailingFailed.filter((lb) => !newServerTailUsers.has(lb.user));
+                localSess.beats = [...serverBeats, ...keptTrailing];
                 if (typeof a.revision === "number") localSess.revision = a.revision;
                 if (typeof a.active_ms === "number" && a.active_ms > (localSess.activeMs ?? 0)) localSess.activeMs = a.active_ms;
                 clearedStale = true;
@@ -1689,7 +1712,8 @@ export function createPracticeStore(userId: string, opts: { autoLoad?: boolean }
               fix && fix.changes.length > 0
                 ? `${t.coach}\n\n**Applied:** ${fix.changes.join(" · ")}`
                 : t.coach;
-            const prevLocal = typeof idx === "number" ? localSess?.postBeats[idx] : undefined;
+            const candidateLocal = typeof idx === "number" ? localSess?.postBeats[idx] : undefined;
+            const prevLocal = candidateLocal && candidateLocal.user === t.user ? candidateLocal : undefined;
             return {
               user: t.user,
               coach: coachText,
@@ -1749,6 +1773,7 @@ export function createPracticeStore(userId: string, opts: { autoLoad?: boolean }
                   }));
                 }
                 localSess.passedVerdict = ra.result;
+                applySittingCompletion(s, ra.unit_id, ra.result.credited_unit_ids);
               }
               clearedStale = true;
             }
@@ -1811,7 +1836,7 @@ export function createPracticeStore(userId: string, opts: { autoLoad?: boolean }
         }
 
         // Initial landing selection on boot:
-        if (opts.selectInitial) {
+        if (shouldSelectInitial) {
           const st = s.stage;
           const activeOrder = s.sittingOrder.length > 0 ? s.sittingOrder : s.sittingIds;
           const firstSittingDue = activeOrder
@@ -1960,9 +1985,16 @@ export function createPracticeStore(userId: string, opts: { autoLoad?: boolean }
                   stageChanged = true;
                 }
               } else {
-                const { failed: _dropFailed, pending: _dropPending, pendingId: _dropPid, ...keepLocal } = localBeat ?? {};
+                // Only preserve client-side check selections/citations when the turn still belongs to the same user message
+                // (never leak checkResults across index shifts when the 60-turn server window rolls forward).
+                const sameUser = Boolean(localBeat && localBeat.user === srvTurn.user);
                 const nextBeat: Beat = {
-                  ...keepLocal,
+                  ...(sameUser && localBeat?.citations ? { citations: localBeat.citations } : {}),
+                  ...(sameUser && localBeat?.sketch ? { sketch: localBeat.sketch } : {}),
+                  ...(sameUser && localBeat?.checkResult
+                    ? { checkResult: localBeat.checkResult, checkResultSent: localBeat.checkResultSent }
+                    : {}),
+                  ...(sameUser && localBeat?.checkResults ? { checkResults: localBeat.checkResults } : {}),
                   user: srvTurn.user,
                   coach: srvTurn.coach,
                   ...(srvTurn.question ? { question: srvTurn.question } : {}),
@@ -2068,8 +2100,14 @@ export function createPracticeStore(userId: string, opts: { autoLoad?: boolean }
 
     const onWake = () => {
       if (typeof document !== "undefined" && document.visibilityState !== "visible") return;
-      void refreshQueue({ preserveOrder: true });
-      void refreshExplorations();
+      if (wakeTimer) clearTimeout(wakeTimer);
+      wakeTimer = setTimeout(() => {
+        wakeTimer = null;
+        if (disposed) return;
+        if (typeof document !== "undefined" && document.visibilityState !== "visible") return;
+        void refreshQueue({ preserveOrder: true });
+        void refreshExplorations();
+      }, 250);
     };
     const onPageShow = (e: PageTransitionEvent) => {
       if (e.persisted) onWake();
@@ -2092,6 +2130,7 @@ export function createPracticeStore(userId: string, opts: { autoLoad?: boolean }
       explorationAbort?.abort();
       if (warmTimer) clearTimeout(warmTimer);
       if (celebrateTimer) clearTimeout(celebrateTimer);
+      if (wakeTimer) clearTimeout(wakeTimer);
       if (typeof document !== "undefined") document.removeEventListener("visibilitychange", onWake);
       if (typeof window !== "undefined") {
         window.removeEventListener("pageshow", onPageShow);
@@ -2139,7 +2178,6 @@ export function createPracticeStore(userId: string, opts: { autoLoad?: boolean }
     removeFrontierById,
     archiveExplorationById,
     unarchiveExplorationById,
-    crystallizeExplorationById,
     markUnitCompleted,
     syncDueOverride,
     advanceFromUnit,

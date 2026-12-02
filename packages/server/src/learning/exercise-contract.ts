@@ -1661,10 +1661,22 @@ export function validateExploreChecks(rawChecks: unknown, legacyRawCheck?: unkno
     .map((entry) => entry.chk);
 
   const usedIds = new Set<string>();
+  const assignedIds: (string | null)[] = sorted.map((chk) => {
+    if (chk.id && !usedIds.has(chk.id)) {
+      usedIds.add(chk.id);
+      return chk.id;
+    }
+    return null;
+  });
+  let nextFallback = 1;
   return sorted.map((chk, i) => {
-    const candidateId = chk.id && !usedIds.has(chk.id) ? chk.id : `c${i + 1}`;
-    usedIds.add(candidateId);
-    return { ...chk, id: candidateId };
+    let id = assignedIds[i];
+    if (!id) {
+      while (usedIds.has(`c${nextFallback}`)) nextFallback += 1;
+      id = `c${nextFallback++}`;
+      usedIds.add(id);
+    }
+    return { ...chk, id };
   });
 }
 
@@ -1685,7 +1697,7 @@ export function validateExploreBranches(raw: unknown): ExploreBranch[] {
     } else {
       continue;
     }
-    const title = rawTitle.trim().replace(/^[-•*\d.)\s]+/, "").trim();
+    const title = rawTitle.trim().replace(/^(?:[-•*→]\s*|\d+[.)]\s+)/, "").trim();
     if (title.length < 3 || title.length > 100 || !hasBalancedMathDollars(title)) continue;
     const key = title.toLowerCase();
     if (seen.has(key)) continue;
@@ -1741,7 +1753,7 @@ function escXmlAttr(s: string): string {
 /** Formats recent inline micro-check outcomes into a compact XML block for the coach's next turn. */
 export function formatCheckResultsXml(results: readonly ExploreCheckResult[] | undefined): string {
   if (!results || results.length === 0) return "";
-  const lines = results.slice(-6).map((r) => {
+  const lines = results.slice(-8).map((r) => {
     const attrs = [
       r.check_id ? `id="${escXmlAttr(r.check_id)}"` : "",
       r.difficulty ? `difficulty="${r.difficulty}"` : "",

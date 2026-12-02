@@ -1099,7 +1099,14 @@ export class EventStore {
   appendAttemptPostTurn(
     attemptId: string,
     turn: StoredAttemptTurn,
-    opts?: { expectedRevision?: number; now?: number; updatedResult?: Record<string, unknown> | null; updatedGrade?: string | null },
+    opts?: {
+      expectedRevision?: number;
+      now?: number;
+      updatedResult?: Record<string, unknown> | null;
+      updatedGrade?: string | null;
+      turnId?: string | null;
+      receiptResponse?: (nextRevision: number, turnId: string) => Record<string, unknown>;
+    },
   ): DrillAttemptRecord | null {
     return this.runInTransaction(() => {
       const existing = this.getAttempt(attemptId);
@@ -1139,6 +1146,9 @@ export class EventStore {
         reason: "attempt.post_turn",
         changed_at: now,
       });
+      if (opts?.turnId && opts.receiptResponse) {
+        this.completeTurnRequest(attemptId, opts.turnId, opts.receiptResponse(nextRevision, stamped.id!), now);
+      }
       return this.getAttempt(attemptId);
     });
   }
@@ -1266,6 +1276,16 @@ export class EventStore {
         )
         .run(now, unitId);
     });
+  }
+
+  renewTurnRequestLease(attemptId: string, turnId: string, leaseMs = 120_000, now = Date.now()): void {
+    this.db
+      .prepare(
+        `UPDATE attempt_turn_requests
+         SET lease_until = ?, updated_at = ?
+         WHERE attempt_id = ? AND turn_id = ? AND state = 'in_progress'`,
+      )
+      .run(now + leaseMs, now, attemptId, turnId);
   }
 
   completeTurnRequest(attemptId: string, turnId: string, response: unknown, now = Date.now()): void {

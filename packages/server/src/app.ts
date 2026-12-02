@@ -39,6 +39,8 @@ import {
   synthesizeLegacyExerciseV2,
   type AttemptState,
   type ExerciseV2,
+  type ExploreBranch,
+  type ExploreCheck,
   type ExploreCheckResult,
   type ServerTurnDecision,
 } from "./learning/exercise-contract.js";
@@ -1502,6 +1504,7 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
       streamEvents?: JudgeStreamCallbacks,
     ) => Promise<T>,
     op?: PerfOp,
+    opts?: { externalSignal?: AbortSignal; onCleanup?: () => void },
   ) {
     const reqStart = Date.now();
     let llmRec: PerfRecord | undefined;
@@ -1528,24 +1531,42 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
     };
 
     const honorRequestAbort = c.req.header("x-myelin-internal-abort") === "1";
+    const externalSignal = opts?.externalSignal;
 
     if (c.req.query("stream") !== "1") {
-      const workSignal = honorRequestAbort ? c.req.raw.signal : undefined;
-      return work(undefined, capturePerf, workSignal).then(
-        (res) => {
-          const rec = finalizePerf(true, false);
-          if (rec) c.header("Server-Timing", formatServerTiming(rec));
-          return c.json(res);
-        },
-        (err) => {
-          const aborted = Boolean(workSignal?.aborted) || (err instanceof Error && err.name === "AbortError");
-          finalizePerf(false, aborted, err instanceof Error ? err.message : String(err));
-          if (err instanceof StaleError) {
-            return c.json({ error: err.message, stale: true }, 409);
-          }
-          throw err;
-        },
-      );
+      const ac = new AbortController();
+      const triggerAbort = () => {
+        if (abortedAtMs === undefined) abortedAtMs = Math.max(0, Date.now() - reqStart);
+        if (!ac.signal.aborted) ac.abort();
+      };
+      if (honorRequestAbort && c.req.raw.signal) {
+        if (c.req.raw.signal.aborted) triggerAbort();
+        else c.req.raw.signal.addEventListener("abort", triggerAbort, { once: true });
+      }
+      if (externalSignal) {
+        if (externalSignal.aborted) triggerAbort();
+        else externalSignal.addEventListener("abort", triggerAbort, { once: true });
+      }
+      const workSignal = honorRequestAbort || externalSignal ? ac.signal : undefined;
+      return work(undefined, capturePerf, workSignal)
+        .then(
+          (res) => {
+            const rec = finalizePerf(true, false);
+            if (rec) c.header("Server-Timing", formatServerTiming(rec));
+            return c.json(res);
+          },
+          (err) => {
+            const aborted = Boolean(workSignal?.aborted) || (err instanceof Error && err.name === "AbortError");
+            finalizePerf(false, aborted, err instanceof Error ? err.message : String(err));
+            if (err instanceof StaleError) {
+              return c.json({ error: err.message, stale: true }, 409);
+            }
+            throw err;
+          },
+        )
+        .finally(() => {
+          opts?.onCleanup?.();
+        });
     }
     return streamSSE(c, async (stream) => {
       const ac = new AbortController();
@@ -1554,10 +1575,14 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
         if (abortedAtMs === undefined) abortedAtMs = Math.max(0, Date.now() - reqStart);
         if (!ac.signal.aborted) ac.abort();
       };
-      // Only abort server-side LLM work on explicit internal cancellation (never on passive mobile lock/reload).
+      // Only abort server-side LLM work on explicit internal/user cancellation (never on passive mobile lock/reload).
       if (honorRequestAbort && c.req.raw.signal) {
         if (c.req.raw.signal.aborted) triggerAbort();
         else c.req.raw.signal.addEventListener("abort", triggerAbort, { once: true });
+      }
+      if (externalSignal) {
+        if (externalSignal.aborted) triggerAbort();
+        else externalSignal.addEventListener("abort", triggerAbort, { once: true });
       }
       stream.onAbort(() => {
         clientGone = true;
@@ -1620,6 +1645,7 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
         }
       } finally {
         clearInterval(keepalive);
+        opts?.onCleanup?.();
       }
     });
   }
@@ -2526,11 +2552,49 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
     }
   });
 
+  function pickExploreAffordances(src: {
+    question?: string | undefined;
+    check?: ExploreCheck | undefined;
+    check_context?: string | undefined;
+    checks?: ExploreCheck[] | undefined;
+    branches?: (string | ExploreBranch)[] | undefined;
+  }): {
+    question?: string;
+    check?: ExploreCheck;
+    check_context?: string;
+    checks?: ExploreCheck[];
+    branches?: (string | ExploreBranch)[];
+  } {
+    return {
+      ...(src.question ? { question: src.question } : {}),
+      ...(src.check ? { check: src.check } : {}),
+      ...(src.check_context ? { check_context: src.check_context } : {}),
+      ...(src.checks && src.checks.length > 0 ? { checks: src.checks } : {}),
+      ...(src.branches && src.branches.length > 0 ? { branches: src.branches } : {}),
+    };
+  }
+
+  const activeExploreRuns = new Map<string, AbortController>();
+
+  app.post("/api/drill/explore/cancel", async (c) => {
+    const { user } = c.get("session");
+    const body = (await c.req.json().catch(() => null)) as { client_req_id?: string } | null;
+    const reqId = typeof body?.client_req_id === "string" ? body.client_req_id.trim() : "";
+    if (reqId) {
+      const key = `${user.id}:${reqId}`;
+      const ac = activeExploreRuns.get(key);
+      if (ac && !ac.signal.aborted) ac.abort();
+    }
+    return c.json({ ok: true });
+  });
+
   app.post("/api/drill/explore", async (c) => {
     const { user } = c.get("session");
     const store = stores.get(user.id);
     store.catchUp();
     const body = (await c.req.json().catch(() => null)) as {
+      _turn_id?: string;
+      client_req_id?: string;
       exploration_id?: string | null;
       mode?: "explore" | "post_rep";
       initial?: string;
@@ -2551,6 +2615,18 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
       ? body.turns.filter((t): t is { role: "user" | "assistant"; text: string } => (t?.role === "user" || t?.role === "assistant") && typeof t?.text === "string").slice(-20)
       : [];
     const checkResults = sanitizeExploreCheckResults(body?.check_results);
+
+    const clientReqId = typeof body?.client_req_id === "string" && body.client_req_id.trim() ? body.client_req_id.trim() : null;
+    const exploreRunKey = clientReqId ? `${user.id}:${clientReqId}` : null;
+    const exploreRunAc = exploreRunKey ? new AbortController() : undefined;
+    if (exploreRunKey && exploreRunAc) {
+      activeExploreRuns.set(exploreRunKey, exploreRunAc);
+    }
+    const exploreCleanup = exploreRunKey && exploreRunAc
+      ? () => {
+          if (activeExploreRuns.get(exploreRunKey) === exploreRunAc) activeExploreRuns.delete(exploreRunKey);
+        }
+      : undefined;
 
     // Auto-route opening paper/file/chapter/walkthrough requests straight into a saved Briefing.
     if (turns.length === 0 && !body?.reply?.trim() && !sketch && shouldAutoBrief(initial)) {
@@ -2592,6 +2668,7 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
           return { message: "", added_units: [], frontier: briefingToFrontier(record) };
         },
         "briefing-plan",
+        { externalSignal: exploreRunAc?.signal, onCleanup: exploreCleanup },
       );
     }
     return respondMaybeStream(c, async (onText, onPerf, signal, streamEvents) => {
@@ -2824,7 +2901,11 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
           appendStagedPrereqLinks(store, res.prereq_links, fixNow);
         }
 
+        const exploreAffordances = pickExploreAffordances(res);
+        const canonicalTurnId = typeof body?._turn_id === "string" && body._turn_id.trim() ? body._turn_id.trim() : null;
+
         // Persist post-rep follow-up durably onto `drill_attempts.post_turns_json` (never touching practice turns or assistance_count).
+        // When invoked via a canonical idempotent turn (`_turn_id`), commit the turn, revision, and replayable receipt atomically.
         if (!isStandaloneExploration && postAttemptId && !res.failed && store.getAttempt(postAttemptId)) {
           const postTurnId = uuidv7(now + 1);
           const updatedAttempt = store.appendAttemptPostTurn(
@@ -2833,16 +2914,26 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
               id: postTurnId,
               user: userText,
               coach: res.message,
-              ...(res.question ? { question: res.question } : {}),
-              ...(res.check ? { check: res.check } : {}),
-              ...(res.check_context ? { check_context: res.check_context } : {}),
-              ...(res.checks && res.checks.length > 0 ? { checks: res.checks } : {}),
-              ...(res.branches && res.branches.length > 0 ? { branches: res.branches } : {}),
+              ...exploreAffordances,
               ...(fixPreview ? { rep_fix_applied: fixPreview } : {}),
             },
             {
               now,
               ...(appliedGrade ? { updatedGrade: appliedGrade } : {}),
+              ...(canonicalTurnId
+                ? {
+                    turnId: canonicalTurnId,
+                    receiptResponse: (nextRev, committedPostTurnId) => ({
+                      message: res.message,
+                      ...exploreAffordances,
+                      added_units,
+                      attempt_id: postAttemptId,
+                      revision: nextRev,
+                      post_turn_id: committedPostTurnId,
+                      ...(rep_fix_applied ? { rep_fix_applied } : {}),
+                    }),
+                  }
+                : {}),
             },
           );
           if (updatedAttempt) {
@@ -2861,10 +2952,7 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
               {
                 user: userText,
                 coach: res.message,
-                ...(res.check ? { check: res.check } : {}),
-                ...(res.check_context ? { check_context: res.check_context } : {}),
-                ...(res.checks && res.checks.length > 0 ? { checks: res.checks } : {}),
-                ...(res.branches && res.branches.length > 0 ? { branches: res.branches } : {}),
+                ...exploreAffordances,
               },
             ].slice(-60);
             savedTurnIndex = nextTurns.length - 1;
@@ -2890,10 +2978,7 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
               {
                 user: userText,
                 coach: res.message,
-                ...(res.check ? { check: res.check } : {}),
-                ...(res.check_context ? { check_context: res.check_context } : {}),
-                ...(res.checks && res.checks.length > 0 ? { checks: res.checks } : {}),
-                ...(res.branches && res.branches.length > 0 ? { branches: res.branches } : {}),
+                ...exploreAffordances,
               },
             ];
             if (priorPost.length === 0 && origin && rawTurns[0] && !rawTurns[0].user.startsWith("> ")) {
@@ -3017,11 +3102,7 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
 
       return {
         message: res.message,
-        ...(res.question ? { question: res.question } : {}),
-        ...(res.check ? { check: res.check } : {}),
-        ...(res.check_context ? { check_context: res.check_context } : {}),
-        ...(res.checks && res.checks.length > 0 ? { checks: res.checks } : {}),
-        ...(res.branches && res.branches.length > 0 ? { branches: res.branches } : {}),
+        ...pickExploreAffordances(res),
         added_units,
         ...(postAttemptId ? { attempt_id: postAttemptId } : {}),
         ...(persistedAttemptRevision !== undefined ? { revision: persistedAttemptRevision } : {}),
@@ -3031,7 +3112,7 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
         ...(rep_fix_applied ? { rep_fix_applied } : {}),
         ...(res.failed ? { failed: true } : {}),
       };
-    }, "explore");
+    }, "explore", { externalSignal: exploreRunAc?.signal, onCleanup: exploreCleanup });
   });
 
   interface DrillIssueParams {
@@ -5474,7 +5555,7 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
       promotedTurns.push({
         user: pt.user,
         coach: pt.coach,
-        ...(pt.question ? { question: pt.question } : {}),
+        ...pickExploreAffordances(pt),
         ...(pt.added && pt.added.length > 0 ? { added: pt.added } : {}),
       });
     }
@@ -5510,6 +5591,7 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
 
   interface ActiveTurnRun {
     ac: AbortController;
+    payloadHash: string;
     promise: Promise<unknown>;
     listeners: Set<(ev: { event: string; data: string }) => void>;
     lastDelta: string;
@@ -5523,6 +5605,7 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
       super(typeof body.error === "string" ? body.error : `HTTP ${status}`);
     }
   }
+  const appBootedAt = Date.now();
   const activeTurnRuns = new Map<string, ActiveTurnRun>();
 
   function attachToTurnRun(c: Context, live: ActiveTurnRun, wantStream: boolean) {
@@ -5553,16 +5636,47 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
         if (c.req.raw.signal.aborted) markClosed();
         else c.req.raw.signal.addEventListener("abort", markClosed, { once: true });
       }
-      let sendChain: Promise<void> = Promise.resolve();
+      // Coalesce cumulative delta snapshots so a slow subscriber never queues obsolete prose copies,
+      // while preserving exact order for reset / status / ping / terminal events.
+      let pendingDelta: string | null = null;
+      const controlQueue: { event: string; data: string }[] = [];
+      let flushing = false;
+      let flushPromise: Promise<void> = Promise.resolve();
+      const pumpWrites = () => {
+        if (flushing || closed || stream.aborted) return;
+        flushing = true;
+        flushPromise = (async () => {
+          try {
+            while (!closed && !stream.aborted) {
+              if (controlQueue.length > 0) {
+                const next = controlQueue.shift()!;
+                await stream.writeSSE(next).catch(() => {
+                  markClosed();
+                });
+              } else if (pendingDelta !== null) {
+                const data = pendingDelta;
+                pendingDelta = null;
+                await stream.writeSSE({ event: "delta", data }).catch(() => {
+                  markClosed();
+                });
+              } else {
+                break;
+              }
+            }
+          } finally {
+            flushing = false;
+          }
+        })();
+      };
       const send = (ev: { event: string; data: string }) => {
         if (closed || stream.aborted) return;
-        sendChain = sendChain.then(() =>
-          closed || stream.aborted
-            ? undefined
-            : stream.writeSSE(ev).catch(() => {
-                markClosed();
-              }),
-        );
+        if (ev.event === "delta") {
+          pendingDelta = ev.data;
+        } else {
+          if (ev.event === "text_reset") pendingDelta = null;
+          controlQueue.push(ev);
+        }
+        pumpWrites();
       };
       if (live.lastDelta) send({ event: "delta", data: JSON.stringify({ text: live.lastDelta }) });
       if (live.lastStatus) send({ event: "status", data: JSON.stringify({ text: live.lastStatus }) });
@@ -5579,7 +5693,7 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
           ),
           closedPromise.then(() => ({ kind: "closed" as const })),
         ]);
-        await sendChain;
+        await flushPromise;
         if (closed || stream.aborted || outcome.kind === "closed") return;
         if (outcome.kind === "ok") {
           await stream.writeSSE({ event: "done", data: JSON.stringify(outcome.value) }).catch(() => {});
@@ -5669,8 +5783,16 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
     const wantStream = c.req.query("stream") === "1";
     const runKey = turnId ? `${user.id}:${attemptId}:${turnId}` : null;
 
-    // Receipt check FIRST (atomically checks receipt replay before enforcing expected_revision).
+    // Check live in-memory worker FIRST so a slow turn past 120s can never acquire a second worker.
     if (turnId && runKey) {
+      const existingLive = activeTurnRuns.get(runKey);
+      if (existingLive) {
+        if (existingLive.payloadHash !== payloadHash) {
+          return c.json({ error: "turn_id already used with different payload" }, 409);
+        }
+        return attachToTurnRun(c, existingLive, wantStream);
+      }
+
       let claim = store.claimTurnRequest({
         attemptId,
         turnId,
@@ -5681,19 +5803,24 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
       if (claim.status === "in_progress") {
         const live = activeTurnRuns.get(runKey);
         if (live) {
-          // Client reconnected / retried while the server is still finishing this exact turn:
-          // seamlessly attach to the live run instead of returning a 409.
+          if (live.payloadHash !== payloadHash) {
+            return c.json({ error: "turn_id already used with different payload" }, 409);
+          }
           return attachToTurnRun(c, live, wantStream);
         }
-        // Orphaned in_progress lease (e.g. server restarted mid-turn): clear and re-claim immediately.
-        store.failTurnRequest(attemptId, turnId);
-        claim = store.claimTurnRequest({
-          attemptId,
-          turnId,
-          payloadHash,
-          expectedRevision: hasExpectedRevision ? body.expected_revision! : currentRevision,
-          enforceRevision: hasExpectedRevision,
-        });
+        // Only reclaim an unexpired lease if it was written before this server process booted
+        // (guaranteed orphaned by a prior restart/crash, never stepping on another live worker).
+        const receiptRow = store.getTurnRequest(attemptId, turnId);
+        if (receiptRow && receiptRow.updated_at < appBootedAt) {
+          store.failTurnRequest(attemptId, turnId);
+          claim = store.claimTurnRequest({
+            attemptId,
+            turnId,
+            payloadHash,
+            expectedRevision: hasExpectedRevision ? body.expected_revision! : currentRevision,
+            enforceRevision: hasExpectedRevision,
+          });
+        }
       }
       if (claim.status === "conflict") {
         return c.json({ error: "turn_id already used with different payload" }, 409);
@@ -5754,6 +5881,7 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
       const repPrompt = existing?.prompt ?? body.prompt ?? "";
       targetPath = `/api/drill/explore${streamQuery}`;
       targetBody = {
+        ...(turnId ? { _turn_id: turnId } : {}),
         mode: "post_rep",
         initial: `Completed practice on: ${repPrompt} (Unit: ${unit?.text ?? unitId})`,
         reply: body.text ?? "",
@@ -5864,6 +5992,7 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
     const listeners = new Set<(ev: { event: string; data: string }) => void>();
     const live: ActiveTurnRun = {
       ac: workAc,
+      payloadHash,
       promise: Promise.resolve(),
       listeners,
       lastDelta: "",
@@ -5873,6 +6002,13 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
     const emit = (ev: { event: string; data: string }) => {
       for (const fn of listeners) fn(ev);
     };
+
+    const leaseRenew = setInterval(() => {
+      if (!workAc.signal.aborted) {
+        store.renewTurnRequestLease(attemptId, turnId);
+      }
+    }, 30_000);
+    if (typeof leaseRenew.unref === "function") leaseRenew.unref();
 
     const runPromise = (async (): Promise<unknown> => {
       try {
@@ -5884,6 +6020,10 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
         });
         const res = await app.fetch(forwarded);
         const ct = (res.headers.get("content-type") ?? "").toLowerCase();
+        if (workAc.signal.aborted) {
+          store.failTurnRequest(attemptId, turnId);
+          throw new Error("Turn cancelled");
+        }
         if (!res.ok) {
           const errBody = (await res.json().catch(() => ({ error: `HTTP ${res.status}` }))) as Record<string, unknown>;
           store.failTurnRequest(attemptId, turnId);
@@ -5891,6 +6031,10 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
         }
         if (ct.includes("application/json")) {
           const data = await res.json();
+          if (workAc.signal.aborted) {
+            store.failTurnRequest(attemptId, turnId);
+            throw new Error("Turn cancelled");
+          }
           store.completeTurnRequest(attemptId, turnId, data);
           return data;
         }
@@ -5972,6 +6116,10 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
             reader.releaseLock();
           }
           if (capturedDone !== undefined) {
+            if (workAc.signal.aborted) {
+              store.failTurnRequest(attemptId, turnId);
+              throw new Error("Turn cancelled");
+            }
             store.completeTurnRequest(attemptId, turnId, capturedDone);
             return capturedDone;
           }
@@ -5984,6 +6132,7 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
         store.failTurnRequest(attemptId, turnId);
         throw err;
       } finally {
+        clearInterval(leaseRenew);
         if (activeTurnRuns.get(runKey) === live) {
           activeTurnRuns.delete(runKey);
         }

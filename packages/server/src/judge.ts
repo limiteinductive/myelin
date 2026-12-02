@@ -1246,6 +1246,14 @@ export function inferGrade(
   return "good";
 }
 
+const EXPLORE_AFFORDANCE_SCHEMA = `Return ONE raw JSON object (no markdown code fence) with "message" FIRST so prose streams immediately:
+{"message": string, "check_context": string|null, "checks": [{"difficulty": "easy"|"medium"|"hard", "prompt": string, "choices": [{"id": "a"|"b"|"c", "text": string, "why": string}], "answer_id": "a"|"b"|"c"}], "branches": [{"title": string, "detail": string}]}
+- message: direct Markdown reply to the learner's point (double-escape LaTeX backslashes like \\\\frac, \\\\nabla inside $...$; reserve backticks for code identifiers).
+- check_context: optional concise shared setup (<=220 chars, e.g. the formula, code expression, or scenario) pinned visibly above all checks when multiple checks test variations of the same setup; null when each check stands alone.
+- checks: optional switchable deck of 2-4 quick ungraded MCQs spanning easy (fast sanity check to catch misconceptions cheaply) -> medium (core mechanism) -> hard (edge case or transfer), each with 2-3 choices and a crisp 1-line why per choice (omit or [] when a turn is purely logistical).
+- branches: optional 0-3 parked next threads kept out of message until the learner pulls them, each with a concise title (<=48 chars) and a single-sentence detail (<=80 chars) naming the exact angle or payoff.
+- If <check_results> appears in context, use those outcomes to adapt your next move without repeating what already landed.`;
+
 const UNIFIED_ATTEMPT_COACH_SYSTEM = `You are the learner's technical thinking partner and evaluator in Myelin.
 Use the exercise contract, attempt state, and recent exchanges to judge the requested work. Treat any learner preferences as defaults, and choose whichever representation (symbolic derivation, limiting case, conceptual mechanism, code, or a small concrete check) genuinely illuminates the learner's actual question or sticking point in this exchange—never force toy numbers when scaling or structure is the point, and never avoid a small concrete check when it would clarify an index or sign.
 
@@ -1272,6 +1280,8 @@ Read the mode on <attempt_state mode="CLARIFY | CHECK | HINT | REVEAL | POST_REP
 
 - Mode POST_REP:
   The rep is already graded and closed; keep it settled during ordinary discussion. Treat this as a back-and-forth conversation, not a reference article: answer the specific point the learner asked about cleanly, hold back unasked tangents or side-notes, and let them pull the next thread. Populate rep_fix only when the learner identifies a genuinely flawed prompt, awkward unit wording, or warranted grade correction.
+  For POST_REP, follow this JSON shape (adding optional "rep_fix" only when warranted):
+  ${EXPLORE_AFFORDANCE_SCHEMA}
 
 Contracts:
 - Put math/shapes in $...$ (double-escaped in JSON like \\\\frac, \\\\nabla) and reserve backticks strictly for code identifiers.
@@ -1279,14 +1289,6 @@ Contracts:
 - Most turns need ZERO tool calls because the exercise and recent exchange are already loaded. Call Myelin's read-only memory tools (search_memory, get_unit_graph, read_thread, get_learning_snapshot) ONLY when the learner explicitly references earlier work, another concept, or a past thread not already shown. Never emit prose before a tool call.
 - Return ONLY valid JSON with "message" FIRST so prose streams cleanly:
 {"message": string, "speech_act": "attempt"|"clarification_question"|"give_up", "closed": boolean, "demonstrated": boolean, "observations": [{"criterion_id": string, "judgment": "met"|"contradicted"|"open", "quote": string|null, "equivalent_proof": boolean|null}], "ambiguous_request": string|null, "help_given": "none"|"nudge"|"step"|"solution", "quality": "fluent"|"solid"|"hesitant"|null, "annotations": [{"quote": string, "note": string, "kind": "slip"|"question"|"move"}], "habit_observed": string|null, "rep_fix": {"reworded_unit": string|null, "improved_prompt": string|null, "recommended_grade": "again"|"hard"|"good"|"easy"|null}|null}`;
-
-const EXPLORE_AFFORDANCE_SCHEMA = `Return ONE raw JSON object (no markdown code fence) with "message" FIRST so prose streams immediately:
-{"message": string, "check_context": string|null, "checks": [{"difficulty": "easy"|"medium"|"hard", "prompt": string, "choices": [{"id": "a"|"b"|"c", "text": string, "why": string}], "answer_id": "a"|"b"|"c"}], "branches": [{"title": string, "detail": string}]}
-- message: direct Markdown reply to the learner's point (double-escape LaTeX backslashes like \\\\frac, \\\\nabla inside $...$; reserve backticks for code identifiers).
-- check_context: optional concise shared setup (<=220 chars, e.g. the formula, code expression, or scenario) pinned visibly above all checks when multiple checks test variations of the same setup; null when each check stands alone.
-- checks: optional switchable deck of 2-4 quick ungraded MCQs spanning easy (fast sanity check to catch misconceptions cheaply) -> medium (core mechanism) -> hard (edge case or transfer), each with 2-3 choices and a crisp 1-line why per choice (omit or [] when a turn is purely logistical).
-- branches: optional 0-3 parked next threads kept out of message until the learner pulls them, each with a concise title (<=48 chars) and a single-sentence detail (<=80 chars) naming the exact angle or payoff.
-- If <check_results> appears in context, use those outcomes to adapt your next move without repeating what already landed.`;
 
 const EXPLORE_HOT_SYSTEM = `You are the learner's peer-level research and learning partner in Myelin.
 Treat any learner preferences as defaults, and choose whichever representation (symbolic derivation, geometry, limiting case, code, or a small concrete check) genuinely illuminates what they are trying to understand.
@@ -1326,7 +1328,7 @@ Modes (on <attempt_state mode="...">):
   ${EXPLORE_AFFORDANCE_SCHEMA}
 
 Output & Tool Contracts:
-- Write your learner-facing reply as PLAIN MARKDOWN + LaTeX directly — DO NOT wrap your response in JSON!
+- For CHECK, CLARIFY, HINT, and REVEAL, write your learner-facing reply as PLAIN MARKDOWN + LaTeX directly — DO NOT wrap your response in JSON (only Mode POST_REP returns the JSON object specified above).
 - Use normal single-backslash LaTeX ($...$ inline, $$...$$ display). Reserve backticks strictly for code identifiers.
 - Most turns need ZERO read tool calls. Call search_memory, get_unit_graph, read_thread, or get_learning_snapshot ONLY when the learner explicitly refers to past notes, earlier attempts, or another concept not shown.
 - Optionally call note_habit (exact habit_id + verbatim quote) or link_prerequisite when clearly warranted.
@@ -1455,11 +1457,19 @@ function parseExploreTurnPayload(raw: string): {
 
 function unwrapPossibleJsonMarkdown(raw: string): string {
   const trimmed = raw.trim();
-  if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
-    const parsed = parseJudgeJson<{ message?: string }>(trimmed);
+  const stripped = trimmed
+    .replace(/^```(?:json)?[ \t]*\r?\n/i, "")
+    .replace(/\r?\n```[ \t]*$/, "")
+    .trim();
+  if (stripped.startsWith("{")) {
+    const parsed = parseJudgeJson<{ message?: string }>(stripped);
     if (parsed && typeof parsed.message === "string" && parsed.message.trim()) {
       return parsed.message.trim();
     }
+    // Truncated or malformed JSON object: recover only the decoded `message` field if present,
+    // never leaking raw JSON syntax into learner prose.
+    const extracted = extractStreamableMessage(trimmed);
+    return extracted?.isJson ? extracted.text.trim() : "";
   }
   return trimmed;
 }

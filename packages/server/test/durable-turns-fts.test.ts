@@ -257,6 +257,19 @@ describe("PR 1A: durable post-rep turns, atomic transactions, learning_changes &
               message: {
                 content: JSON.stringify({
                   message: "Because shifting the mean adjusts all k-1 previous squared deviations.",
+                  check_context: "Given $M_{2,k} = M_{2,k-1} + (x_k - \\mu_{k-1})(x_k - \\mu_k)$:",
+                  checks: [
+                    {
+                      difficulty: "easy",
+                      prompt: "What is the sign of $(x_k - \\mu_{k-1})(x_k - \\mu_k)$?",
+                      choices: [
+                        { id: "a", text: "Always nonnegative", why: "Both factors share the same sign as $x_k - \\mu_{k-1}$." },
+                        { id: "b", text: "Can be negative", why: "No — the new mean stays between $\\mu_{k-1}$ and $x_k$." },
+                      ],
+                      answer_id: "a",
+                    },
+                  ],
+                  branches: [{ title: "3D covariance extension", detail: "Generalize Welford to online covariance matrices." }],
                 }),
               },
             },
@@ -396,10 +409,21 @@ describe("PR 1A: durable post-rep turns, atomic transactions, learning_changes &
       body: "{}",
     });
     expect(promo1.status).toBe(200);
-    const p1Body = (await promo1.json()) as { exploration: { id: string; turns: unknown[] }; already_promoted: boolean };
+    const p1Body = (await promo1.json()) as {
+      exploration: {
+        id: string;
+        turns: { check_context?: string; checks?: unknown[]; branches?: unknown[] }[];
+      };
+      already_promoted: boolean;
+    };
     expect(p1Body.already_promoted).toBe(false);
     // Origin prompt + 1 drill turn + 2 post_turns = 4 turns!
     expect(p1Body.exploration.turns.length).toBe(4);
+    // Regression: promotion preserves check_context, checks, and branches on promoted post-rep turns!
+    const promotedPostTurn = p1Body.exploration.turns[2]!;
+    expect(promotedPostTurn.check_context).toContain("M_{2,k}");
+    expect(promotedPostTurn.checks?.length).toBe(1);
+    expect(promotedPostTurn.branches?.length).toBe(1);
 
     const promo2 = await app.request(`/api/drill/attempts/${attemptId}/promote`, {
       method: "POST",

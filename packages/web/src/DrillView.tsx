@@ -16,7 +16,7 @@ import { citationLabel, extractSelectionText, formatCitedMessage, type Citation 
 import {
   askDrillFollowUp,
   cancelDrillTurn,
-  checkDrill,
+  cancelExploreRequest,
   createQuickUnit,
   exploreDrill,
   fetchNextDrill,
@@ -530,6 +530,15 @@ interface CapturedCheckResult {
   result: ExploreCheckResult;
 }
 
+function isResumableTurnError(err: unknown): boolean {
+  if (err instanceof TypeError) return true;
+  if (err instanceof SendError) {
+    if (err.status === 502 || err.status === 503 || err.status === 504) return true;
+    if (err.status === 409 && /in progress/i.test(err.message)) return true;
+  }
+  return false;
+}
+
 function collectUnsentCheckResults(beats: readonly Beat[]): CapturedCheckResult[] {
   const out: CapturedCheckResult[] = [];
   for (let i = 0; i < beats.length; i++) {
@@ -546,7 +555,8 @@ function collectUnsentCheckResults(beats: readonly Beat[]): CapturedCheckResult[
       out.push({ beatIdx: i, checkId: null, result: b.checkResult });
     }
   }
-  return out;
+  // Match server's 8-item sanitizer cap so unsent results beyond 8 are not prematurely marked sent.
+  return out.slice(-8);
 }
 
 function markCapturedCheckResultsSent(beats: Beat[], captured: readonly CapturedCheckResult[]): void {
@@ -695,7 +705,8 @@ function ExploreTurnAffordances(props: {
   checkResult?: ExploreCheckResult | undefined;
   checkResults?: Record<string, ExploreCheckResult & { sent?: boolean }> | undefined;
   branches?: readonly (string | ExploreBranch)[] | undefined;
-  laterBeats?: readonly Beat[] | undefined;
+  allBeats?: readonly Beat[] | undefined;
+  beatIdx?: number | undefined;
   isLatest: boolean;
   busy: boolean;
   onSelectChoice: (check: ExploreCheck, checkIdx: number, choice: ExploreCheckChoice) => void;
@@ -706,9 +717,17 @@ function ExploreTurnAffordances(props: {
 }) {
   const deck = createMemo(() => normalizeBeatChecks(props.checks, props.check));
   const branchRows = createMemo(() => (props.branches ?? []).map(normalizeExploreBranch));
+  const laterCount = () => Math.max(0, (props.allBeats?.length ?? 0) - ((props.beatIdx ?? 0) + 1));
   const laterBeatForPrompt = (promptText: string): Beat | undefined => {
+    const list = props.allBeats;
+    if (!list) return undefined;
     const want = promptText.trim();
-    return (props.laterBeats ?? []).find((b) => !isFailedBeat(b) && b.user.trim() === want);
+    const start = (props.beatIdx ?? 0) + 1;
+    for (let i = start; i < list.length; i++) {
+      const b = list[i]!;
+      if (!isFailedBeat(b) && b.user.trim() === want) return b;
+    }
+    return undefined;
   };
 
   const resultFor = (chk: ExploreCheck, idx: number) =>
@@ -737,9 +756,9 @@ function ExploreTurnAffordances(props: {
 
   const [folded, setFolded] = createSignal(!props.isLatest && allAnswered());
   const [userToggledFold, setUserToggledFold] = createSignal(false);
-  let prevLaterCount = props.laterBeats?.length ?? 0;
+  let prevLaterCount = laterCount();
   createEffect(
-    () => props.laterBeats?.length ?? 0,
+    () => laterCount(),
     (len) => {
       const grew = len > prevLaterCount;
       prevLaterCount = len;
@@ -890,7 +909,7 @@ function ExploreTurnAffordances(props: {
           return (
             <div
               ref={cardEl}
-              class={{ "v2-exp-check": true, "is-deck": isDeck(), "is-collapsed": isFolded() }}
+              class={{ "v2-exp-check": true, "is-collapsed": isFolded() }}
               onPointerDown={() => props.onDeckInteract?.()}
               onKeyDown={(e) => {
                 props.onDeckInteract?.();
@@ -986,7 +1005,7 @@ function ExploreTurnAffordances(props: {
                   )}
                 </Show>
 
-                <div id={deckBodyId} class="v2-exp-deck-body">
+                <div id={deckBodyId}>
                   <For each={deck()}>
                     {(chk, i) => {
                       const isActive = () => safeActiveIdx() === i();
@@ -1243,7 +1262,6 @@ export function DrillView() {
 
   // Request & active-effort timer ownership (measures typing effort, not reading or coach waits).
   const IDLE_CUTOFF_MS = 15_000;
-  const [crystallizing, setCrystallizing] = createSignal(false);
   const [branchingExplore, setBranchingExplore] = createSignal(false);
 
   let activeMs = 0;
@@ -1252,7 +1270,9 @@ export function DrillView() {
   let loadAbort: AbortController | null = null;
   let activeAbort: AbortController | null = null;
   let activeTurnRef: { attemptId: string; turnId: string } | null = null;
+  let activeExploreReqId: string | null = null;
   let postAbort: AbortController | null = null;
+  let postExploreReqId: string | null = null;
   const autoResumedTurnKeys = new Set<string>();
   let deckInteractSeq = 0;
   const noteDeckInteract = () => {
@@ -1342,10 +1362,14 @@ export function DrillView() {
   };
 
   const cancelPending = () => {
-    // Explicitly cancel server-side canonical turn (passive phone lock/reload leaves it running to finish cleanly).
+    // Explicitly cancel server-side work (passive phone lock/reload leaves it running to finish cleanly).
     if (activeTurnRef) {
       cancelDrillTurn(activeTurnRef.attemptId, activeTurnRef.turnId);
       activeTurnRef = null;
+    }
+    if (activeExploreReqId) {
+      cancelExploreRequest(activeExploreReqId);
+      activeExploreReqId = null;
     }
     // Only abort — let `submitBeat`'s `finally` release `busy` cleanly when identity matches.
     activeAbort?.abort();
@@ -1353,6 +1377,10 @@ export function DrillView() {
   };
 
   const cancelPostPending = () => {
+    if (postExploreReqId) {
+      cancelExploreRequest(postExploreReqId);
+      postExploreReqId = null;
+    }
     // Only abort — never null `postAbort` here so `finally` always releases `postBusy`.
     postAbort?.abort();
   };
@@ -1362,6 +1390,8 @@ export function DrillView() {
     loadAbort = null;
     loadSeq++;
     activeTurnRef = null;
+    activeExploreReqId = null;
+    postExploreReqId = null;
     activeAbort?.abort();
     postAbort?.abort();
     clearAdvanceTimer();
@@ -2331,6 +2361,7 @@ export function DrillView() {
   const executeBeatRequest = async (opts: {
     modeExplore: boolean;
     explorationId?: string | null;
+    clientReqId?: string;
     frontier: ReturnType<typeof activeFrontier>;
     unitRep: ReturnType<typeof rep>;
     attemptId?: string;
@@ -2401,6 +2432,7 @@ export function DrillView() {
       const priorAfterFirst = cleanPrior.length === 0 ? [] : turns.slice(1);
       const res = await exploreDrill(
         {
+          ...(opts.clientReqId ? { client_req_id: opts.clientReqId } : {}),
           exploration_id: opts.explorationId ?? null,
           mode: "explore",
           initial,
@@ -2458,87 +2490,27 @@ export function DrillView() {
     }
 
     const r = opts.unitRep;
-    if (!r) return null;
+    if (!r || !opts.attemptId) return null;
 
-    if (opts.attemptId) {
-      const intent: "clarify" | "check" | "reveal" = opts.clarify
-        ? "clarify"
-        : opts.showPivot
-          ? "reveal"
-          : "check";
-      const res = await submitAttemptTurn(
-        opts.attemptId,
-        {
-          ...(opts.turnId ? { turn_id: opts.turnId } : {}),
-          ...(typeof opts.expectedRevision === "number" ? { expected_revision: opts.expectedRevision } : {}),
-          ...(r.exercise_id ? { exercise_id: r.exercise_id } : {}),
-          intent,
-          unit_id: r.unit_id,
-          depth: r.depth,
-          prompt: r.prompt,
-          text: opts.payloadText,
-          ...(opts.submittedStarter ? { submitted_starter: true } : {}),
-          ...(r.modality ? { modality: r.modality } : {}),
-          ...(r.bundled_unit_ids && r.bundled_unit_ids.length > 0 ? { bundled_unit_ids: r.bundled_unit_ids } : {}),
-          sketch_data_url: opts.sketch,
-          latency_ms: opts.latencyMs,
-          hints_used: opts.showPivot ? 1 : 0,
-        },
-        opts.signal,
-        opts.onDelta,
-        opts.onStatus,
-      );
-      return { kind: "drill", res };
-    }
-
-    if (cleanPrior.length === 0) {
-      const res = await checkDrill(
-        {
-          ...(opts.attemptId ? { attempt_id: opts.attemptId } : {}),
-          ...(r.exercise_id ? { exercise_id: r.exercise_id } : {}),
-          unit_id: r.unit_id,
-          depth: r.depth,
-          prompt: r.prompt,
-          attempt: opts.payloadText,
-          ...(opts.showPivot ? { show_pivot: true } : {}),
-          ...(opts.clarify ? { clarify: true } : {}),
-          ...(opts.submittedStarter ? { submitted_starter: true } : {}),
-          ...(r.modality ? { modality: r.modality } : {}),
-          ...(r.bundled_unit_ids && r.bundled_unit_ids.length > 0 ? { bundled_unit_ids: r.bundled_unit_ids } : {}),
-          sketch_data_url: opts.sketch,
-          latency_ms: opts.latencyMs,
-          hints_used: opts.showPivot ? 1 : 0,
-        },
-        opts.signal,
-        opts.onDelta,
-        opts.onStatus,
-      );
-      return { kind: "drill", res };
-    }
-
-    const first = cleanPrior[0]!;
-    const middleTurns: { role: "user" | "assistant"; text: string }[] = [];
-    for (const b of cleanPrior.slice(1)) {
-      const u = beatUserPayload(b);
-      if (u) middleTurns.push({ role: "user", text: u });
-      if (b.coach) middleTurns.push({ role: "assistant", text: b.coach });
-    }
-    const res = await askDrillFollowUp(
+    const intent: "clarify" | "check" | "reveal" = opts.clarify
+      ? "clarify"
+      : opts.showPivot
+        ? "reveal"
+        : "check";
+    const res = await submitAttemptTurn(
+      opts.attemptId,
       {
-        ...(opts.attemptId ? { attempt_id: opts.attemptId } : {}),
+        ...(opts.turnId ? { turn_id: opts.turnId } : {}),
+        ...(typeof opts.expectedRevision === "number" ? { expected_revision: opts.expectedRevision } : {}),
         ...(r.exercise_id ? { exercise_id: r.exercise_id } : {}),
+        intent,
         unit_id: r.unit_id,
         depth: r.depth,
         prompt: r.prompt,
-        attempt: beatUserPayload(first),
-        feedback: first.coach,
-        turns: middleTurns,
-        question: opts.payloadText,
+        text: opts.payloadText,
+        ...(opts.submittedStarter ? { submitted_starter: true } : {}),
         ...(r.modality ? { modality: r.modality } : {}),
         ...(r.bundled_unit_ids && r.bundled_unit_ids.length > 0 ? { bundled_unit_ids: r.bundled_unit_ids } : {}),
-        ...(opts.showPivot ? { show_pivot: true } : {}),
-        ...(opts.clarify ? { clarify: true } : {}),
-        ...(opts.submittedStarter ? { submitted_starter: true } : {}),
         sketch_data_url: opts.sketch,
         latency_ms: opts.latencyMs,
         hints_used: opts.showPivot ? 1 : 0,
@@ -2573,7 +2545,7 @@ export function DrillView() {
       : showPivot
         ? prevDraft || "Show answer."
         : prevDraft;
-    const rawCitations = snapshot(citations());
+    const rawCitations = hasOverride ? [] : snapshot(citations());
     const pendingCitations: Citation[] = rawCitations;
     const payloadText = formatCitedMessage(pendingCitations, text);
     const priorBeats = snapshot(beats());
@@ -2592,11 +2564,14 @@ export function DrillView() {
 
     const pendingId = uuidv7();
     const turnId = !modeExplore && !frontier ? uuidv7() : undefined;
+    const exploreReqId = modeExplore ? uuidv7() : undefined;
     activeTurnRef = attemptId && turnId ? { attemptId, turnId } : null;
+    activeExploreReqId = exploreReqId ?? null;
     const expectedRevision = !modeExplore && !frontier ? practice.state.sessions[ownerKey]?.revision : undefined;
     const pendingBeat: Beat = {
       user: text,
       ...(beatKind ? { kind: beatKind } : {}),
+      ...(showPivot ? { showPivot: true } : {}),
       ...(pendingCitations.length > 0 ? { citations: pendingCitations } : {}),
       coach: "",
       pending: true,
@@ -2607,15 +2582,19 @@ export function DrillView() {
     if (isFreshExplore) {
       practice.updateExplore((d) => {
         d.beats.push(pendingBeat);
-        d.draft = "";
-        d.citations = [];
+        if (!hasOverride) {
+          d.draft = "";
+          d.citations = [];
+        }
       });
     } else {
       practice.updateUnitSession(ownerKey, (d) => {
         if (!clarify && latencyMs !== null) d.activeMs = latencyMs;
         d.beats.push(pendingBeat);
-        if (!clarify) d.draft = "";
-        d.citations = [];
+        if (!hasOverride) {
+          if (!clarify) d.draft = "";
+          d.citations = [];
+        }
       });
     }
     requestAnimationFrame(() => {
@@ -2645,6 +2624,7 @@ export function DrillView() {
       const out = await executeBeatRequest({
         modeExplore,
         explorationId: savedExp?.id ?? null,
+        clientReqId: exploreReqId,
         frontier,
         unitRep,
         attemptId,
@@ -2667,8 +2647,8 @@ export function DrillView() {
           const idx = list.findIndex((b) => b.pending && b.pendingId === pendingId);
           if (idx >= 0) list.splice(idx, 1);
         });
-        if (!disposed) {
-          setDraftFor(ownerKey, hasOverride ? prevDraft : text);
+        if (!disposed && !hasOverride) {
+          setDraftFor(ownerKey, text);
           if (rawCitations.length > 0) {
             updateCitationsFor(ownerKey, (list) => {
               if (list.length === 0) list.push(...rawCitations);
@@ -2761,8 +2741,8 @@ export function DrillView() {
           const idx = list.findIndex((b) => b.pending && b.pendingId === pendingId);
           if (idx >= 0) list.splice(idx, 1);
         });
-        if (!disposed) {
-          setDraftFor(ownerKey, hasOverride ? prevDraft : text);
+        if (!disposed && !hasOverride) {
+          setDraftFor(ownerKey, text);
           if (rawCitations.length > 0) {
             updateCitationsFor(ownerKey, (list) => {
               if (list.length === 0) list.push(...rawCitations);
@@ -2775,9 +2755,11 @@ export function DrillView() {
       const failedBeat: Beat = {
         user: text,
         ...(beatKind ? { kind: beatKind } : {}),
+        ...(showPivot ? { showPivot: true } : {}),
         ...(pendingCitations.length > 0 ? { citations: pendingCitations } : {}),
         ...(turnId ? { turnId } : {}),
         ...(typeof expectedRevision === "number" ? { expectedRevision } : {}),
+        ...(isResumableTurnError(e) ? { interrupted: true } : {}),
         coach: e instanceof Error ? e.message : "Could not check that reply just now.",
         failed: true,
       };
@@ -2794,6 +2776,7 @@ export function DrillView() {
       if (activeAbort === ctrl) {
         activeAbort = null;
         activeTurnRef = null;
+        activeExploreReqId = null;
         if (!disposed) setBusy(false);
       }
     }
@@ -2802,6 +2785,7 @@ export function DrillView() {
   const retryBeat = async (beatIdx: number) => {
     if (busy()) return;
     const ownerKey = sessionKey();
+    const isFreshExplore = isExplore();
     const modeExplore = isExploreMode();
     const savedExp = activeExploration();
     const frontier = activeFrontier();
@@ -2811,6 +2795,7 @@ export function DrillView() {
     if (!target || target.pending) return;
 
     const priorBeats = allBeats.slice(0, beatIdx);
+    const capturedChecks: CapturedCheckResult[] = modeExplore ? collectUnsentCheckResults(priorBeats) : [];
     const pendingCitations = target.citations ?? [];
     const testMe = Boolean(frontier && target.user === "Test me" && pendingCitations.length === 0 && !target.sketch);
     const payloadText = testMe ? "Test me on the core ideas." : formatCitedMessage(pendingCitations, target.user);
@@ -2821,6 +2806,7 @@ export function DrillView() {
 
     const pendingId = uuidv7();
     const retryTurnId = !modeExplore && !frontier ? target.turnId || uuidv7() : undefined;
+    const exploreReqId = modeExplore ? uuidv7() : undefined;
     const retryExpectedRevision =
       !modeExplore && !frontier
         ? typeof target.expectedRevision === "number"
@@ -2830,6 +2816,7 @@ export function DrillView() {
     const ctrl = new AbortController();
     activeAbort = ctrl;
     activeTurnRef = attemptId && retryTurnId ? { attemptId, turnId: retryTurnId } : null;
+    activeExploreReqId = exploreReqId ?? null;
     setBusy(true);
     setError(null);
 
@@ -2842,6 +2829,7 @@ export function DrillView() {
           ...(retryTurnId ? { turnId: retryTurnId } : {}),
           ...(typeof retryExpectedRevision === "number" ? { expectedRevision: retryExpectedRevision } : {}),
           failed: false,
+          interrupted: undefined,
           coach: "",
         };
       }
@@ -2869,6 +2857,7 @@ export function DrillView() {
       const out = await executeBeatRequest({
         modeExplore,
         explorationId: savedExp?.id ?? null,
+        clientReqId: exploreReqId,
         frontier,
         unitRep,
         attemptId,
@@ -2876,9 +2865,11 @@ export function DrillView() {
         expectedRevision: retryExpectedRevision,
         latencyMs,
         priorBeats,
+        checkResults: capturedChecks.map((c) => c.result),
         payloadText,
         sketch: target.sketch ?? null,
         testMe,
+        showPivot: Boolean(target.showPivot),
         clarify: target.kind === "clarify",
         submittedStarter: target.kind === "starter",
         signal: ctrl.signal,
@@ -2918,25 +2909,33 @@ export function DrillView() {
       const added = out.kind === "drill" ? out.res.added_units : out.added;
       const failed = out.kind === "drill" ? Boolean(out.res.failed) : out.failed;
 
-      updateBeatsFor(ownerKey, (list) => {
-        if (list[beatIdx]) {
-          list[beatIdx] = {
-            user: target.user,
-            ...(target.kind ? { kind: target.kind } : {}),
-            ...(pendingCitations.length > 0 ? { citations: pendingCitations } : {}),
-            ...(target.sketch ? { sketch: target.sketch } : {}),
-            coach: message,
-            ...(question ? { question } : {}),
-            ...(check ? { check } : {}),
-            ...(checkContext ? { checkContext } : {}),
-            ...(checks && checks.length > 0 ? { checks } : {}),
-            ...(branches && branches.length > 0 ? { branches } : {}),
-            ...(annotations && annotations.length > 0 ? { annotations } : {}),
-            ...(added && added.length > 0 ? { added } : {}),
-            ...(failed ? { failed: true } : {}),
-          };
-        }
-      });
+      const settled: Beat = {
+        user: target.user,
+        ...(target.kind ? { kind: target.kind } : {}),
+        ...(pendingCitations.length > 0 ? { citations: pendingCitations } : {}),
+        ...(target.sketch ? { sketch: target.sketch } : {}),
+        coach: message,
+        ...(question ? { question } : {}),
+        ...(check ? { check } : {}),
+        ...(checkContext ? { checkContext } : {}),
+        ...(checks && checks.length > 0 ? { checks } : {}),
+        ...(branches && branches.length > 0 ? { branches } : {}),
+        ...(annotations && annotations.length > 0 ? { annotations } : {}),
+        ...(added && added.length > 0 ? { added } : {}),
+        ...(failed ? { failed: true } : {}),
+      };
+      if (out.kind === "explore" && out.exploration && isFreshExplore && !failed) {
+        practice.promoteExploreToSaved(out.exploration, settled);
+      } else {
+        updateBeatsFor(ownerKey, (list) => {
+          if (!failed && capturedChecks.length > 0) {
+            markCapturedCheckResultsSent(list, capturedChecks);
+          }
+          if (list[beatIdx]) {
+            list[beatIdx] = settled;
+          }
+        });
+      }
       if (out.kind === "explore" && frontier && out.demonstratedCruxes) {
         practice.updateFrontierDemonstrated(frontier.id, out.demonstratedCruxes);
       }
@@ -2967,6 +2966,7 @@ export function DrillView() {
             ...target,
             pending: false,
             failed: true,
+            ...(aborted ? {} : isResumableTurnError(e) ? { interrupted: true } : { interrupted: undefined }),
             coach: aborted ? prevMsg : e instanceof Error ? e.message : "Could not check that reply just now.",
           };
         }
@@ -2975,6 +2975,7 @@ export function DrillView() {
       if (activeAbort === ctrl) {
         activeAbort = null;
         activeTurnRef = null;
+        activeExploreReqId = null;
         if (!disposed) setBusy(false);
       }
     }
@@ -2990,11 +2991,7 @@ export function DrillView() {
     if (list.length === 0) return;
     const lastIdx = list.length - 1;
     const last = list[lastIdx];
-    if (!last || last.pending || !last.failed || !last.turnId) return;
-    const msg = last.coach || "";
-    if (!/interrupted|stream ended|failed to fetch|load failed|network|turn already in progress|timed out/i.test(msg)) {
-      return;
-    }
+    if (!last || last.pending || !last.failed || !last.turnId || !last.interrupted) return;
     const resumeKey = `${sessionKey()}:${last.turnId}`;
     if (autoResumedTurnKeys.has(resumeKey)) return;
     autoResumedTurnKeys.add(resumeKey);
@@ -3433,8 +3430,10 @@ export function DrillView() {
     }
 
     const pendingId = uuidv7();
+    const postReqId = uuidv7();
     const ctrl = new AbortController();
     postAbort = ctrl;
+    postExploreReqId = postReqId;
     setCitePill(null);
     setCiteEditor(null);
     setPostBusy(true);
@@ -3451,8 +3450,10 @@ export function DrillView() {
       if (typeof retryIdx === "number" && retryIdx >= 0 && retryIdx < d.postBeats.length) {
         d.postBeats[retryIdx] = pendingBeat;
       } else {
-        d.postInput = "";
-        d.citations = [];
+        if (!hasOverride) {
+          d.postInput = "";
+          d.citations = [];
+        }
         d.postBeats.push(pendingBeat);
       }
     });
@@ -3463,6 +3464,7 @@ export function DrillView() {
     try {
       const res = await exploreDrill(
         {
+          client_req_id: postReqId,
           mode: "post_rep",
           initial: `Completed practice on: ${r.prompt} (Unit: ${r.text})${mcqExploreContext()}`,
           turns: priorTurns,
@@ -3535,18 +3537,6 @@ export function DrillView() {
           }
         });
       }
-      if (res.exploration && !res.failed && !(fix && fix.changes.length > 0)) {
-        // Auto-promote conceptual post-pass follow-ups into a saved Exploration carrying the full drill history.
-        const promotedBeats: Beat[] = [...promotedHistoryBeats, resolved];
-        practice.promotePostFollowUpToExploration(ownerKey, res.exploration, promotedBeats);
-        void practice.refreshQueue({ preserveOrder: true });
-        requestAnimationFrame(() => {
-          autoGrow();
-          scrollPadIntoView();
-          textarea?.focus();
-        });
-        return;
-      }
       practice.updateUnitSession(ownerKey, (d) => {
         if (typeof res.revision === "number") d.revision = res.revision;
         if (!res.failed && capturedChecks.length > 0) {
@@ -3571,8 +3561,10 @@ export function DrillView() {
         const idx = d.postBeats.findIndex((b) => b.pending && b.pendingId === pendingId);
         if (aborted && typeof retryIdx !== "number") {
           if (idx >= 0) d.postBeats.splice(idx, 1);
-          if (!d.postInput) d.postInput = q;
-          if (d.citations.length === 0 && pendingCitations.length > 0) d.citations.push(...pendingCitations);
+          if (!hasOverride) {
+            if (!d.postInput) d.postInput = q;
+            if (d.citations.length === 0 && pendingCitations.length > 0) d.citations.push(...pendingCitations);
+          }
         } else if (idx >= 0) {
           d.postBeats[idx] = {
             user: q,
@@ -3588,6 +3580,7 @@ export function DrillView() {
     } finally {
       if (postAbort === ctrl) {
         postAbort = null;
+        postExploreReqId = null;
         if (!disposed) setPostBusy(false);
       }
     }
@@ -3681,20 +3674,6 @@ export function DrillView() {
       if (!disposed) setError(e instanceof Error ? e.message : "Could not open exploration.");
     } finally {
       if (!disposed) setBranchingExplore(false);
-    }
-  };
-
-  const triggerManualCrystallize = async () => {
-    const exp = activeExploration();
-    if (!exp || crystallizing() || busy()) return;
-    setCrystallizing(true);
-    setError(null);
-    try {
-      await practice.crystallizeExplorationById(exp.id, { throwOnError: true });
-    } catch (e) {
-      if (!disposed) setError(e instanceof Error ? e.message : "Could not save practice units just now.");
-    } finally {
-      if (!disposed) setCrystallizing(false);
     }
   };
 
@@ -4148,7 +4127,6 @@ export function DrillView() {
                                     "v2-mcq-option": true,
                                     "is-selected": isPicked(),
                                     "is-correct": isCorrect(),
-                                    "is-wrong-pick": isWrongPick(),
                                     "is-locked": true,
                                   }}
                                   aria-disabled="true"
@@ -4328,7 +4306,6 @@ export function DrillView() {
                               "is-selected": selected(),
                               "is-pending": isPending(),
                               "is-correct": isCorrect(),
-                              "is-wrong-pick": isWrongPick(),
                               "is-locked": !mcqOpen(),
                             }}
                             role="button"
@@ -4414,7 +4391,6 @@ export function DrillView() {
                         class={{
                           "v2-beat-coach": true,
                           "v2-mcq-verdict": true,
-                          "v2-gate-verdict": isGateVerdict(),
                           "is-pass": isPass(),
                           "is-missed": !isPass() && !isRevealedStyle(),
                           "is-revealed": isRevealedStyle(),
@@ -4551,7 +4527,7 @@ export function DrillView() {
                   isCoachMessageRedundant(beat.coach, beat.annotations ?? []);
 
                 return (
-                  <div class={{ "v2-beat": true, "is-passed": isFinalPass(), "is-editing": isEditing() }}>
+                  <div class={{ "v2-beat": true, "is-passed": isFinalPass() }}>
                     <Show
                       when={!isEditing()}
                       fallback={
@@ -4689,7 +4665,6 @@ export function DrillView() {
                             <div
                               class={{
                                 "v2-beat-user": true,
-                                "has-pins": annoSummary().matchedCount > 0,
                                 "is-work": isWorkBeat(),
                                 "can-edit": canEdit(),
                               }}
@@ -4829,7 +4804,8 @@ export function DrillView() {
                             checkResult={beat.checkResult}
                             checkResults={beat.checkResults}
                             branches={beat.branches}
-                            laterBeats={beats().slice(idx() + 1)}
+                            allBeats={beats()}
+                            beatIdx={idx()}
                             isLatest={idx() === beats().length - 1}
                             busy={busy()}
                             onSelectChoice={(chk, cIdx, choice) => selectBeatCheckChoice("beats", idx(), chk, cIdx, choice)}
@@ -4967,7 +4943,8 @@ export function DrillView() {
                             checkResult={beat.checkResult}
                             checkResults={beat.checkResults}
                             branches={beat.branches}
-                            laterBeats={postBeats().slice(idx() + 1)}
+                            allBeats={postBeats()}
+                            beatIdx={idx()}
                             isLatest={idx() === postBeats().length - 1}
                             busy={postBusy()}
                             onSelectChoice={(chk, cIdx, choice) => selectBeatCheckChoice("post", idx(), chk, cIdx, choice)}
@@ -5215,7 +5192,7 @@ export function DrillView() {
                   >
                     <For each={blanks()?.parsed.lines ?? []}>
                       {(line) => (
-                        <div class={{ "v2-blank-row": true, "has-marker": Boolean(line.marker) }}>
+                        <div class="v2-blank-row">
                           <Show when={line.marker}>
                             <span class="v2-blank-marker" aria-hidden="true">
                               {line.marker}

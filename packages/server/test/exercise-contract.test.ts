@@ -2597,5 +2597,56 @@ describe("ExerciseV2 contract & server-owned turn decision engine (Slices 1-3)",
       isJson: false,
       closed: false,
     });
+
+    // Regression: validateExploreChecks never emits duplicate IDs when some checks supply explicit IDs (e.g. ["c2", undefined])
+    const uniqueDeck = validateExploreChecks([
+      {
+        id: "c2",
+        difficulty: "easy",
+        prompt: "First check with explicit c2",
+        choices: [
+          { id: "a", text: "A", why: "Right" },
+          { id: "b", text: "B", why: "Wrong" },
+        ],
+        answer_id: "a",
+      },
+      {
+        difficulty: "hard",
+        prompt: "Second check without explicit id",
+        choices: [
+          { id: "a", text: "A", why: "Right" },
+          { id: "b", text: "B", why: "Wrong" },
+        ],
+        answer_id: "a",
+      },
+    ]);
+    expect(uniqueDeck.map((c) => c.id)).toEqual(["c2", "c1"]);
+
+    // Regression: validateExploreBranches preserves titles starting with digits like "3D rotations" while stripping list markers.
+    const digitBranches = validateExploreBranches([
+      { title: "3D rotations", detail: "Compare SO(3) with unit quaternions." },
+      { title: "1. Jacobian determinant", detail: "Why volume scales by |det J|." },
+      "- Limiting case",
+    ]);
+    expect(digitBranches).toEqual([
+      { title: "3D rotations", detail: "Compare SO(3) with unit quaternions." },
+      { title: "Jacobian determinant", detail: "Why volume scales by |det J|." },
+      { title: "Limiting case" },
+    ]);
+
+    // Regression: formatCheckResultsXml preserves all 8 sanitized results (matching sanitizeExploreCheckResults cap).
+    const eightClean = sanitizeExploreCheckResults(
+      Array.from({ length: 10 }, (_, i) => ({
+        check_id: `c${i + 1}`,
+        difficulty: "easy" as const,
+        prompt: `Check ${i + 1}`,
+        picked_id: "a",
+        picked_text: `Choice ${i + 1}`,
+        correct: true,
+      })),
+    );
+    expect(eightClean).toHaveLength(8);
+    const eightXml = formatCheckResultsXml(eightClean);
+    expect((eightXml.match(/<check /g) ?? []).length).toBe(8);
   });
 });

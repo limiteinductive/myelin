@@ -96,7 +96,7 @@ export interface ExploreCheckResult {
   answer_text?: string;
 }
 
-export interface StoredTurnDto {
+interface StoredTurnDto {
   id?: string;
   revision?: number;
   user: string;
@@ -118,7 +118,7 @@ export interface StoredTurnDto {
   };
 }
 
-export interface ActiveAttempt {
+interface ActiveAttempt {
   attempt_id: string;
   exercise_id?: string;
   unit_id: string;
@@ -137,7 +137,7 @@ export interface ActiveAttempt {
   updated_at: number;
 }
 
-export interface RecentAttempt {
+interface RecentAttempt {
   attempt_id: string;
   unit_id: string;
   depth: Depth;
@@ -366,7 +366,7 @@ async function req<T>(url: string, init?: RequestInit): Promise<T> {
   try {
     r = await fetch(url, { credentials: "same-origin", ...init });
   } catch (err) {
-    // Mobile Chrome / Cloudflare quick tunnels often reject the first request after sleep on a stale pooled socket.
+    // Mobile Chrome / Cloudflare quick tunnels often reject the first GET after sleep on a stale pooled socket.
     if (isGet && err instanceof TypeError && !init?.signal?.aborted) {
       await sleepOrAbort(500, init?.signal);
       r = await fetch(url, { credentials: "same-origin", ...init });
@@ -374,17 +374,18 @@ async function req<T>(url: string, init?: RequestInit): Promise<T> {
       throw err;
     }
   }
-  const body = (await r.json().catch(() => ({}))) as T & { error?: string };
-  if (!r.ok) throw new SendError(body.error ?? `HTTP ${r.status}`, r.status);
-  return body;
+  if (!r.ok) {
+    const errBody = (await r.json().catch(() => ({}))) as { error?: string };
+    throw new SendError(errBody.error ?? `HTTP ${r.status}`, r.status);
+  }
+  return (await r.json()) as T;
 }
 
 /**
  * Calls a streaming-capable endpoint with `?stream=1`, delivering partial coach prose via `onDelta`
  * while holding back the final structured payload until the SSE `done` event arrives.
  * Falls back cleanly to plain JSON when the server returns `application/json` (e.g. idempotent cache hit).
- * Automatically retries transient mobile/5G disconnects on idempotent endpoints (and fast stale-socket
- * `TypeError`s before any headers arrive on non-idempotent endpoints).
+ * Automatically retries transient mobile/5G disconnects ONLY on server-enforced idempotent endpoints.
  */
 async function reqStream<T>(
   url: string,
@@ -413,14 +414,11 @@ async function reqStream<T>(
   const sep = url.includes("?") ? "&" : "?";
   const streamUrl = `${url}${sep}stream=1`;
   const idempotent = Boolean(opts?.idempotent);
-  const backoffs = idempotent ? [700, 1800, 3500] : [600];
+  const backoffs = idempotent ? [700, 1800, 3500] : [];
 
   for (let attempt = 0; attempt <= backoffs.length; attempt++) {
-    const attemptStart = Date.now();
-    let gotResponseHeaders = false;
     try {
       const r = await fetch(streamUrl, { credentials: "same-origin", ...init });
-      gotResponseHeaders = true;
       if (!r.ok) {
         const body = (await r.json().catch(() => ({}))) as { error?: string };
         throw new SendError(body.error ?? `HTTP ${r.status}`, r.status);
@@ -486,7 +484,7 @@ async function reqStream<T>(
           let splitIdx = buf.search(/\r?\n\r?\n/);
           while (splitIdx !== -1) {
             const frame = buf.slice(0, splitIdx);
-            const delim = buf.slice(idxOrZero(splitIdx, buf)).match(/^\r?\n\r?\n/)?.[0].length ?? 2;
+            const delim = buf.slice(splitIdx).match(/^\r?\n\r?\n/)?.[0].length ?? 2;
             buf = buf.slice(splitIdx + delim);
             if (frame.trim()) processFrame(frame);
             splitIdx = buf.search(/\r?\n\r?\n/);
@@ -503,11 +501,7 @@ async function reqStream<T>(
       }
       return donePayload;
     } catch (err) {
-      const canRetry =
-        attempt < backoffs.length &&
-        (idempotent
-          ? isTransientTransportError(err, init.signal)
-          : !gotResponseHeaders && err instanceof TypeError && !init.signal?.aborted && Date.now() - attemptStart < 2500);
+      const canRetry = idempotent && attempt < backoffs.length && isTransientTransportError(err, init.signal);
       if (!canRetry) throw err;
       onStatus?.("Reconnecting…");
       await waitUntilActiveNetwork(init.signal);
@@ -515,10 +509,6 @@ async function reqStream<T>(
     }
   }
   throw new SendError("Stream ended before response completed.", 502);
-}
-
-function idxOrZero(idx: number, _buf: string): number {
-  return idx >= 0 ? idx : 0;
 }
 
 export interface DependencyLensNode {
@@ -660,6 +650,7 @@ export function tidyDraft(text: string, signal?: AbortSignal): Promise<{ text: s
 
 export function exploreDrill(
   payload: {
+    client_req_id?: string;
     exploration_id?: string | null;
     mode?: "explore" | "post_rep";
     initial: string;
@@ -694,6 +685,17 @@ export function exploreDrill(
     onDelta,
     onStatus,
   );
+}
+
+/** Explicitly cancels an in-flight `/api/drill/explore` request on the server (distinct from passive mobile lock). */
+export function cancelExploreRequest(clientReqId: string): void {
+  void fetch("/api/drill/explore/cancel", {
+    method: "POST",
+    credentials: "same-origin",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ client_req_id: clientReqId }),
+    keepalive: true,
+  }).catch(() => {});
 }
 
 export function fetchExplorations(
@@ -872,41 +874,6 @@ export function submitMcqChoice(
     body: JSON.stringify(payload),
     signal,
   });
-}
-
-export function checkDrill(
-  payload: {
-    attempt_id?: string;
-    exercise_id?: string;
-    unit_id: string;
-    depth: Depth;
-    prompt: string;
-    attempt: string;
-    show_pivot?: boolean;
-    clarify?: boolean;
-    submitted_starter?: boolean;
-    modality?: RepModality;
-    bundled_unit_ids?: string[];
-    sketch_data_url?: string | null;
-    history?: { attempt: string; feedback: string }[];
-    latency_ms: number | null;
-    hints_used: number;
-  },
-  signal?: AbortSignal,
-  onDelta?: (text: string) => void,
-  onStatus?: (label: string | null) => void,
-): Promise<CheckDrillResponse> {
-  return reqStream<CheckDrillResponse>(
-    "/api/drill/check",
-    {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify(payload),
-      signal,
-    },
-    onDelta,
-    onStatus,
-  );
 }
 
 export function askDrillFollowUp(
