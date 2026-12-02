@@ -1775,21 +1775,17 @@ body,
 .v2-turn-fold:hover .v2-turn-fold-hint {
   color: var(--v2-ink-2);
 }
-.v2-turn-fold-hide {
-  appearance: none;
-  align-self: flex-start;
-  border: 0;
-  background: transparent;
-  padding: 0 0 2px;
-  margin: -4px 0 0;
-  font: var(--v2-type-meta);
-  letter-spacing: var(--v2-track-meta);
-  color: var(--v2-ink-3);
+.v2-verdict-body.is-collapsible {
+  padding: 6px 10px;
+  margin: -6px -10px;
+  border-radius: 8px;
   cursor: pointer;
-  transition: color 120ms ease;
+  transition: background-color 140ms ease;
 }
-.v2-turn-fold-hide:hover {
-  color: var(--v2-ink-1);
+@media (hover: hover) {
+  .v2-verdict-body.is-collapsible:hover {
+    background: color-mix(in srgb, var(--v2-quiet-fill) 55%, transparent);
+  }
 }
 
 /* ---------- Drill View (Micro-Production Flow) ---------- */
@@ -4476,36 +4472,25 @@ body,
 }
 
 /* ---------- Right Rail: The Memory Horizon ----------
-   One story, read top to bottom: what to do now, where every unit sits in time, the way into
-   the Overview. It is set in ONE row grammar so nothing in it has to be decoded twice:
-
-     [mark]  label ...................................... figure
-
-   - Two axes on the left, one on the right. Marks (posture dot, bucket keys, verdict check,
-     link chevron) hang in an 8px gutter on --v2-rail-pad; every label starts --rp-indent in;
-     every figure and the one button end on the right pad. Each row is justified to both
-     edges, so the panel has no ragged, left-heavy lines.
-   - One focal point: the posture (body, medium). Figures and the link are label size; the
-     caption is the single meta voice.
-   - Spacing is a strict 4px scale. Ink to ink: 4 from the posture to its caption, 20 on to the
-     line, 12 from the line to its ledger, 24px rows, and 16 either side of the sum rule.
-   - Colour: the line runs from ink (due now) to faint (this week) and ends in green (not due
-     for a week or more). The only other tint is the posture dot.
-   - The one clickable row is an inset hover surface: it bleeds --rp-inset past both axes and
-     pads its content back by the same amount. The rule above it belongs to .rp-foot. */
+   One story, read top to bottom:
+     1. the bar: the one action worth taking now, or a quiet band of the same size when there is none;
+     2. one line under it: what is due now, split by kind (a card's verdict swaps in, 0px shift);
+     3. the scale: one mark per unit, set along time from now to later. Ticks step down in height
+        (now, today, this week, later) and ink weight carries kind (shaky full, review mid, new
+        faint). Hovering a group or a word in the line lights its marks and rewrites the readout;
+     4. the way into the Overview;
+     5. units added to practice from this thread (exploration only).
+   Monochrome throughout: ink and its opacity, never a hue, except the verdict line. */
 .rp-rail {
   --rp-ease: cubic-bezier(0.22, 1, 0.36, 1);
-  --rp-inset: 12px;
-  --rp-surface-radius: 8px;
-  --rp-mark: 8px;
-  --rp-indent: 16px;
+  --rp-mark-w: 2px;
+  --rp-mark-gap: 1px;
 }
 
-/* With no toggle to clear, the head row (28px) sits on the top bar's own line: 12px of padding
-   plus the rail's 1px edge centres it on the same axis as the bar's 28px icons. The floating
+/* The 40px bar sits on the top bar's axis: 6px of padding plus the rail's 1px edge. The floating
    narrow-screen card keeps its even inner margin instead. */
 .rp-horizon {
-  padding-top: 12px;
+  padding-top: 6px;
   transition: opacity 240ms var(--rp-ease);
 }
 .v2-rail.is-overlay .rp-horizon {
@@ -4519,414 +4504,352 @@ body,
   opacity: 1;
 }
 
-/* The single meta voice: caption and head aside. */
-.rp-hz-cap,
-.rp-hz-aside {
-  font: var(--v2-type-meta);
+/* 1. The bar */
+.rp-bar {
+  appearance: none;
+  box-sizing: border-box;
+  width: 100%;
+  height: 40px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin: 0;
+  padding: 0 14px;
+  border: 0;
+  border-radius: var(--v2-radius-cell);
+  font: var(--v2-type-label);
+  font-variant-numeric: tabular-nums;
+  text-align: left;
+  white-space: nowrap;
+}
+.rp-bar-k,
+.rp-bar-v {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.rp-bar-v {
+  flex-shrink: 0;
+  max-width: 60%;
   font-weight: 400;
+}
+.rp-bar.is-action {
+  background: var(--v2-ink-1);
+  color: var(--v2-bg);
+  font-weight: 600;
+  cursor: pointer;
+  transition: background-color 140ms ease;
+}
+.rp-bar.is-action .rp-bar-v {
+  color: color-mix(in srgb, var(--v2-bg) 62%, transparent);
+}
+.rp-bar.is-action:hover {
+  background: color-mix(in srgb, var(--v2-ink-1) 86%, var(--v2-bg));
+}
+.rp-bar.is-action:focus {
+  outline: none;
+}
+.rp-bar.is-action:focus-visible {
+  outline: 2px solid var(--v2-border-strong);
+  outline-offset: 2px;
+}
+.rp-bar.is-status {
+  background: var(--v2-quiet-fill);
+  color: var(--v2-ink-1);
+  font-weight: 500;
+  cursor: default;
+}
+.rp-bar.is-status .rp-bar-v {
+  color: var(--v2-ink-3);
+}
+
+/* 2. The split line: fixed height, one line, so a verdict swapping in moves nothing. */
+.rp-line {
+  height: 18px;
+  margin-top: 10px;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  text-align: center;
+  font: var(--v2-type-meta);
+  line-height: 18px;
   letter-spacing: var(--v2-track-meta);
   font-variant-numeric: tabular-nums;
   color: var(--v2-ink-3);
 }
-
-/* 1. Now: the posture is the panel's headline; its action ends the row on the right axis. */
-.rp-hz-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  min-height: 28px;
-}
-.rp-hz-stance {
-  display: inline-flex;
-  align-items: center;
-  gap: calc(var(--rp-indent) - var(--rp-mark));
-  min-width: 0;
-  font: var(--v2-type-body);
+.rp-line b {
   font-weight: 500;
-  line-height: 24px;
-  letter-spacing: -0.01em;
-  color: var(--v2-ink-1);
-  white-space: nowrap;
+  color: var(--v2-ink-2);
 }
-.rp-hz-stance.is-loading {
-  font-weight: 400;
+.rp-kind {
+  cursor: default;
+  transition: color 120ms ease;
+}
+.rp-kind + .rp-kind::before {
+  content: ", ";
   color: var(--v2-ink-3);
 }
-.rp-hz-dot {
-  box-sizing: content-box;
-  width: 6px;
-  height: 6px;
-  margin: 0 1px;
-  border-radius: 50%;
-  flex: none;
-  background: var(--v2-ink-3);
-}
-.rp-hz-stance.is-practice .rp-hz-dot {
-  background: var(--v2-warn);
-}
-.rp-hz-stance.is-balanced .rp-hz-dot {
-  background: var(--v2-ink-2);
-}
-.rp-hz-stance.is-explore .rp-hz-dot {
-  background: var(--v2-success);
-}
-.rp-hz-aside {
-  color: var(--v2-ink-2);
-  white-space: nowrap;
-}
-/* The rail's one button: a 28px outlined pill whose right edge is the figure axis. */
-.rp-hz-act {
-  appearance: none;
-  box-sizing: border-box;
-  flex: none;
-  height: 28px;
-  padding: 0 12px;
-  border: 1px solid var(--v2-border-strong);
-  border-radius: var(--rp-surface-radius);
-  background: transparent;
-  font: var(--v2-type-label);
+.rp-kind.is-hot,
+.rp-kind.is-hot b {
   color: var(--v2-ink-1);
-  white-space: nowrap;
-  cursor: pointer;
-  transition: background-color 120ms ease, border-color 120ms ease;
 }
-.rp-hz-act:hover {
-  background: var(--v2-quiet-fill);
-}
-.rp-hz-act:focus,
-.rp-hz-foot:focus {
-  outline: none;
-}
-.rp-hz-act:focus-visible,
-.rp-hz-foot:focus-visible {
-  outline: 1px solid var(--v2-border-strong);
-  outline-offset: 1px;
-}
-
-/* Caption: always two 20px lines tall (the read, then its detail), whether or not the second
-   line has anything to say, so a verdict swapping in moves nothing below it. The verdict check
-   hangs in the mark gutter, so the text does not move sideways either. */
-.rp-hz-cap {
-  position: relative;
-  display: flex;
-  flex-direction: column;
-  min-height: 40px;
-  margin-top: 4px;
-  padding-left: var(--rp-indent);
-  line-height: 20px;
-}
-.rp-hz-cap-lead {
-  min-height: 20px;
-  color: var(--v2-ink-2);
-  text-wrap: pretty;
-}
-.rp-hz-cap.is-verdict-pass .rp-hz-cap-lead {
+.rp-line.is-pass {
   color: color-mix(in srgb, var(--v2-success) 80%, var(--v2-ink-1));
 }
-.rp-hz-cap.is-verdict-again .rp-hz-cap-lead {
+.rp-line.is-again {
   color: var(--v2-warn-ink);
 }
-.rp-hz-check {
-  position: absolute;
-  left: -1px;
-  top: 5px;
-  color: var(--v2-success);
-}
 
-/* 2. Time: one 4px line with no track behind it, then the same four buckets as a ledger. Each
-   row's key is a short piece of its stretch of the line. */
-.rp-hz-sched {
+/* 3. The scale. Runs are drawn as one repeating gradient each, so a hundred marks cost no DOM.
+   Figures hang above their group without widening it; the fitted widths stay exact. */
+.rp-scale {
   margin-top: 20px;
 }
-.rp-hz-strip {
+.rp-scale-runs {
+  display: flex;
+  align-items: flex-end;
+  gap: 8px;
+  height: 50px;
+}
+.rp-zone {
+  position: relative;
+  flex: none;
+}
+.rp-zone-marks {
   display: flex;
   align-items: stretch;
-  gap: 2px;
-  height: 4px;
+  gap: var(--rp-mark-gap);
+  height: 10px;
 }
-.rp-hz-seg {
-  position: relative;
-  min-width: 4px;
-  height: 100%;
-  transition: flex-grow 260ms var(--rp-ease), opacity 160ms ease;
+.rp-zone.is-now .rp-zone-marks {
+  height: 32px;
 }
-/* A 4px line is too thin to hover, so each bucket's tip target reaches 6px above and below it. */
-.rp-hz-seg::after {
-  content: "";
+.rp-zone.is-today .rp-zone-marks {
+  height: 24px;
+}
+.rp-zone.is-week .rp-zone-marks {
+  height: 18px;
+}
+.rp-zone-fig {
   position: absolute;
-  inset: -6px 0;
-}
-.rp-hz-seg:first-child {
-  border-top-left-radius: 2px;
-  border-bottom-left-radius: 2px;
-}
-.rp-hz-seg:last-child {
-  border-top-right-radius: 2px;
-  border-bottom-right-radius: 2px;
-}
-.rp-hz-seg.is-now,
-.rp-hz-row.is-now .rp-hz-key {
-  background: color-mix(in srgb, var(--v2-fg) 68%, transparent);
-}
-.rp-hz-seg.is-today,
-.rp-hz-row.is-today .rp-hz-key {
-  background: color-mix(in srgb, var(--v2-fg) 38%, transparent);
-}
-.rp-hz-seg.is-week,
-.rp-hz-row.is-week .rp-hz-key {
-  background: color-mix(in srgb, var(--v2-fg) 18%, transparent);
-}
-.rp-hz-seg.is-long,
-.rp-hz-row.is-long .rp-hz-key {
-  background: color-mix(in srgb, var(--v2-success) 64%, transparent);
-}
-
-.rp-hz-ledger {
-  margin: 12px 0 0;
-  padding: 0;
-}
-.rp-hz-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  min-height: 24px;
-  font: var(--v2-type-label);
-  transition: opacity 160ms ease;
-}
-.rp-hz-row dt {
-  display: inline-flex;
-  align-items: center;
-  gap: calc(var(--rp-indent) - var(--rp-mark));
-  min-width: 0;
-  font-weight: 400;
-  color: var(--v2-ink-2);
-  white-space: nowrap;
-}
-.rp-hz-row dd {
-  margin: 0;
+  left: 0;
+  bottom: calc(100% + 4px);
+  font: var(--v2-type-meta);
+  line-height: 12px;
+  letter-spacing: var(--v2-track-meta);
   font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  color: var(--v2-ink-2);
+  transition: color 120ms ease;
+}
+.rp-zone.is-hot .rp-zone-fig {
   color: var(--v2-ink-1);
 }
-.rp-hz-key {
+.rp-run {
   flex: none;
-  width: var(--rp-mark);
-  height: 4px;
-  border-radius: 2px;
-}
-.rp-hz-row.is-now:not(.is-zero) dt {
   color: var(--v2-ink-1);
+  background: repeating-linear-gradient(
+    90deg,
+    currentColor 0 var(--rp-mark-w),
+    transparent var(--rp-mark-w) calc(var(--rp-mark-w) + var(--rp-mark-gap))
+  );
+  transition: opacity 140ms ease;
 }
-.rp-hz-row.is-zero dt,
-.rp-hz-row.is-zero dd {
-  font-weight: 400;
-  color: var(--v2-ink-3);
+.rp-run.is-shaky {
+  opacity: 1;
 }
-.rp-hz-row.is-zero .rp-hz-key {
-  opacity: 0.45;
+.rp-run.is-review {
+  opacity: 0.55;
 }
-/* Pointing at a bucket, in the line or in the ledger, quiets the other three in both. */
-.rp-hz-sched:has(.is-now:hover) :is(.rp-hz-seg, .rp-hz-row):not(.is-now),
-.rp-hz-sched:has(.is-today:hover) :is(.rp-hz-seg, .rp-hz-row):not(.is-today),
-.rp-hz-sched:has(.is-week:hover) :is(.rp-hz-seg, .rp-hz-row):not(.is-week),
-.rp-hz-sched:has(.is-long:hover) :is(.rp-hz-seg, .rp-hz-row):not(.is-long) {
+.rp-run.is-new {
+  opacity: 0.26;
+}
+.rp-zone.is-today .rp-run {
+  opacity: 0.5;
+}
+.rp-zone.is-week .rp-run {
   opacity: 0.4;
 }
-
-/* 3. Overview. The rule is the ledger's sum line: the total sits under the column of figures it
-   adds up, and the link's chevron leads its label from the mark gutter. The 32px surface is
-   padded 8px above and below its 16px line; 8px of margin puts that line 16px under the rule,
-   and the -8px bottom margin gives the padding back to the section's own 24px. */
-.rp-foot {
-  margin-top: 12px;
-  border-top: 1px solid var(--v2-hairline-soft);
+.rp-zone.is-long .rp-run {
+  opacity: 0.2;
 }
-.rp-hz-foot {
-  appearance: none;
-  box-sizing: border-box;
-  width: calc(100% + 2 * var(--rp-inset));
-  min-height: 32px;
-  margin: 8px calc(-1 * var(--rp-inset)) -8px;
-  padding: 8px var(--rp-inset);
-  border: 0;
-  border-radius: var(--rp-surface-radius);
-  background: transparent;
+/* Nothing later today: one hairline holds its place on the scale. */
+.rp-zone.is-zero .rp-run,
+.rp-scale.has-focus .rp-zone.is-zero .rp-run {
+  width: 1px;
+  background: var(--v2-hairline);
+  opacity: 1;
+}
+.rp-scale.has-focus .rp-run {
+  opacity: 0.1;
+}
+.rp-scale.has-focus .rp-run.is-lit {
+  opacity: 1;
+}
+.rp-scale-base {
+  height: 1px;
+  margin-top: 3px;
+  background: var(--v2-hairline);
+}
+.rp-scale-ends {
   display: flex;
-  align-items: center;
   justify-content: space-between;
-  gap: 12px;
-  font: var(--v2-type-label);
-  text-align: left;
-  cursor: pointer;
-  transition: background-color 140ms ease;
+  margin-top: 6px;
+  font: var(--v2-type-meta);
+  font-family: var(--v2-font-mono);
+  font-size: 10px;
+  line-height: 12px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: color-mix(in srgb, var(--v2-ink-3) 80%, transparent);
 }
-.rp-hz-foot:hover {
-  background: var(--v2-quiet-fill);
-}
-.rp-hz-foot-k {
-  display: inline-flex;
-  align-items: center;
-  gap: calc(var(--rp-indent) - var(--rp-mark));
-  color: var(--v2-ink-1);
-}
-.rp-hz-chev {
-  flex: none;
-  color: var(--v2-ink-3);
-  transition: transform 180ms var(--rp-ease), color 120ms ease;
-}
-.rp-hz-foot:hover .rp-hz-chev {
-  color: var(--v2-ink-1);
-  transform: translateX(2px);
-}
-.rp-hz-foot-v {
-  font-weight: 400;
-  font-variant-numeric: tabular-nums;
-  color: var(--v2-ink-3);
+.rp-read {
+  height: 18px;
+  margin-top: 8px;
+  overflow: hidden;
   white-space: nowrap;
-}
-.rp-hz-foot-v b {
-  font-weight: 500;
-  color: var(--v2-ink-1);
+  text-overflow: ellipsis;
+  font: var(--v2-type-meta);
+  line-height: 18px;
+  letter-spacing: var(--v2-track-meta);
+  font-variant-numeric: tabular-nums;
+  color: var(--v2-ink-2);
 }
 
-/* Exploration / Briefing only: units added to practice from this thread.
-   Same row grammar as the Horizon above: a 24px head (label on the indent, count on the figure
-   axis), then one row per unit with its mark in the gutter and its text on the indent. A unit
-   rests at two lines so three to five of them stay a list, not a wall; its row is an inset hover
-   surface like the Overview link, and opening it gives the full text and the one action, Remove.
-   Rows are padded 8px, so texts sit 16px apart, 12px under the head, and the list hands its last
-   8px back to the section's own 24px. */
+/* 4. The way into the Overview: an inset hover surface, no arrow. */
+.rp-total {
+  appearance: none;
+  display: block;
+  box-sizing: border-box;
+  width: calc(100% + 16px);
+  margin: 12px -8px 0;
+  padding: 6px 8px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  font: var(--v2-type-meta);
+  letter-spacing: var(--v2-track-meta);
+  font-variant-numeric: tabular-nums;
+  text-align: left;
+  color: var(--v2-ink-3);
+  cursor: pointer;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+.rp-total b {
+  font-weight: 500;
+  color: var(--v2-ink-2);
+}
+.rp-total:hover,
+.rp-total:hover b {
+  background: var(--v2-quiet-fill);
+  color: var(--v2-ink-1);
+}
+.rp-total:hover b {
+  background: none;
+}
+.rp-total:focus {
+  outline: none;
+}
+.rp-total:focus-visible {
+  outline: 1px solid var(--v2-border-strong);
+}
+
+.rp-empty {
+  margin: 10px 0 0;
+  font: var(--v2-type-body-sm);
+  color: var(--v2-ink-3);
+}
+
+/* 5. Added to practice: one line each, fading at the edge; open, the full text, kind and Remove. */
 .rp-added-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
   min-height: 24px;
-  padding-left: var(--rp-indent);
 }
-.rp-added-label {
-  font: var(--v2-type-meta);
-  font-weight: 400;
-  letter-spacing: var(--v2-track-meta);
-  color: var(--v2-ink-3);
-}
+.rp-added-label,
 .rp-added-count {
   font: var(--v2-type-meta);
-  font-weight: 500;
+  letter-spacing: var(--v2-track-meta);
   font-variant-numeric: tabular-nums;
-  color: var(--v2-ink-2);
+  color: var(--v2-ink-3);
 }
 .rp-added-list {
   list-style: none;
-  margin: 0 0 -8px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin: 4px -8px -8px;
   padding: 0;
+}
+.rp-added-item {
+  border-radius: 8px;
+  transition: background-color 120ms ease;
+}
+.rp-added-item:hover,
+.rp-added-item.is-open {
+  background: var(--v2-quiet-fill);
 }
 .rp-added-row {
   appearance: none;
-  box-sizing: border-box;
-  width: calc(100% + 2 * var(--rp-inset));
-  margin: 0 calc(-1 * var(--rp-inset));
-  padding: 8px var(--rp-inset);
+  display: block;
+  width: 100%;
+  margin: 0;
+  padding: 8px;
   border: 0;
-  border-radius: var(--rp-surface-radius);
   background: transparent;
-  display: flex;
-  align-items: flex-start;
-  gap: calc(var(--rp-indent) - var(--rp-mark));
   font: var(--v2-type-label);
   font-weight: 400;
-  line-height: 20px;
-  color: var(--v2-ink-2);
   text-align: left;
+  color: var(--v2-ink-2);
   cursor: pointer;
-  transition: background-color 140ms ease, color 140ms ease;
-}
-.rp-added-row:hover {
-  background: var(--v2-quiet-fill);
 }
 .rp-added-row:focus {
   outline: none;
 }
 .rp-added-row:focus-visible {
   outline: 1px solid var(--v2-border-strong);
-  outline-offset: 1px;
+  border-radius: 8px;
 }
-/* The 12px chevron is centred on the first 20px line. */
-.rp-added-chev {
-  flex: none;
-  margin-top: 4px;
-  color: var(--v2-ink-3);
-  opacity: 0.6;
-  transition: transform 180ms var(--rp-ease), opacity 120ms ease, color 120ms ease;
-}
-.rp-added-row:hover .rp-added-chev,
-.rp-added-item.is-open .rp-added-chev {
-  opacity: 1;
-}
-.rp-added-row:hover .rp-added-chev {
-  color: var(--v2-ink-1);
-}
-.rp-added-item.is-open .rp-added-chev {
-  transform: rotate(90deg);
-}
+/* Vertical padding inside the clip keeps tall KaTeX glyphs (superscripts, ⊤) from being cut. */
 .rp-added-text {
-  flex: 1;
-  min-width: 0;
-  display: -webkit-box;
-  -webkit-box-orient: vertical;
-  -webkit-line-clamp: 2;
-  line-clamp: 2;
+  display: block;
   overflow: hidden;
-  overflow-wrap: anywhere;
-}
-.rp-added-item.is-open .rp-added-row {
-  color: var(--v2-ink-1);
+  white-space: nowrap;
+  padding-block: 3px;
+  margin-block: -3px;
+  -webkit-mask-image: linear-gradient(90deg, #000 76%, transparent);
+  mask-image: linear-gradient(90deg, #000 76%, transparent);
 }
 .rp-added-item.is-open .rp-added-text {
-  display: block;
-  -webkit-line-clamp: unset;
-  line-clamp: unset;
-  overflow: visible;
+  white-space: normal;
   text-wrap: pretty;
+  -webkit-mask-image: none;
+  mask-image: none;
+  color: var(--v2-ink-1);
 }
-/* Math sits in the sentence: the text's own ink, a touch over its size, free to break at a relation. */
-.rp-added-text .katex,
-[data-theme="dark"] .rp-added-text .katex {
+.rp-added-text .katex {
   font-size: 1.04em;
   color: inherit;
 }
-.rp-added-text .myl-math:not(.app-math-display) {
-  white-space: normal;
-}
-.rp-added-text strong {
-  font-weight: 500;
-}
-.rp-added-item.is-removed .rp-added-row,
-.rp-added-item.is-removed.is-open .rp-added-row {
-  color: var(--v2-ink-3);
-}
 .rp-added-item.is-removed .rp-added-text {
+  color: var(--v2-ink-3);
   text-decoration: line-through;
   text-decoration-color: var(--v2-hairline);
 }
-.rp-added-item.is-removed .rp-added-chev {
-  opacity: 0.4;
-}
-/* The action line: 16px text in a 24px row, pulled up 4px so it reads 8px under the unit. */
 .rp-added-foot {
   display: flex;
   align-items: center;
-  min-height: 24px;
-  margin-top: -4px;
-  padding-left: var(--rp-indent);
-}
-.rp-added-remove,
-.rp-added-removed {
+  justify-content: space-between;
+  gap: 12px;
+  padding: 0 8px 8px;
   font: var(--v2-type-meta);
-  font-weight: 400;
   letter-spacing: var(--v2-track-meta);
   color: var(--v2-ink-3);
+}
+.rp-added-kind {
+  color: color-mix(in srgb, var(--v2-ink-3) 80%, transparent);
 }
 .rp-added-remove {
   appearance: none;
@@ -4935,6 +4858,8 @@ body,
   border: 0;
   border-radius: 6px;
   background: transparent;
+  font: inherit;
+  color: var(--v2-ink-2);
   cursor: pointer;
   transition: color 120ms ease, background-color 120ms ease;
 }
@@ -4954,10 +4879,13 @@ body,
 }
 @media (prefers-reduced-motion: reduce) {
   .rp-horizon,
-  .rp-hz-chev,
-  .rp-added-chev,
-  .rp-hz-seg,
-  .rp-hz-row {
+  .rp-bar,
+  .rp-kind,
+  .rp-zone-fig,
+  .rp-run,
+  .rp-total,
+  .rp-added-item,
+  .rp-added-remove {
     transition: none;
   }
 }

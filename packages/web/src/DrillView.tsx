@@ -480,6 +480,7 @@ function CollapsibleCoachBody(props: { text: string; autoFold: boolean }) {
   const [folded, setFolded] = createSignal(eligible());
   const [userToggled, setUserToggled] = createSignal(false);
   let wasEligible = eligible();
+  let pointerDownAt: { x: number; y: number; hadSelection: boolean } | null = null;
 
   createEffect(
     () => eligible(),
@@ -494,6 +495,33 @@ function CollapsibleCoachBody(props: { text: string; autoFold: boolean }) {
   );
 
   const isFolded = () => eligible() && folded();
+
+  const handleExpandedPointerDown = (e: PointerEvent) => {
+    if (!eligible()) return;
+    const sel = window.getSelection();
+    pointerDownAt = {
+      x: e.clientX,
+      y: e.clientY,
+      hadSelection: Boolean(sel && !sel.isCollapsed && sel.toString().trim().length > 0),
+    };
+  };
+
+  const handleExpandedClick = (e: MouseEvent) => {
+    if (!eligible()) return;
+    if (e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+    const target = e.target as HTMLElement | null;
+    if (target?.closest("a, button, input, textarea, select, summary, [role='button']")) return;
+    const down = pointerDownAt;
+    pointerDownAt = null;
+    if (down) {
+      if (down.hadSelection) return;
+      if (Math.hypot(e.clientX - down.x, e.clientY - down.y) > 4) return;
+    }
+    const sel = window.getSelection();
+    if (sel && !sel.isCollapsed && sel.toString().trim().length > 0) return;
+    setUserToggled(true);
+    setFolded(true);
+  };
 
   return (
     <Show
@@ -514,20 +542,12 @@ function CollapsibleCoachBody(props: { text: string; autoFold: boolean }) {
         </button>
       }
     >
-      <div class="v2-verdict-body" data-citable="true">
-        <Show when={eligible()}>
-          <button
-            type="button"
-            class="v2-turn-fold-hide"
-            aria-expanded="true"
-            onClick={() => {
-              setUserToggled(true);
-              setFolded(true);
-            }}
-          >
-            Hide turn
-          </button>
-        </Show>
+      <div
+        class={{ "v2-verdict-body": true, "is-collapsible": eligible() }}
+        data-citable="true"
+        onPointerDown={handleExpandedPointerDown}
+        onClick={handleExpandedClick}
+      >
         <Body text={props.text} collapsibleHeadings />
       </div>
     </Show>

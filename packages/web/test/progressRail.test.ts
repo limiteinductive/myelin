@@ -1,8 +1,8 @@
 import { describe, expect, it } from "vitest";
-import { formatMobileProgressReadout } from "../src/ProgressRail.js";
+import { barEffort, fitHorizonScale, formatMobileProgressReadout } from "../src/ProgressRail.js";
 import { barScale, decisionRead, effortCaption, topicReadout } from "../src/progressCopy.js";
 import { plainSidebarText } from "../src/sidebar.js";
-import type { ProgressResponse } from "../src/drillApi.js";
+import type { ProgressHorizon, ProgressResponse } from "../src/drillApi.js";
 
 function makeProgress(overrides?: {
   todayActiveMs?: number;
@@ -212,5 +212,47 @@ describe("progressCopy and sidebar text", () => {
   it("cleans truncated trailing inline TeX without breaking currency", () => {
     expect(plainSidebarText("Because RMSNorm ($\\gamma = 1$) projects $x")).toBe("Because RMSNorm (γ = 1) projects x");
     expect(plainSidebarText("Costs $5 today")).toBe("Costs $5 today");
+  });
+});
+
+describe("fitHorizonScale", () => {
+  const horizon = (o: Partial<ProgressHorizon>): ProgressHorizon => ({
+    total: 0, now: 0, now_shaky: 0, now_review: 0, now_new: 0, today: 0, week: 0, long: 0,
+    holding_7d: 0, holding_7d_delta: 0, anchored_1d: 0, anchored_1d_delta: 0, week_days: [], ...o,
+  });
+  const span = (f: ReturnType<typeof fitHorizonScale>) => {
+    const zones = new Map<string, number>();
+    let hair = 0;
+    for (const r of f.runs) {
+      if (r.count === 0) hair += 1;
+      zones.set(r.zone, (zones.get(r.zone) ?? 0) + r.marks);
+    }
+    let total = (zones.size - 1) * 8 + hair;
+    for (const n of zones.values()) if (n > 0) total += n * (f.markW + f.markGap) - f.markGap;
+    return total;
+  };
+
+  it("draws one mark per unit and a hairline for an empty later today", () => {
+    const h = horizon({ total: 85, now: 44, now_shaky: 19, now_review: 11, now_new: 14, week: 15, long: 26 });
+    const f = fitHorizonScale(h, 256);
+    expect(f.perMark).toBe(1);
+    expect(f.runs.map((r) => `${r.zone}:${r.kind ?? "-"}:${r.marks}`)).toEqual([
+      "now:shaky:19", "now:review:11", "now:new:14", "today:-:0", "week:-:15", "long:-:26",
+    ]);
+    expect(span(f)).toBeLessThanOrEqual(256);
+  });
+
+  it("buckets marks once one per unit no longer fits, and stays inside the width", () => {
+    const h = horizon({ total: 400, now: 120, now_shaky: 60, now_review: 40, now_new: 20, today: 30, week: 90, long: 160 });
+    const f = fitHorizonScale(h, 256);
+    expect(f.perMark).toBeGreaterThan(1);
+    expect(f.runs.every((r) => r.marks >= 1)).toBe(true);
+    expect(span(f)).toBeLessThanOrEqual(256);
+  });
+
+  it("states effort in minutes and sittings", () => {
+    const b = makeProgress({ dueTotal: 44, estimatedMinutes: 45, sittingsLeft: 6 }).backlog;
+    expect(barEffort(b)).toBe("45 min · 6 sittings");
+    expect(barEffort({ ...b, estimated_minutes: 0, sittings_left: 1 })).toBe("1 sitting");
   });
 });

@@ -1,84 +1,103 @@
-// Right rail: the Memory Horizon. One story, told top to bottom in one row grammar
-// (mark, label, figure):
-//   1. what to do now: the posture, its one action, and what the due pile costs;
-//   2. where every unit sits in time: one line and a four-row ledger that adds up to the total;
-//   3. the way into the full Overview.
-import { createEffect, createMemo, createSignal, For, onSettled, Show, useContext } from "solid-js";
+// Right rail: the Memory Horizon. One story, top to bottom:
+//   1. the bar: the one thing to do now (Start practice, New exploration), or, mid-sitting, a
+//      quiet band saying where the sitting stands;
+//   2. the split line under it (shaky, review, new), which a card's verdict replaces in place;
+//   3. the scale: one mark per unit, grouped by when it next comes due, stepping down from now
+//      to later, with a one-line readout of whatever the pointer is on;
+//   4. the way into the full Overview;
+//   5. in an Exploration or Briefing, the units this thread added to practice.
+import { createEffect, createMemo, createSignal, For, onCleanup, onSettled, Show, useContext } from "solid-js";
 import { fetchProgress, type AddedUnit, type ProgressHorizon, type ProgressResponse } from "./drillApi.js";
 import { PracticeContext } from "./practiceStore.js";
-import { BALANCE_LABEL, caughtUpCaption, dueSplit, effortCaption, fmtMinutes } from "./progressCopy.js";
+import { caughtUpCaption, dueSplit, fmtMinutes } from "./progressCopy.js";
 import { inline } from "./text.js";
 
-const CheckIcon = () => (
-  <svg
-    class="rp-hz-check"
-    width="10"
-    height="10"
-    viewBox="0 0 12 12"
-    fill="none"
-    stroke="currentColor"
-    stroke-width="2"
-    stroke-linecap="round"
-    stroke-linejoin="round"
-    aria-hidden="true"
-  >
-    <path d="M2.5 6.3 5 8.8 9.7 3.6" />
-  </svg>
-);
+export type HorizonZone = "now" | "today" | "week" | "long";
+export type DueKind = "shaky" | "review" | "new";
 
-/** Leads the Overview label from the mark gutter; nothing sits on the row's far right edge. */
-const ChevronIcon = () => (
-  <svg
-    class="rp-hz-chev"
-    width="8"
-    height="12"
-    viewBox="0 0 8 12"
-    fill="none"
-    stroke="currentColor"
-    stroke-width="1.5"
-    stroke-linecap="round"
-    stroke-linejoin="round"
-    aria-hidden="true"
-  >
-    <path d="M2.5 2.75 5.75 6 2.5 9.25" />
-  </svg>
-);
-
-/** Hangs in the mark gutter of an added unit and turns down when the row is open. */
-const DiscloseIcon = () => (
-  <svg
-    class="rp-added-chev"
-    width="8"
-    height="12"
-    viewBox="0 0 8 12"
-    fill="none"
-    stroke="currentColor"
-    stroke-width="1.5"
-    stroke-linecap="round"
-    stroke-linejoin="round"
-    aria-hidden="true"
-  >
-    <path d="M2.5 2.75 5.75 6 2.5 9.25" />
-  </svg>
-);
-
-type Bucket = "now" | "today" | "week" | "long";
-
-/** One ledger row: the bucket's key (the tone of its stretch of the line), when, and how many. */
-function BucketRow(props: { bucket: Bucket; label: string; count: number; tip: string }) {
-  return (
-    <div
-      class={{ "rp-hz-row": true, [`is-${props.bucket}`]: true, "is-zero": props.count === 0 }}
-      data-tip={props.tip}
-    >
-      <dt>
-        <i class="rp-hz-key" aria-hidden="true" />
-        {props.label}
-      </dt>
-      <dd>{props.count}</dd>
-    </div>
-  );
+export interface ScaleRun {
+  zone: HorizonZone;
+  kind: DueKind | null;
+  /** Units in this run. */
+  count: number;
+  /** Marks drawn for it: equal to count unless the scale is compressed. */
+  marks: number;
 }
+
+export interface FittedScale {
+  runs: ScaleRun[];
+  /** Mark width and the gap between marks, in px. */
+  markW: number;
+  markGap: number;
+  /** Units per mark: 1 unless there are too many units for one mark each. */
+  perMark: number;
+}
+
+const ZONE_GAP = 8;
+const PITCHES = [
+  { w: 2, g: 1 },
+  { w: 1.5, g: 1 },
+  { w: 1, g: 1 },
+];
+
+/**
+ * Lay the horizon out as runs of marks that fit `width`. One mark per unit at the widest pitch
+ * that fits; past the narrowest pitch, each mark stands for `perMark` units and every non-empty
+ * run keeps at least one mark. "Later today" at zero is a 1px hairline between now and the week,
+ * drawn only when something is due now.
+ */
+export function fitHorizonScale(h: ProgressHorizon, width: number): FittedScale {
+  const runs: ScaleRun[] = [];
+  const add = (zone: HorizonZone, kind: DueKind | null, count: number) => {
+    if (count > 0) runs.push({ zone, kind, count, marks: count });
+  };
+  add("now", "shaky", h.now_shaky);
+  add("now", "review", h.now_review);
+  add("now", "new", h.now_new);
+  // The kinds can lag the total; whatever they do not account for is drawn as new.
+  add("now", "new", Math.max(0, h.now - h.now_shaky - h.now_review - h.now_new));
+  const hasNow = h.now > 0;
+  if (h.today > 0) add("today", null, h.today);
+  else if (hasNow && (h.week > 0 || h.long > 0)) runs.push({ zone: "today", kind: null, count: 0, marks: 0 });
+  add("week", null, h.week);
+  add("long", null, h.long);
+
+  const zones = new Set(runs.map((r) => r.zone)).size;
+  const hairlines = runs.filter((r) => r.count === 0).length;
+  const fixed = Math.max(0, zones - 1) * ZONE_GAP + hairlines;
+  const span = (marks: number[], w: number, g: number) => {
+    // Within a zone, runs sit one mark-gap apart, so a zone is one continuous comb.
+    const byZone = new Map<HorizonZone, number>();
+    runs.forEach((r, i) => byZone.set(r.zone, (byZone.get(r.zone) ?? 0) + marks[i]!));
+    let total = fixed;
+    for (const [, n] of byZone) if (n > 0) total += n * (w + g) - g;
+    return total;
+  };
+  const counts = runs.map((r) => r.marks);
+  for (const p of PITCHES) {
+    if (span(counts, p.w, p.g) <= width) return { runs, markW: p.w, markGap: p.g, perMark: 1 };
+  }
+  const { w, g } = PITCHES[PITCHES.length - 1]!;
+  const units = counts.reduce((a, b) => a + b, 0);
+  let perMark = Math.max(2, Math.ceil(units / Math.max(1, Math.floor((width - fixed) / (w + g)))));
+  let marks = counts;
+  for (; perMark < units + 2; perMark++) {
+    marks = runs.map((r) => (r.count > 0 ? Math.max(1, Math.round(r.count / perMark)) : 0));
+    if (span(marks, w, g) <= width) break;
+  }
+  return { runs: runs.map((r, i) => ({ ...r, marks: marks[i]! })), markW: w, markGap: g, perMark };
+}
+
+/** "45 min · 6 sittings": what the due pile costs, as the bar's right side says it. */
+export function barEffort(b: ProgressResponse["backlog"]): string {
+  const parts: string[] = [];
+  const m = b.estimated_minutes;
+  if (m > 0) parts.push(m < 60 ? `${m} min` : fmtMinutes(m * 60_000));
+  if (b.sittings_left > 0) parts.push(`${b.sittings_left} ${b.sittings_left === 1 ? "sitting" : "sittings"}`);
+  return parts.join(" · ");
+}
+
+const capitalize = (s: string) => (s ? s[0]!.toUpperCase() + s.slice(1) : s);
 
 export interface MobileProgressReadout {
   time?: string;
@@ -311,6 +330,28 @@ export function ProgressRail(props: {
     if (props.overlay) props.onCloseOverlay();
   };
 
+  // What the pointer is on, in the scale or in the split line: a zone, or one kind of what is due now.
+  const [focus, setFocus] = createSignal<{ zone: HorizonZone; kind: DueKind | null } | null>(null);
+  // The scale lays its marks out for the width it actually has (wide rail or narrow overlay).
+  const [scaleWidth, setScaleWidth] = createSignal(256);
+  const observeScale = (el: HTMLElement) => {
+    if (typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver((entries) => {
+      const w = entries[0]?.contentRect.width;
+      if (typeof w === "number" && w > 0) setScaleWidth(Math.floor(w));
+    });
+    ro.observe(el);
+    onCleanup(() => ro.disconnect());
+  };
+  const onScalePointer = (e: PointerEvent) => {
+    const t = e.target instanceof Element ? e.target : null;
+    const zone = t?.closest("[data-zone]")?.getAttribute("data-zone") as HorizonZone | null | undefined;
+    if (!zone) return;
+    const kind = (t?.closest("[data-kind]")?.getAttribute("data-kind") as DueKind | null | undefined) ?? null;
+    const f = focus();
+    if (f?.zone !== zone || f?.kind !== kind) setFocus({ zone, kind });
+  };
+
   return (
     <Show when={props.open && !props.overviewOpen}>
       <Show when={props.overlay}>
@@ -325,11 +366,8 @@ export function ProgressRail(props: {
           when={data() && horizon()}
           fallback={
             <section class="v2-rail-sec rp-horizon">
-              <div class="rp-hz-head">
-                <span class="rp-hz-stance is-loading">
-                  <i class="rp-hz-dot" aria-hidden="true" />
-                  Loading…
-                </span>
+              <div class="rp-bar is-status">
+                <span class="rp-bar-k">Loading…</span>
               </div>
             </section>
           }
@@ -341,58 +379,100 @@ export function ProgressRail(props: {
             const cleared = () => d().backlog.cleared_today;
             const isEmpty = () => h().total === 0;
             const isPracticeStage = () => stageKind() === "unit" || stageKind() === "sitting-done";
-
-            // The head row ends in the one thing worth doing, or, mid-sitting, in what is done.
-            const headEnd = (): "practice" | "explore" | "cleared" | null => {
-              if (!isPracticeStage() && h().now > 0 && props.onStartPractice) return "practice";
-              if (isPracticeStage() && status() === "explore" && h().now === 0 && props.onExplore) return "explore";
-              return cleared() > 0 ? "cleared" : null;
+            const hasSittingProgress = () => Object.keys(practice.state.sittingCompletedIds).length > 0;
+            const clearedText = () => (cleared() > 0 ? `${cleared()} cleared today` : "");
+            // "Next due in 3h" or "2 more later today"; empty when nothing is scheduled soon.
+            const nextDue = () => {
+              const c = caughtUpCaption(d().backlog, false);
+              return c === "All caught up" ? "" : c;
             };
 
-            // What the due pile costs, in the Overview's own words. Always two lines tall, so a
-            // verdict swapping in moves nothing; its text never leaves the label axis.
-            const caption = (): { lead: string; detail: string | null } => {
-              if (isEmpty()) return { lead: "Units appear here after your first exploration.", detail: null };
-              if (verdictClosed()) {
-                if (verdictIsAgain()) return { lead: "Queued again for the end of this sitting", detail: null };
-                const n = creditedCount();
-                if (n > 0) {
-                  return { lead: "Cleared", detail: `Also refreshed ${n} due ${n === 1 ? "foundation" : "foundations"}` };
+            // 1. The bar: the one action worth taking, or, when there is none, a quiet band.
+            const bar = (): { kind: "start" | "explore" | "status"; label: string; aside: string } => {
+              const effort = barEffort(d().backlog);
+              if (!isPracticeStage()) {
+                if (h().now > 0 && props.onStartPractice) {
+                  return { kind: "start", label: hasSittingProgress() ? "Resume practice" : "Start practice", aside: effort };
                 }
-                return { lead: "Cleared", detail: "Its next review moved further out" };
+                if (h().now > 0) return { kind: "status", label: `${h().now} due now`, aside: effort };
+                return { kind: "status", label: "Caught up", aside: nextDue() };
               }
-              if (h().now === 0) {
-                return {
-                  lead: caughtUpCaption(d().backlog, false),
-                  detail: cleared() > 0 && headEnd() !== "cleared" ? `${cleared()} cleared today` : null,
-                };
+              if (h().now === 0 && status() === "explore" && props.onExplore) {
+                return { kind: "explore", label: "New exploration", aside: nextDue() || "Caught up" };
               }
               return {
-                lead: effortCaption(d().backlog) || `${h().now} due now`,
-                detail: dueSplit(d().backlog.due) || null,
+                kind: "status",
+                label: stageKind() === "sitting-done" ? "Sitting done" : "In sitting",
+                aside: clearedText() || effort || "Caught up",
               };
             };
 
-            const units = (n: number) => `${n} ${n === 1 ? "unit" : "units"}`;
-            const nowTip = () => {
-              if (h().now === 0) return "Nothing due right now";
-              const split = dueSplit(d().backlog.due);
-              return split ? `${h().now} due now: ${split}` : `${h().now} due now`;
+            // 2. The line under the bar: the due split, or a card's verdict in its place.
+            const verdictLine = (): { text: string; tone: "pass" | "again" } | null => {
+              if (!verdictClosed()) return null;
+              if (verdictIsAgain()) return { text: "Queued again for the end of this sitting", tone: "again" };
+              const n = creditedCount();
+              return {
+                text: n > 0 ? `Cleared · refreshed ${n} due ${n === 1 ? "foundation" : "foundations"}` : "Cleared · next review moved out",
+                tone: "pass",
+              };
             };
-            const todayTip = () =>
-              h().today > 0 ? `${h().today} more due later today` : "Nothing else due today";
-            const weekTip = () => {
-              if (h().week === 0) return "Nothing due over the next 6 days";
-              const days = h().week_days;
-              if (days.length === 0) return `${h().week} due over the next 6 days`;
-              return days.map((x) => `${x.day} ${x.count}`).join(" · ");
-            };
-            const longTip = () =>
-              h().long > 0 ? `${units(h().long)} not due for a week or more` : "Nothing scheduled a week or more out";
+            const kinds = () =>
+              (
+                [
+                  { kind: "shaky", n: h().now_shaky },
+                  { kind: "review", n: h().now_review },
+                  { kind: "new", n: h().now_new },
+                ] as { kind: DueKind; n: number }[]
+              ).filter((k) => k.n > 0);
 
-            const hasSittingProgress = () => Object.keys(practice.state.sittingCompletedIds).length > 0;
-            const practiceActionLabel = () =>
-              status() === "practice" ? (hasSittingProgress() ? "Resume" : "Start") : "Practice";
+            // 3. The scale: one mark per unit, grouped by when it next comes due.
+            const fit = createMemo(() => fitHorizonScale(h(), scaleWidth()));
+            const zones = createMemo(() => {
+              const out: { zone: HorizonZone; count: number; runs: ScaleRun[] }[] = [];
+              for (const r of fit().runs) {
+                const last = out[out.length - 1];
+                if (last && last.zone === r.zone) {
+                  last.count += r.count;
+                  last.runs.push(r);
+                } else out.push({ zone: r.zone, count: r.count, runs: [r] });
+              }
+              return out;
+            });
+            const pitch = () => fit().markW + fit().markGap;
+            const runLit = (r: ScaleRun) => {
+              const f = focus();
+              if (!f) return false;
+              return f.kind ? r.kind === f.kind : r.zone === f.zone;
+            };
+            const units = (n: number) => `${n} ${n === 1 ? "unit" : "units"}`;
+            const zoneSay: Record<HorizonZone, () => string> = {
+              now: () => {
+                const effort = barEffort(d().backlog);
+                return effort ? `${h().now} due now · ${effort}` : `${h().now} due now`;
+              },
+              today: () => (h().today > 0 ? `${h().today} more due later today` : "Nothing else due today"),
+              week: () => {
+                const days = h().week_days.filter((x) => x.count > 0);
+                if (days.length === 0) return `${h().week} due over the next 6 days`;
+                return days.map((x) => `${x.day} ${x.count}`).join(" · ");
+              },
+              long: () => `${units(h().long)} not due for a week or more`,
+            };
+            const kindSay: Record<DueKind, () => string> = {
+              shaky: () => `${h().now_shaky} shaky, due now`,
+              review: () => `${h().now_review} to review, due now`,
+              new: () => `${h().now_new} new, due now`,
+            };
+            const readout = () => {
+              const f = focus();
+              if (f?.kind) return kindSay[f.kind]();
+              if (f) return zoneSay[f.zone]();
+              return fit().perMark > 1 ? `One mark per ${fit().perMark} units` : "One mark per unit, from now to later";
+            };
+            const scaleLabel = () =>
+              `${h().now} due now${dueSplit(d().backlog.due) ? ` (${dueSplit(d().backlog.due)})` : ""}, ` +
+              `${h().today} later today, ${h().week} this week, ${h().long} in a week or more`;
 
             return (
               <section
@@ -402,91 +482,122 @@ export function ProgressRail(props: {
                   "is-dimmed": isDraftingMidAttempt(),
                 }}
               >
-                {/* 1. Now: the posture, and the one action it calls for */}
-                <div class="rp-hz-head">
-                  <span class={{ "rp-hz-stance": true, [`is-${status()}`]: true }}>
-                    <i class="rp-hz-dot" aria-hidden="true" />
-                    {BALANCE_LABEL[status()]}
-                  </span>
-                  <Show when={headEnd() === "practice"}>
-                    <button type="button" class="rp-hz-act" onClick={handleStartPractice}>
-                      {practiceActionLabel()}
-                    </button>
-                  </Show>
-                  <Show when={headEnd() === "explore"}>
-                    <button type="button" class="rp-hz-act" onClick={handleExplore}>
-                      New
-                    </button>
-                  </Show>
-                  <Show when={headEnd() === "cleared"}>
-                    <span class="rp-hz-aside">{cleared()} cleared today</span>
-                  </Show>
-                </div>
-
-                <div
-                  class={{
-                    "rp-hz-cap": true,
-                    "is-verdict-pass": verdictClosed() && !verdictIsAgain(),
-                    "is-verdict-again": verdictIsAgain(),
-                  }}
+                <Show
+                  when={!isEmpty()}
+                  fallback={<p class="rp-empty">Units appear here after your first exploration.</p>}
                 >
-                  <div class="rp-hz-cap-lead">
-                    <Show when={verdictClosed() && !verdictIsAgain()}>
-                      <CheckIcon />
-                    </Show>
-                    {caption().lead}
-                  </div>
-                  <Show when={caption().detail}>
-                    <div class="rp-hz-cap-detail">{caption().detail}</div>
-                  </Show>
-                </div>
-
-                <Show when={!isEmpty()}>
-                  {/* 2. Time: every unit, by when it next comes due. The line is the proportion,
-                      the ledger under it is the same four buckets in figures, and they add up to
-                      the total under the rule. */}
-                  <div class="rp-hz-sched">
-                    <div class="rp-hz-strip" aria-hidden="true">
-                      <Show when={h().now > 0}>
-                        <span class="rp-hz-seg is-now" style={{ flex: h().now }} data-tip={nowTip()} />
-                      </Show>
-                      <Show when={h().today > 0}>
-                        <span class="rp-hz-seg is-today" style={{ flex: h().today }} data-tip={todayTip()} />
-                      </Show>
-                      <Show when={h().week > 0}>
-                        <span class="rp-hz-seg is-week" style={{ flex: h().week }} data-tip={weekTip()} />
-                      </Show>
-                      <Show when={h().long > 0}>
-                        <span class="rp-hz-seg is-long" style={{ flex: h().long }} data-tip={longTip()} />
-                      </Show>
-                    </div>
-                    <dl class="rp-hz-ledger" aria-label="When your units are next due">
-                      <BucketRow bucket="now" label="Due now" count={h().now} tip={nowTip()} />
-                      <BucketRow bucket="today" label="Later today" count={h().today} tip={todayTip()} />
-                      <BucketRow bucket="week" label="This week" count={h().week} tip={weekTip()} />
-                      <BucketRow bucket="long" label="In a week or more" count={h().long} tip={longTip()} />
-                    </dl>
-                  </div>
-
-                  {/* 3. The way into the full Overview. The rule above it is the ledger's sum line
-                      and belongs to the wrapper, so the button stays a whole rounded hover surface. */}
-                  <div class="rp-foot">
+                  <Show
+                    when={bar().kind !== "status"}
+                    fallback={
+                      <div class="rp-bar is-status">
+                        <span class="rp-bar-k">{bar().label}</span>
+                        <span class="rp-bar-v">{bar().aside}</span>
+                      </div>
+                    }
+                  >
                     <button
                       type="button"
-                      class="rp-hz-foot"
-                      onClick={handleOpenOverview}
-                      data-tip="Open the full progress overview"
-                      data-tip-side="bottom"
+                      class="rp-bar is-action"
+                      onClick={bar().kind === "start" ? handleStartPractice : handleExplore}
                     >
-                      <span class="rp-hz-foot-k">
-                        <ChevronIcon />
-                        Overview
-                      </span>
-                      <span class="rp-hz-foot-v">
-                        <b>{h().total}</b> {h().total === 1 ? "unit" : "units"}
-                      </span>
+                      <span class="rp-bar-k">{bar().label}</span>
+                      <span class="rp-bar-v">{bar().aside}</span>
                     </button>
+                  </Show>
+
+                  {/* One line, always: a verdict swaps in where the split was, so nothing moves. */}
+                  <div
+                    class={{
+                      "rp-line": true,
+                      "is-pass": verdictLine()?.tone === "pass",
+                      "is-again": verdictLine()?.tone === "again",
+                    }}
+                    aria-live="polite"
+                  >
+                    <Show
+                      when={verdictLine()}
+                      fallback={
+                        <Show when={h().now > 0} fallback={<span>{clearedText() || "Nothing due right now"}</span>}>
+                          <For each={kinds()}>
+                            {(k) => (
+                              <span
+                                class={{ "rp-kind": true, "is-hot": focus()?.kind === k.kind }}
+                                onPointerEnter={() => setFocus({ zone: "now", kind: k.kind })}
+                                onPointerLeave={() => setFocus(null)}
+                              >
+                                <b>{k.n}</b> {k.kind}
+                              </span>
+                            )}
+                          </For>
+                        </Show>
+                      }
+                    >
+                      {verdictLine()?.text}
+                    </Show>
                   </div>
+
+                  <div
+                    ref={observeScale}
+                    class={{ "rp-scale": true, "has-focus": focus() !== null }}
+                    role="img"
+                    aria-label={scaleLabel()}
+                    style={{ "--rp-mark-w": `${fit().markW}px`, "--rp-mark-gap": `${fit().markGap}px` }}
+                    onPointerOver={onScalePointer}
+                    onPointerLeave={() => setFocus(null)}
+                  >
+                    <div class="rp-scale-runs">
+                      <For each={zones()}>
+                        {(z) => (
+                          <div
+                            class={{
+                              "rp-zone": true,
+                              [`is-${z.zone}`]: true,
+                              "is-zero": z.count === 0,
+                              "is-hot": focus()?.zone === z.zone,
+                            }}
+                            data-zone={z.zone}
+                          >
+                            <Show when={z.count > 0}>
+                              <span class="rp-zone-fig">{z.count}</span>
+                            </Show>
+                            <span class="rp-zone-marks">
+                              <For each={z.runs}>
+                                {(r) => (
+                                  <span
+                                    class={{
+                                      "rp-run": true,
+                                      [`is-${r.kind ?? "plain"}`]: true,
+                                      "is-lit": runLit(r),
+                                    }}
+                                    data-kind={r.kind ?? undefined}
+                                    style={{ width: `${Math.max(1, r.marks * pitch() - fit().markGap)}px` }}
+                                  />
+                                )}
+                              </For>
+                            </span>
+                          </div>
+                        )}
+                      </For>
+                    </div>
+                    <div class="rp-scale-base" />
+                    <div class="rp-scale-ends" aria-hidden="true">
+                      <span>Now</span>
+                      <span>Later</span>
+                    </div>
+                    <div class="rp-read" aria-hidden="true">
+                      {readout()}
+                    </div>
+                  </div>
+
+                  <button
+                    type="button"
+                    class="rp-total"
+                    onClick={handleOpenOverview}
+                    data-tip="Open the full progress overview"
+                    data-tip-side="bottom"
+                  >
+                    <b>{h().total}</b> {h().total === 1 ? "unit" : "units"} in practice
+                  </button>
                 </Show>
               </section>
             );
@@ -505,7 +616,7 @@ export function ProgressRail(props: {
                 {(u) => {
                   const removed = () => Boolean(practice.state.removedUnits[u().unit_id]);
                   const removing = () => removingUnitId() === u().unit_id;
-                  // Two lines at rest; the row opens to the full text and its one action.
+                  // One line at rest, fading out at the edge; open, the full text, its kind and Remove.
                   const [open, setOpen] = createSignal(false);
                   return (
                     <li class={{ "rp-added-item": true, "is-open": open(), "is-removed": removed() }}>
@@ -515,11 +626,11 @@ export function ProgressRail(props: {
                         aria-expanded={open() ? "true" : "false"}
                         onClick={() => setOpen((v) => !v)}
                       >
-                        <DiscloseIcon />
                         <span class="rp-added-text">{inline(u().text)}</span>
                       </button>
                       <Show when={open()}>
                         <div class="rp-added-foot">
+                          <span class="rp-added-kind">{capitalize(u().kind)}</span>
                           <Show
                             when={!removed()}
                             fallback={<span class="rp-added-removed">Removed</span>}
