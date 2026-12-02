@@ -4977,13 +4977,19 @@ body,
 /* ── Exploration & Post-Rep check deck + full-width ruled branches ──
  * One left axis: the switcher, the prompt, the choices, the explanation and its action all start at the
  * card gutter. Only the active check is in the DOM, so the card is exactly as tall as what it shows. */
+/* Open ledger: one quiet surface, no inner boxes. The card's side padding is pulled back by an equal
+ * negative margin so the prompt and choice text stay on the reading column's edge. */
 .v2-exp-check {
-  margin: 4px calc(-1 * var(--v2-gutter)) 0;
-  padding: 12px var(--v2-gutter) 14px;
+  --exp-pad: 18px;
+  margin: 4px calc(-1 * var(--exp-pad)) 0;
+  padding: 16px var(--exp-pad) 18px;
   border-radius: var(--v2-radius);
-  border: 0.5px solid var(--v2-hairline);
+  border: 0;
   background: var(--v2-surface);
-  box-shadow: var(--v2-edge-light);
+  box-shadow: 0 0 0 0.5px var(--v2-hairline-soft), var(--v2-edge-light);
+}
+.v2-exp-check .katex {
+  font-size: 1.04em;
 }
 .v2-exp-check.is-collapsed {
   padding: 0;
@@ -5054,7 +5060,7 @@ body,
   align-items: center;
   gap: 12px;
   height: 24px;
-  margin: 0 0 10px;
+  margin: 0 0 14px;
 }
 .v2-exp-deck-single-label {
   font: var(--v2-type-meta);
@@ -5069,18 +5075,25 @@ body,
   white-space: nowrap;
   user-select: none;
 }
+.v2-exp-deck-tabs + .v2-exp-deck-level {
+  padding-left: 12px;
+  line-height: 12px;
+  border-left: 1px solid var(--v2-hairline);
+}
+/* The setup recedes into muted prose so the question below carries the weight. */
 .v2-exp-check-context {
   font: var(--v2-type-body-sm);
-  color: var(--v2-ink-2);
-  line-height: 1.5;
-  padding-bottom: 10px;
-  margin-bottom: 10px;
-  border-bottom: 1px solid var(--v2-hairline-soft);
+  color: var(--v2-ink-3);
+  margin-bottom: 8px;
   text-wrap: pretty;
   overflow-wrap: anywhere;
   overflow-x: auto;
   overflow-y: hidden;
   scrollbar-width: thin;
+}
+.v2-exp-check-context .katex,
+[data-theme="dark"] .v2-exp-check-context .katex {
+  color: var(--v2-ink-2);
 }
 .v2-exp-deck-collapse {
   appearance: none;
@@ -5112,48 +5125,46 @@ body,
   outline-offset: -2px;
 }
 
-/* Switcher: evenly spaced steps. The tab is the hit area; its padding is pulled back by the list's
- * negative margin so the first pip itself starts on the gutter. */
+/* Switcher: plain numerals. The tab is the hit area; its padding is pulled back by the list's
+ * negative margin so the first numeral itself starts on the card's text edge. */
 .v2-exp-deck-tabs {
   display: inline-flex;
   align-items: center;
-  margin-left: -3px;
+  margin-left: -6px;
 }
 .v2-exp-deck-tab {
   appearance: none;
   border: 0;
   background: transparent;
   height: 24px;
-  padding: 0 3px;
+  padding: 0 6px;
   display: inline-flex;
   align-items: center;
-  border-radius: 999px;
+  border-radius: 6px;
   cursor: pointer;
   touch-action: manipulation;
   -webkit-tap-highlight-color: transparent;
+  transition: background-color 140ms ease;
+}
+@media (hover: hover) {
+  .v2-exp-deck-tab:hover {
+    background: var(--v2-quiet-fill);
+  }
 }
 .v2-exp-deck-tab:focus-visible {
-  outline: none;
-}
-.v2-exp-deck-tab:focus-visible .v2-exp-pip {
   outline: 2px solid var(--v2-accent);
-  outline-offset: 2px;
+  outline-offset: -2px;
 }
 /* A pip shows the check's number while open, a check when right, a cross when missed, so the outcome
- * never rests on colour alone. The check being shown is the solid one. */
+ * never rests on colour alone. */
 .v2-exp-pip {
   flex: none;
   box-sizing: border-box;
-  width: 20px;
-  height: 20px;
-  border-radius: 50%;
   display: inline-grid;
   place-items: center;
   font: var(--v2-type-meta);
   font-variant-numeric: tabular-nums;
   color: var(--v2-ink-3);
-  background: transparent;
-  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--v2-fg) 16%, transparent);
   user-select: none;
   transition: background-color 140ms ease, color 140ms ease, box-shadow 140ms ease;
 }
@@ -5164,42 +5175,48 @@ body,
 }
 .v2-exp-pip.is-correct {
   color: var(--v2-success);
-  background: var(--v2-success-soft);
-  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--v2-success) 30%, transparent);
 }
 .v2-exp-pip.is-wrong {
   color: var(--v2-danger);
-  background: color-mix(in srgb, var(--v2-danger) 10%, transparent);
-  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--v2-danger) 30%, transparent);
+}
+/* Stepper: the check being shown is underlined; its numeral or glyph turns to full ink. */
+.v2-exp-deck-tab .v2-exp-pip {
+  position: relative;
+  min-width: 12px;
+  height: 20px;
 }
 @media (hover: hover) {
-  .v2-exp-deck-tab:hover .v2-exp-pip:not(.is-active) {
+  .v2-exp-deck-tab:hover .v2-exp-pip:not(.is-correct):not(.is-wrong) {
     color: var(--v2-ink-1);
-    box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--v2-fg) 38%, transparent);
-  }
-  .v2-exp-deck-tab:hover .v2-exp-pip.is-correct:not(.is-active) {
-    color: var(--v2-success);
-    box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--v2-success) 62%, transparent);
-  }
-  .v2-exp-deck-tab:hover .v2-exp-pip.is-wrong:not(.is-active) {
-    color: var(--v2-danger);
-    box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--v2-danger) 62%, transparent);
   }
 }
-.v2-exp-pip.is-active {
-  color: var(--v2-surface);
-  background: var(--v2-ink-1);
-  box-shadow: none;
+.v2-exp-deck-tab .v2-exp-pip.is-active:not(.is-correct):not(.is-wrong) {
+  color: var(--v2-ink-1);
 }
-.v2-exp-pip.is-active.is-correct {
-  background: var(--v2-success);
+.v2-exp-deck-tab .v2-exp-pip.is-active::after {
+  content: "";
+  position: absolute;
+  left: 1px;
+  right: 1px;
+  bottom: -1px;
+  height: 1.5px;
+  border-radius: 1px;
+  background: currentColor;
 }
-.v2-exp-pip.is-active.is-wrong {
-  background: var(--v2-danger);
-}
+/* Folded bar: compact ringed pips summarise every check at a glance. */
 .v2-exp-pips .v2-exp-pip {
   width: 16px;
   height: 16px;
+  border-radius: 50%;
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--v2-fg) 16%, transparent);
+}
+.v2-exp-pips .v2-exp-pip.is-correct {
+  background: var(--v2-success-soft);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--v2-success) 30%, transparent);
+}
+.v2-exp-pips .v2-exp-pip.is-wrong {
+  background: color-mix(in srgb, var(--v2-danger) 10%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--v2-danger) 30%, transparent);
 }
 .v2-exp-pips .v2-exp-glyph {
   width: 9px;
@@ -5211,40 +5228,45 @@ body,
 }
 .v2-exp-check-prompt {
   min-width: 0;
-  font: var(--v2-type-body);
+  font: 500 18px/28px var(--v2-font-sans);
+  letter-spacing: var(--v2-track-prompt);
   color: var(--v2-ink-1);
-  line-height: 1.5;
   text-wrap: pretty;
   overflow-wrap: anywhere;
   overflow-x: auto;
   overflow-y: hidden;
   scrollbar-width: thin;
 }
+/* Choices are full-width ledger rows: one hairline between each, no boxes, plain numerals in a
+ * fixed column. The rows bleed to the card's edges so hover and verdict fills read as whole rows. */
 .v2-exp-choices {
   display: flex;
   flex-direction: column;
-  gap: 5px;
-  margin-top: 10px;
+  margin: 18px calc(-1 * var(--exp-pad)) 0;
+  border-top: 1px solid var(--v2-hairline-soft);
 }
 .v2-exp-choice {
   appearance: none;
   display: flex;
   align-items: flex-start;
-  gap: 9px;
+  gap: 12px;
   width: 100%;
-  padding: 7px 10px;
-  border: 1px solid var(--v2-hairline-soft);
-  border-radius: 8px;
+  padding: 12px var(--exp-pad);
+  border: 0;
+  border-bottom: 1px solid var(--v2-hairline-soft);
+  border-radius: 0;
   background: transparent;
   color: var(--v2-ink-1);
   text-align: left;
   cursor: pointer;
-  transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
+  transition: background-color 120ms ease, color 120ms ease, opacity 120ms ease;
 }
 @media (hover: hover) {
   .v2-exp-choice:not([aria-disabled="true"]):hover {
     background: var(--v2-quiet-fill);
-    border-color: var(--v2-border);
+  }
+  .v2-exp-choice:not([aria-disabled="true"]):hover .v2-exp-choice-mark {
+    color: var(--v2-ink-1);
   }
 }
 .v2-exp-choice:not([aria-disabled="true"]):active {
@@ -5260,65 +5282,60 @@ body,
 .v2-exp-deck-panel.is-settled .v2-exp-choice:not(.is-correct):not(.is-selected),
 .v2-exp-deck-panel.is-settled .v2-exp-choice:not(.is-correct):not(.is-selected) .katex {
   color: var(--v2-ink-3);
-  opacity: 0.72;
+}
+.v2-exp-deck-panel.is-settled .v2-exp-choice:not(.is-correct):not(.is-selected) {
+  opacity: 0.62;
 }
 .v2-exp-choice.is-correct {
   background: var(--v2-success-soft);
-  border-color: color-mix(in srgb, var(--v2-success) 42%, var(--v2-border));
+  box-shadow: inset 2px 0 0 color-mix(in srgb, var(--v2-success) 70%, transparent);
 }
 .v2-exp-choice.is-wrong {
-  background: color-mix(in srgb, var(--v2-danger) 10%, transparent);
-  border-color: color-mix(in srgb, var(--v2-danger) 40%, var(--v2-border));
+  background: color-mix(in srgb, var(--v2-danger) 9%, transparent);
+  box-shadow: inset 2px 0 0 color-mix(in srgb, var(--v2-danger) 70%, transparent);
 }
 .v2-exp-choice-mark {
   flex: none;
-  width: 18px;
-  height: 18px;
-  margin-top: 2px;
-  border-radius: 5px;
+  width: 14px;
+  height: 24px;
   display: inline-flex;
   align-items: center;
-  justify-content: center;
-  font: var(--v2-type-meta);
+  justify-content: flex-start;
+  font: var(--v2-type-label);
   font-variant-numeric: tabular-nums;
   color: var(--v2-ink-3);
-  border: 1px solid var(--v2-hairline-soft);
-  transition: color 140ms ease, border-color 140ms ease;
+  transition: color 140ms ease;
 }
 .v2-exp-choice.is-correct .v2-exp-choice-mark {
-  border-color: transparent;
   color: var(--v2-success);
 }
 .v2-exp-choice.is-wrong .v2-exp-choice-mark {
-  border-color: transparent;
   color: var(--v2-danger);
 }
 .v2-exp-choice-text {
   flex: 1;
   min-width: 0;
-  font: var(--v2-type-body);
-  line-height: 1.45;
+  font: 400 15px/24px var(--v2-font-sans);
   overflow-wrap: anywhere;
   overflow-x: auto;
   overflow-y: hidden;
   scrollbar-width: thin;
 }
 
-/* "I don't know": a quieter, unboxed row under the choices. Its key mark sits in the choices' mark
- * column (1px border + 10px padding) and its label in their text column. Kin to .v2-mcq-reveal. */
+/* "I don't know": a quieter row under the ledger. Its "?" sits in the choices' numeral column and its
+ * label in their text column; the button's padding is pulled back by an equal negative margin. */
 .v2-exp-idk {
   appearance: none;
   display: flex;
   align-items: center;
-  gap: 9px;
+  gap: 12px;
   width: fit-content;
-  margin: 4px 0 -5px;
-  padding: 5px 10px 5px 11px;
+  margin: 8px 0 -8px -8px;
+  padding: 6px 10px 6px 8px;
   border: 0;
   border-radius: 8px;
   background: transparent;
-  font: var(--v2-type-label);
-  font-weight: 400;
+  font: var(--v2-type-body-sm);
   color: var(--v2-ink-3);
   white-space: nowrap;
   cursor: pointer;
@@ -5327,15 +5344,12 @@ body,
   transition: color 140ms ease;
 }
 .v2-exp-idk .v2-exp-choice-mark {
-  margin-top: 0;
+  height: 22px;
   color: inherit;
 }
 @media (hover: hover) {
   .v2-exp-idk:hover {
     color: var(--v2-ink-1);
-  }
-  .v2-exp-idk:hover .v2-exp-choice-mark {
-    border-color: var(--v2-border-strong);
   }
 }
 .v2-exp-idk:active {
@@ -5346,15 +5360,14 @@ body,
   outline-offset: -2px;
 }
 
-/* Settled footer. The choices above already show right and wrong, so the explanation stays in
-   reading ink: one tinted rule down its left edge and a one-word lead carry the verdict, and the
-   prose and its math share the same calm colour. The text starts on the choices' mark column
-   (2px rule + 9px), and "Ask why" sits under it on the same axis. */
+/* Settled footer. The rows above already show right and wrong, so the explanation stays in reading
+   ink: one tinted rule down its left edge and a one-word lead carry the verdict, and the prose and its
+   math share the same calm colour. "Ask why" sits under it on the same axis. */
 .v2-exp-check-why {
   --why-tint: var(--v2-ink-3);
   --why-rule: var(--v2-border-strong);
-  margin-top: 16px;
-  padding: 1px 0 1px 9px;
+  margin-top: 18px;
+  padding: 1px 0 1px 12px;
   border-left: 2px solid var(--why-rule);
   display: flex;
   flex-direction: column;
@@ -5495,16 +5508,20 @@ body,
   [data-theme="dark"] {
     --v2-gutter: 12px;
   }
+  /* On a phone the card bleeds only as far as the gutter, so it never meets the screen edge. */
+  .v2-exp-check {
+    --exp-pad: var(--v2-gutter);
+  }
 }
 @media (max-width: 600px), (pointer: coarse) {
   .v2-exp-choice {
-    min-height: 44px;
-    padding: 10px 12px;
+    min-height: 48px;
+    padding: 12px var(--exp-pad);
   }
   .v2-exp-idk {
     min-height: 44px;
-    margin: 0 0 -12px;
-    padding: 0 12px 0 13px;
+    margin: 4px 0 -12px -12px;
+    padding: 0 12px;
   }
   .v2-exp-check-ask {
     height: 36px;
