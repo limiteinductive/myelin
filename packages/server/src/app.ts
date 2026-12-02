@@ -4608,6 +4608,9 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
         scheduled_interval_ms: scheduledIntervalMs,
         ...(scheduleKind ? { schedule_kind: scheduleKind } : {}),
         ...(nextDepth ? { next_depth: nextDepth } : {}),
+        ...(verdict.ok && !verdict.failed && checkExerciseV2?.referenceSteps && checkExerciseV2.referenceSteps.length > 0
+          ? { reference_steps: checkExerciseV2.referenceSteps }
+          : {}),
         scheduler,
       };
 
@@ -5314,6 +5317,9 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
         scheduled_interval_ms: scheduledIntervalMs,
         ...(scheduleKind ? { schedule_kind: scheduleKind } : {}),
         ...(nextDepth ? { next_depth: nextDepth } : {}),
+        ...(verdict.ok && !verdict.failed && followupExerciseV2?.referenceSteps && followupExerciseV2.referenceSteps.length > 0
+          ? { reference_steps: followupExerciseV2.referenceSteps }
+          : {}),
         scheduler,
       };
 

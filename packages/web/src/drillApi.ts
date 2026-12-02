@@ -277,6 +277,8 @@ export interface CheckDrillResponse {
   gate_passed?: boolean;
   gate_transition?: "production";
   next_stage?: GateNextStage;
+  /** Optional concise step-by-step worked solution revealed only after the attempt closes. */
+  reference_steps?: string[];
 }
 
 export interface BriefingCrux {

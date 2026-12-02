@@ -636,6 +636,45 @@ function LearnerSaid(props: { text: string; onDblClick?: (() => void) | undefine
   );
 }
 
+function WorkedSolutionCard(props: { steps?: readonly string[] | undefined; resetKey: string }) {
+  const [open, setOpen] = createSignal(false);
+  createEffect(
+    () => props.resetKey,
+    () => {
+      setOpen(false);
+    },
+  );
+  const bodyId = `v2-ref-${uuidv7()}`;
+  return (
+    <Show when={props.steps && props.steps.length > 0}>
+      <div class={{ "v2-ref-solution": true, "is-open": open() }}>
+        <button
+          type="button"
+          class="v2-ref-solution-toggle"
+          aria-expanded={open() ? "true" : "false"}
+          aria-controls={bodyId}
+          onClick={() => setOpen((v) => !v)}
+        >
+          <FoldChevron />
+          <span>Worked solution</span>
+        </button>
+        <Show when={open()}>
+          <ol id={bodyId} class="v2-ref-solution-steps" data-citable="true">
+            <For each={props.steps ?? []}>
+              {(step, i) => (
+                <li class="v2-ref-solution-step">
+                  <span class="v2-ref-solution-num" aria-hidden="true">{i() + 1}</span>
+                  <span class="v2-ref-solution-text">{inline(step)}</span>
+                </li>
+              )}
+            </For>
+          </ol>
+        </Show>
+      </div>
+    </Show>
+  );
+}
+
 /**
  * Shared Exploration & Post-Rep turn affordances:
  * 1. The check deck (`checks[]`) inside `.v2-exp-check`: a flush-left stepper of pips switches between
@@ -4852,6 +4891,7 @@ export function DrillView() {
 
         {/* Quiet post-pass curiosity follow-up */}
         <Show when={passedVerdict()?.ok}>
+          <WorkedSolutionCard steps={passedVerdict()?.reference_steps} resetKey={sessionKey()} />
           <Show when={postBeats().length > 0}>
             <div class="v2-beats v2-post-beats">
               <For each={postBeats()}>

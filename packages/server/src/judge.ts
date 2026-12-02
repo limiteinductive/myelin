@@ -5760,7 +5760,8 @@ ${targetRule}
 - Format math/shapes in KaTeX ($...$) and reserve backticks strictly for literal code identifiers.
 - ${deliverableGuide[targetDeliverable]}
 - ${modalityGuide[modality]}
-- Return ONLY valid JSON: {"target_claim": string, "setup": string, "requests": [{"id": string, "text": string, "deliverable": "${targetDeliverable}"}], "required": [{"id": string, "requestId": string, "unitId": string, "accepts": string}], "starter": string|null}`;
+- "reference_steps": 2-4 concise steps solving "requests" directly from "setup".
+- Return ONLY valid JSON: {"target_claim": string, "setup": string, "requests": [{"id": string, "text": string, "deliverable": "${targetDeliverable}"}], "required": [{"id": string, "requestId": string, "unitId": string, "accepts": string}], "reference_steps": [string], "starter": string|null}`;
     const prior = (opts.priorPrompts ?? []).filter(Boolean).slice(-3);
     const mem = promptGenerationLearnerContext(opts.learnerMemory);
 

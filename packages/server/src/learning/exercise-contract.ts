@@ -37,6 +37,8 @@ export interface ExerciseV2 {
     starter: string | null;
   };
   required: ExerciseCriterion[];
+  /** Concise step-by-step worked solution generated at prompt birth; private until the attempt closes. */
+  referenceSteps?: string[] | undefined;
 }
 
 export type CriterionEvidenceRef =
@@ -352,6 +354,22 @@ export function exerciseCardinalityLimits(opts: {
  * - any request/criterion is malformed or points at an unknown requestId
  * - a single-criterion card stacks two independent question demands or joins two criteria with " AND "
  */
+function sanitizeReferenceSteps(raw: unknown): string[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const out: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== "string") continue;
+    const cleaned = item
+      .trim()
+      .replace(/^(?:[-*•]|\d+[.)])\s+/, "")
+      .trim();
+    if (cleaned.length < 3) continue;
+    out.push(cleaned.length > 360 ? `${cleaned.slice(0, 357).trimEnd()}…` : cleaned);
+    if (out.length >= 5) break;
+  }
+  return out.length > 0 ? out : undefined;
+}
+
 export function validateExerciseV2(
   raw: unknown,
   opts: {
@@ -455,6 +473,7 @@ export function validateExerciseV2(
       : typeof pub.starter === "string" && pub.starter.trim().length >= 6
         ? pub.starter.trim()
         : null;
+  const referenceSteps = sanitizeReferenceSteps(obj.reference_steps ?? obj.referenceSteps);
 
   return {
     version: 2,
@@ -468,6 +487,7 @@ export function validateExerciseV2(
       starter,
     },
     required,
+    ...(referenceSteps ? { referenceSteps } : {}),
   };
 }
 
@@ -525,6 +545,7 @@ export function parseStoredExerciseV2(raw: unknown): ExerciseV2 | null {
     seenCritIds.add(cId);
     required.push({ id: cId, requestId: reqId, unitId, accepts });
   }
+  const referenceSteps = sanitizeReferenceSteps(obj.referenceSteps ?? obj.reference_steps);
   return {
     version: 2,
     id,
@@ -537,6 +558,7 @@ export function parseStoredExerciseV2(raw: unknown): ExerciseV2 | null {
       starter,
     },
     required,
+    ...(referenceSteps ? { referenceSteps } : {}),
   };
 }
 
