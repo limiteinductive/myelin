@@ -75,6 +75,7 @@ Myelin is a tool for learning any subject with an AI tutor in one ongoing conver
 - Use three icons only: plus, send (an upward arrow) and close.
 - Draw them as inline SVG at 18px with a 1.75px stroke in the current text colour.
 - Give every icon-only button an accessible label. Make everything else a word.
+- Never place decorative colored status dots (`●`) beside headings, labels, or list rows — let typography, hierarchy, and whitespace carry state without dashboard clutter.
 
 ## Assets
 

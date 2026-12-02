@@ -37,6 +37,7 @@ Myelin is a tool for learning any subject with an AI tutor in one ongoing conver
 - Support the light and dark themes from the tokens alone.
 - `design/tokens.css` is generated from `design/tokens.json`. Regenerate it; do not edit it by hand.
 - **No trailing right-edge arrows (`→`) on list items or clickable rows** (e.g. branch rows, cards, navigation rows). Let hover fills, typography, and hairlines carry clickability without decorative far-right arrows.
+- **No decorative colored status dots (`●`)** beside headings, labels, or list rows (e.g. `● Practice first`). They look like generic AI-dashboard slop; let typography, spacing, and quiet structural contrast carry state instead.
 - **Use plain, self-evident labels** for user-facing metadata (e.g. `Easy` / `Medium` / `Hard`, not cryptic metaphors like `Core` / `Stretch`).
 
 ## Engineering principles
