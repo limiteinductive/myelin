@@ -845,34 +845,35 @@ body,
   overflow-y: auto;
   transition: padding-right 240ms cubic-bezier(0.22, 1, 0.36, 1);
 }
-/* Reserve the floating right Progress rail width so the main drill column stays centered between both side panels. */
+/* Reserve the right rail's width so the main drill column stays centered between both side panels. */
 .v2-main.has-rail:not(.rail-overlay) .v2-body {
-  padding-right: 316px;
+  padding-right: 304px;
 }
 
-/* ---------- Floating Right-Hand Progress Rail ----------
-   Two sections, top to bottom: the Memory Horizon and Active Reflexes (see the .rp-* block).
-   Three type tiers: anchors (label, medium, ink-1) > reflex text (label, regular, ink-1)
-   > captions, keys and section labels (meta, regular, ink-3). Everything sits on a 4px grid.
-   --v2-rail-pad is the single text axis: all rail text starts and ends on it. The rail is
-   8px wider than its old 296px so the wider gutter does not narrow the 254px text measure;
-   .v2-body reserves the rail width plus its 12px offset. */
+/* ---------- Right-Hand Progress Rail ----------
+   One instrument, the Memory Horizon (see the .rp-* block). On a wide canvas it has no box at
+   all: no border, fill or shadow, just type and one thin line sitting on the page, so the air
+   around it is the page's own. Its right text edge is --v2-rail-pad from the window edge, which
+   lands within a couple of pixels of the top-right toggle glyph. Only the narrow-screen overlay,
+   which floats over the thread, is a surfaced card.
+   Type tiers: figures (body, medium, ink-1) > stance (label, medium, ink-1) > captions and keys
+   (meta, regular, ink-2 / ink-3). --v2-rail-pad is the single text axis; .v2-body reserves the
+   rail's width. */
 .v2-rail {
   --v2-rail-w: 304px;
   --v2-rail-pad: 24px;
   position: absolute;
-  top: calc(52px + env(safe-area-inset-top, 0px));
-  right: calc(12px + env(safe-area-inset-right, 0px));
+  top: calc(64px + env(safe-area-inset-top, 0px));
+  right: env(safe-area-inset-right, 0px);
   width: var(--v2-rail-w);
-  max-height: calc(100% - 64px - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px));
+  max-height: calc(100% - 76px - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px));
   box-sizing: border-box;
   overflow-y: auto;
   overscroll-behavior: contain;
   scrollbar-width: none;
-  background: color-mix(in srgb, var(--v2-surface) 50%, var(--v2-bg));
-  border: 1px solid var(--v2-hairline-soft);
+  background: transparent;
+  border: 1px solid transparent;
   border-radius: calc(var(--v2-radius) + 1px);
-  box-shadow: var(--v2-edge-light);
   color: var(--v2-ink-2);
   font: var(--v2-type-label);
   font-weight: 400;
@@ -884,6 +885,9 @@ body,
   display: none;
 }
 .v2-rail.is-overlay {
+  top: calc(52px + env(safe-area-inset-top, 0px));
+  right: calc(12px + env(safe-area-inset-right, 0px));
+  max-height: calc(100% - 64px - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px));
   background: var(--v2-surface);
   border-color: var(--v2-hairline);
   box-shadow: var(--v2-float-shadow);
@@ -893,7 +897,7 @@ body,
 /* A section's first line is a 24px head holding 16px text, so 20px of top padding puts that text
    24px under the section edge, matching the 24px under the last line. */
 .v2-rail-sec {
-  padding: 20px var(--v2-rail-pad) 24px;
+  padding: 20px calc(var(--v2-rail-pad) - 1px) 24px;
 }
 .v2-rail-sec + .v2-rail-sec {
   border-top: 1px solid var(--v2-hairline-soft);
@@ -4226,29 +4230,24 @@ body,
   }
 }
 
-/* ---------- Global Right Rail: Memory Horizon + Active Reflexes ----------
+/* ---------- Right Rail: The Memory Horizon ----------
+   A lone instrument, so it is set with a lot of air and very little ink.
    Spacing is a strict 4px scale (4 / 8 / 12 / 16 / 24) and nothing else.
    - One text axis: every glyph starts and ends on --v2-rail-pad.
-   - Interactive rows are inset hover surfaces. Each bleeds --rp-inset past the text axis on both
-     sides and pads its content back by the same amount, so a fill is always a whole rounded
-     rectangle with equal padding top/bottom and left/right, and its text never leaves the axis.
-   - Dividers are structure and never belong to a hover surface: full-bleed between sections
-     (.v2-rail-sec), inset on the text axis within a section (.rp-foot, between reflexes).
-   - Vertical cadence, measured text to text: 24 to a section edge, 16 between blocks,
-     12 inside a block, 4 from a key to its value. */
+   - Vertical cadence, measured ink to ink: 24 between every band (stance, line, figures,
+     caption, footer), except 16 from the line to the figures it measures, and 4 from a key to
+     its figure. The footer hairline sits 24 from the text on either side of it.
+   - The one interactive row is an inset hover surface: it bleeds --rp-inset past the text axis
+     on both sides and pads its content back by the same amount, so the fill is a whole rounded
+     rectangle and its text never leaves the axis. The hairline above it is structure and
+     belongs to .rp-foot, never to the button. */
 .rp-rail {
   --rp-ease: cubic-bezier(0.22, 1, 0.36, 1);
   --rp-inset: 12px;
   --rp-surface-radius: 8px;
 }
-.rp-rail .katex {
-  font-size: 1.02em;
-}
-.rp-rail .myl-math {
-  color: var(--v2-ink-1);
-}
 
-/* One meta voice for every caption, key, count and footnote in the rail. */
+/* One meta voice for every caption, key and footnote in the rail. */
 .rp-empty-note,
 .rp-hz-meta,
 .rp-hz-k,
@@ -4262,8 +4261,8 @@ body,
   color: var(--v2-ink-3);
 }
 
-/* Quiet text button: a 24px hit box whose label sits 8px in. Where one ends a row or starts an
-   action line it is pulled out by that 8px so the label, not the hit box, lands on the text axis. */
+/* Quiet text button: a 24px hit box whose label sits 8px in. Ending a row, it is pulled out by
+   that 8px so the label, not the hit box, lands on the text axis. */
 .rp-quiet-btn {
   appearance: none;
   border: 0;
@@ -4310,15 +4309,12 @@ body,
   text-wrap: pretty;
 }
 
-/* Section footer: an inset hairline on the text axis, 16px clear of the block above, with the
-   footer line's text 16px below it. The hairline belongs to this wrapper, never to a button. */
+/* Footer: the instrument's only rule, an inset hairline on the text axis. */
 .rp-foot {
-  margin-top: 16px;
+  margin-top: 24px;
   border-top: 1px solid var(--v2-hairline-soft);
-  transition: border-color 140ms ease;
 }
 
-/* 1. The Memory Horizon */
 .rp-horizon {
   transition: opacity 240ms var(--rp-ease);
 }
@@ -4371,56 +4367,77 @@ body,
   margin-right: -8px;
   color: var(--v2-ink-2);
 }
+
+/* The horizon line: 4px, no track behind it, so the 2px gaps between buckets are clean page.
+   Only its two ends carry colour (amber for shaky work due now, green for what is holding);
+   everything between is one neutral that thins out the further away the work is. */
 .rp-hz-strip {
   display: flex;
   align-items: stretch;
   gap: 2px;
-  height: 6px;
-  margin-top: 16px;
-  border-radius: 999px;
-  overflow: hidden;
-  background: var(--v2-hairline-soft);
+  height: 4px;
+  margin-top: 20px;
 }
 .rp-hz-seg {
+  position: relative;
   display: flex;
   min-width: 4px;
   height: 100%;
-  border-radius: 2px;
-  overflow: hidden;
   transition: flex-grow 260ms var(--rp-ease);
 }
-.rp-hz-seg.is-now {
-  gap: 1px;
+/* A 4px line is too thin to hover, so each bucket's tip target reaches 8px above and below it. */
+.rp-hz-seg::after {
+  content: "";
+  position: absolute;
+  inset: -8px 0;
+}
+.rp-hz-seg:first-child {
+  border-top-left-radius: 2px;
+  border-bottom-left-radius: 2px;
+}
+.rp-hz-seg:last-child {
+  border-top-right-radius: 2px;
+  border-bottom-right-radius: 2px;
 }
 .rp-hz-seg.is-now > i {
   display: block;
   height: 100%;
   min-width: 2px;
 }
+.rp-hz-seg.is-now > i:first-child {
+  border-top-left-radius: inherit;
+  border-bottom-left-radius: inherit;
+}
+.rp-hz-seg.is-now > i:last-child {
+  border-top-right-radius: inherit;
+  border-bottom-right-radius: inherit;
+}
 .rp-hz-seg.is-now > i.is-shaky {
-  background: var(--v2-warn);
+  background: color-mix(in srgb, var(--v2-warn) 88%, transparent);
 }
 .rp-hz-seg.is-now > i.is-review {
-  background: color-mix(in srgb, var(--v2-ink-2) 72%, transparent);
+  background: color-mix(in srgb, var(--v2-fg) 46%, transparent);
 }
 .rp-hz-seg.is-now > i.is-new {
-  background: color-mix(in srgb, var(--v2-ink-3) 50%, transparent);
+  background: color-mix(in srgb, var(--v2-fg) 30%, transparent);
 }
 .rp-hz-seg.is-today {
-  background: color-mix(in srgb, var(--v2-ink-3) 42%, transparent);
+  background: color-mix(in srgb, var(--v2-fg) 22%, transparent);
 }
 .rp-hz-seg.is-week {
-  background: color-mix(in srgb, var(--v2-ink-2) 48%, transparent);
+  background: color-mix(in srgb, var(--v2-fg) 14%, transparent);
 }
 .rp-hz-seg.is-long {
-  background: color-mix(in srgb, var(--v2-success) 82%, var(--v2-ink-2));
+  background: color-mix(in srgb, var(--v2-success) 64%, transparent);
 }
-/* Four equal columns; the first key and value start on the text axis. */
+
+/* Four equal columns; the first key and figure start on the text axis. The figures are the
+   instrument's reading, so they alone step up to body size. */
 .rp-hz-buckets {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
   column-gap: 8px;
-  margin-top: 12px;
+  margin-top: 16px;
 }
 .rp-hz-col {
   display: flex;
@@ -4429,8 +4446,10 @@ body,
   min-width: 0;
 }
 .rp-hz-v {
-  font: var(--v2-type-label);
+  font: var(--v2-type-body);
   font-weight: 500;
+  line-height: 24px;
+  letter-spacing: -0.01em;
   font-variant-numeric: tabular-nums;
   color: var(--v2-ink-1);
 }
@@ -4444,19 +4463,31 @@ body,
   font-weight: 400;
   color: var(--v2-ink-3);
 }
-/* One 16px line; the verdict check is exactly that tall, so swapping it in shifts nothing. */
+
+/* Caption: always two 20px lines tall (the read, then its detail), whether or not the second
+   line has anything to say, so a verdict swapping in moves nothing below it. */
 .rp-hz-cap {
   display: flex;
-  align-items: flex-start;
+  flex-direction: column;
+  min-height: 40px;
+  margin-top: 24px;
+  line-height: 20px;
+}
+.rp-hz-cap-lead {
+  display: flex;
+  align-items: center;
   gap: 8px;
-  min-height: 16px;
-  margin-top: 16px;
+  min-height: 20px;
+  color: var(--v2-ink-2);
   text-wrap: pretty;
 }
-.rp-hz-cap.is-verdict-pass {
+.rp-hz-cap-detail {
+  color: var(--v2-ink-3);
+}
+.rp-hz-cap.is-verdict-pass .rp-hz-cap-lead {
   color: color-mix(in srgb, var(--v2-success) 80%, var(--v2-ink-1));
 }
-.rp-hz-cap.is-verdict-again {
+.rp-hz-cap.is-verdict-again .rp-hz-cap-lead {
   color: var(--v2-warn-ink);
 }
 .rp-hz-check {
@@ -4470,15 +4501,16 @@ body,
   background: var(--v2-success-soft);
   color: var(--v2-success);
 }
-/* Durable progress link: a 32px inset surface, 8px under the footer hairline, padded 8px above
-   and below its one 16px line and --rp-inset left and right. The -8px bottom margin gives the
-   padding back so the line still ends 24px above the section edge. */
+
+/* Durable progress link: a 32px inset surface padded 8px above and below its one 16px line and
+   --rp-inset left and right. 16px of margin plus that 8px puts the line 24px under the hairline;
+   the -8px bottom margin gives the padding back so it also ends 24px above the section edge. */
 .rp-hz-foot {
   appearance: none;
   box-sizing: border-box;
   width: calc(100% + 2 * var(--rp-inset));
   min-height: 32px;
-  margin: 8px calc(-1 * var(--rp-inset)) -8px;
+  margin: 16px calc(-1 * var(--rp-inset)) -8px;
   padding: 8px var(--rp-inset);
   border: 0;
   border-radius: var(--rp-surface-radius);

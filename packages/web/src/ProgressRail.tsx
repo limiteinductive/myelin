@@ -256,11 +256,6 @@ export function ProgressRail(props: {
             const status = () => d().balance.status;
             const isEmpty = () => h().total === 0;
             const isPracticeStage = () => stageKind() === "unit" || stageKind() === "sitting-done";
-            const sittingRemaining = () => {
-              const q = practice.state.queue.length;
-              return q > 0 ? q : h().now;
-            };
-
             const nowTip = () => {
               if (h().now === 0) return "Nothing due right now";
               return dueSplit(d().backlog.due);
@@ -279,25 +274,28 @@ export function ProgressRail(props: {
             const durableCount = () => (useAnchored() ? h().anchored_1d : h().holding_7d);
             const durableDelta = () => fmtSignedDelta(useAnchored() ? h().anchored_1d_delta : h().holding_7d_delta);
 
-            const effortLine = () => {
-              if (isEmpty()) return "Units enter here after your first exploration.";
+            // Two tiers instead of one edge-to-edge run: the read on the first line, its detail on
+            // the second. The block always reserves both lines, so swapping states shifts nothing.
+            const effort = (): { lead: string; detail: string | null } => {
+              if (isEmpty()) return { lead: "Units enter here after your first exploration.", detail: null };
               if (verdictClosed()) {
-                if (verdictIsAgain()) return "Queued for end of sitting";
+                if (verdictIsAgain()) return { lead: "Queued for end of sitting", detail: null };
                 const n = creditedCount();
                 if (n > 0) {
-                  return `Cleared · refreshed ${n} due ${n === 1 ? "foundation" : "foundations"}`;
+                  return { lead: "Cleared", detail: `Refreshed ${n} due ${n === 1 ? "foundation" : "foundations"}` };
                 }
                 const cleared = d().backlog.cleared_today;
-                return cleared > 0 ? `Cleared · ${cleared} today` : "Cleared · moved rightward";
+                return { lead: "Cleared", detail: cleared > 0 ? `${cleared} today` : "Moved rightward" };
               }
               if (h().now === 0) {
-                const nextCap = caughtUpCaption(d().backlog, false);
                 const cleared = d().backlog.cleared_today;
-                return cleared > 0 ? `${nextCap} · ${cleared} cleared today` : nextCap;
+                return {
+                  lead: caughtUpCaption(d().backlog, false),
+                  detail: cleared > 0 ? `${cleared} cleared today` : null,
+                };
               }
               const est = fmtMinutes(d().backlog.estimated_minutes * 60_000);
-              const split = dueSplit(d().backlog.due);
-              return split ? `~${est} · ${split}` : `~${est}`;
+              return { lead: `~${est} to clear`, detail: dueSplit(d().backlog.due) || null };
             };
 
             return (
@@ -332,13 +330,13 @@ export function ProgressRail(props: {
                     }
                   >
                     <button type="button" class="rp-quiet-btn rp-hz-act" onClick={handleStartPractice}>
-                      Practice ({sittingRemaining()})
+                      Practice
                     </button>
                   </Show>
                 </div>
 
                 <Show when={!isEmpty()}>
-                  {/* 6px proportional horizon strip strictly partitioning 100% of active units */}
+                  {/* Thin proportional horizon line strictly partitioning 100% of active units */}
                   <div
                     class="rp-hz-strip"
                     role="img"
@@ -395,7 +393,7 @@ export function ProgressRail(props: {
                   </div>
                 </Show>
 
-                {/* Honest 1-line effort / verdict caption (swaps in-place with 0px shift) */}
+                {/* Honest effort / verdict caption: a fixed two-line block (swaps in place, 0px shift) */}
                 <div
                   class={{
                     "rp-hz-cap": true,
@@ -403,12 +401,17 @@ export function ProgressRail(props: {
                     "is-verdict-again": verdictIsAgain(),
                   }}
                 >
-                  <Show when={verdictClosed() && !verdictIsAgain()}>
-                    <span class="rp-hz-check" aria-hidden="true">
-                      <CheckIcon />
-                    </span>
+                  <div class="rp-hz-cap-lead">
+                    <Show when={verdictClosed() && !verdictIsAgain()}>
+                      <span class="rp-hz-check" aria-hidden="true">
+                        <CheckIcon />
+                      </span>
+                    </Show>
+                    <span>{effort().lead}</span>
+                  </div>
+                  <Show when={effort().detail}>
+                    <div class="rp-hz-cap-detail">{effort().detail}</div>
                   </Show>
-                  <span>{effortLine()}</span>
                 </div>
 
                 {/* Durable progress footer -> opens full ProgressView Overview */}
