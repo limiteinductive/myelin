@@ -2724,7 +2724,17 @@ export function DrillView() {
       if (disposed || ctrl.signal.aborted) return;
       updateBeatsFor(ownerKey, (list) => {
         const item = list[beatIdx];
-        if (item?.pending && item.pendingId === pendingId) item.coach = partial;
+        if (item?.pending && item.pendingId === pendingId) {
+          item.coach = partial;
+          if (partial.trim().length > 0) item.statusLabel = undefined;
+        }
+      });
+    };
+    const onStatus = (label: string | null) => {
+      if (disposed || ctrl.signal.aborted) return;
+      updateBeatsFor(ownerKey, (list) => {
+        const item = list[beatIdx];
+        if (item?.pending && item.pendingId === pendingId) item.statusLabel = label ?? undefined;
       });
     };
 
@@ -2746,6 +2756,7 @@ export function DrillView() {
         submittedStarter: target.kind === "starter",
         signal: ctrl.signal,
         onDelta,
+        onStatus,
       });
       if (!out || disposed || ctrl.signal.aborted) {
         updateBeatsFor(ownerKey, (list) => {

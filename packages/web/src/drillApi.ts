@@ -295,8 +295,80 @@ export interface Frontier {
   created_at: number;
 }
 
+function isAbortError(err: unknown, signal?: AbortSignal | null): boolean {
+  return Boolean(signal?.aborted) || (err instanceof DOMException && err.name === "AbortError");
+}
+
+function isTransientTransportError(err: unknown, signal?: AbortSignal | null): boolean {
+  if (isAbortError(err, signal)) return false;
+  if (err instanceof TypeError) return true; // Chrome "Failed to fetch", Safari "Load failed", Firefox "NetworkError"
+  if (err instanceof SendError && (err.status === 502 || err.status === 503 || err.status === 504)) return true;
+  return false;
+}
+
+function sleepOrAbort(ms: number, signal?: AbortSignal | null): Promise<void> {
+  if (signal?.aborted) return Promise.reject(new DOMException("Aborted", "AbortError"));
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(t);
+      reject(new DOMException("Aborted", "AbortError"));
+    };
+    const t = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+function waitUntilActiveNetwork(signal?: AbortSignal | null, maxMs = 25_000): Promise<void> {
+  if (signal?.aborted) return Promise.reject(new DOMException("Aborted", "AbortError"));
+  const hidden = typeof document !== "undefined" && document.visibilityState === "hidden";
+  const offline = typeof navigator !== "undefined" && navigator.onLine === false;
+  if (!hidden && !offline) return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    const cleanup = () => {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+      if (typeof document !== "undefined") document.removeEventListener("visibilitychange", check);
+      if (typeof window !== "undefined") window.removeEventListener("online", check);
+    };
+    const check = () => {
+      const nowHidden = typeof document !== "undefined" && document.visibilityState === "hidden";
+      const nowOffline = typeof navigator !== "undefined" && navigator.onLine === false;
+      if (!nowHidden && !nowOffline) {
+        cleanup();
+        resolve();
+      }
+    };
+    const onAbort = () => {
+      cleanup();
+      reject(new DOMException("Aborted", "AbortError"));
+    };
+    const timer = setTimeout(() => {
+      cleanup();
+      resolve();
+    }, maxMs);
+    signal?.addEventListener("abort", onAbort, { once: true });
+    if (typeof document !== "undefined") document.addEventListener("visibilitychange", check);
+    if (typeof window !== "undefined") window.addEventListener("online", check);
+  });
+}
+
 async function req<T>(url: string, init?: RequestInit): Promise<T> {
-  const r = await fetch(url, { credentials: "same-origin", ...init });
+  const isGet = !init?.method || init.method.toUpperCase() === "GET";
+  let r: Response;
+  try {
+    r = await fetch(url, { credentials: "same-origin", ...init });
+  } catch (err) {
+    // Mobile Chrome / Cloudflare quick tunnels often reject the first request after sleep on a stale pooled socket.
+    if (isGet && err instanceof TypeError && !init?.signal?.aborted) {
+      await sleepOrAbort(500, init?.signal);
+      r = await fetch(url, { credentials: "same-origin", ...init });
+    } else {
+      throw err;
+    }
+  }
   const body = (await r.json().catch(() => ({}))) as T & { error?: string };
   if (!r.ok) throw new SendError(body.error ?? `HTTP ${r.status}`, r.status);
   return body;
@@ -306,95 +378,142 @@ async function req<T>(url: string, init?: RequestInit): Promise<T> {
  * Calls a streaming-capable endpoint with `?stream=1`, delivering partial coach prose via `onDelta`
  * while holding back the final structured payload until the SSE `done` event arrives.
  * Falls back cleanly to plain JSON when the server returns `application/json` (e.g. idempotent cache hit).
+ * Automatically retries transient mobile/5G disconnects on idempotent endpoints (and fast stale-socket
+ * `TypeError`s before any headers arrive on non-idempotent endpoints).
  */
 async function reqStream<T>(
   url: string,
   init: RequestInit,
   onDelta?: (partialText: string) => void,
   onStatus?: (label: string | null) => void,
+  opts?: { idempotent?: boolean },
 ): Promise<T> {
-  if (!onDelta && !onStatus) return req<T>(url, init);
+  if (!onDelta && !onStatus) {
+    if (!opts?.idempotent) return req<T>(url, init);
+    const backoffs = [700, 1800, 3500];
+    let lastErr: unknown;
+    for (let attempt = 0; attempt <= backoffs.length; attempt++) {
+      try {
+        return await req<T>(url, init);
+      } catch (err) {
+        lastErr = err;
+        if (attempt >= backoffs.length || !isTransientTransportError(err, init.signal)) throw err;
+        await waitUntilActiveNetwork(init.signal);
+        await sleepOrAbort(backoffs[attempt]!, init.signal);
+      }
+    }
+    throw lastErr;
+  }
+
   const sep = url.includes("?") ? "&" : "?";
-  const r = await fetch(`${url}${sep}stream=1`, { credentials: "same-origin", ...init });
-  if (!r.ok) {
-    const body = (await r.json().catch(() => ({}))) as { error?: string };
-    throw new SendError(body.error ?? `HTTP ${r.status}`, r.status);
-  }
-  const ct = (r.headers.get("content-type") ?? "").toLowerCase();
-  if (!ct.includes("text/event-stream") || !r.body) {
-    return (await r.json()) as T;
-  }
+  const streamUrl = `${url}${sep}stream=1`;
+  const idempotent = Boolean(opts?.idempotent);
+  const backoffs = idempotent ? [700, 1800, 3500] : [600];
 
-  const reader = r.body.getReader();
-  const decoder = new TextDecoder();
-  let buf = "";
-  let donePayload: T | undefined;
+  for (let attempt = 0; attempt <= backoffs.length; attempt++) {
+    const attemptStart = Date.now();
+    let gotResponseHeaders = false;
+    try {
+      const r = await fetch(streamUrl, { credentials: "same-origin", ...init });
+      gotResponseHeaders = true;
+      if (!r.ok) {
+        const body = (await r.json().catch(() => ({}))) as { error?: string };
+        throw new SendError(body.error ?? `HTTP ${r.status}`, r.status);
+      }
+      if (attempt > 0) onStatus?.(null);
+      const ct = (r.headers.get("content-type") ?? "").toLowerCase();
+      if (!ct.includes("text/event-stream") || !r.body) {
+        return (await r.json()) as T;
+      }
 
-  const processFrame = (frame: string) => {
-    let eventName = "message";
-    const dataLines: string[] = [];
-    for (const rawLine of frame.split(/\r?\n/)) {
-      if (rawLine.startsWith("event:")) eventName = rawLine.slice(6).trim();
-      else if (rawLine.startsWith("data:")) dataLines.push(rawLine.slice(5).trimStart());
-    }
-    if (dataLines.length === 0) return;
-    const rawData = dataLines.join("\n");
-    if (eventName === "delta") {
+      const reader = r.body.getReader();
+      const decoder = new TextDecoder();
+      let buf = "";
+      let donePayload: T | undefined;
+
+      const processFrame = (frame: string) => {
+        let eventName = "message";
+        const dataLines: string[] = [];
+        for (const rawLine of frame.split(/\r?\n/)) {
+          if (rawLine.startsWith("event:")) eventName = rawLine.slice(6).trim();
+          else if (rawLine.startsWith("data:")) dataLines.push(rawLine.slice(5).trimStart());
+        }
+        if (dataLines.length === 0) return;
+        const rawData = dataLines.join("\n");
+        if (eventName === "delta") {
+          try {
+            const parsed = JSON.parse(rawData) as { text?: string };
+            if (typeof parsed.text === "string") onDelta?.(parsed.text);
+          } catch {
+            /* ignore malformed delta chunk */
+          }
+        } else if (eventName === "text_reset") {
+          onDelta?.("");
+        } else if (eventName === "status") {
+          try {
+            const parsed = JSON.parse(rawData) as { text?: string | null };
+            onStatus?.(typeof parsed.text === "string" ? parsed.text : null);
+          } catch {
+            /* ignore malformed status chunk */
+          }
+        } else if (eventName === "done") {
+          onStatus?.(null);
+          donePayload = JSON.parse(rawData) as T;
+        } else if (eventName === "error") {
+          onStatus?.(null);
+          let msg = "Stream failed";
+          try {
+            const parsed = JSON.parse(rawData) as { error?: string };
+            if (typeof parsed.error === "string" && parsed.error) msg = parsed.error;
+          } catch {
+            /* ignore */
+          }
+          // Server-emitted error is terminal (not a transport drop): use 500 so reconnect loop doesn't retry it.
+          throw new SendError(msg, 500);
+        }
+      };
+
       try {
-        const parsed = JSON.parse(rawData) as { text?: string };
-        if (typeof parsed.text === "string") onDelta?.(parsed.text);
-      } catch {
-        /* ignore malformed delta chunk */
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buf += decoder.decode(value, { stream: true });
+          let splitIdx = buf.search(/\r?\n\r?\n/);
+          while (splitIdx !== -1) {
+            const frame = buf.slice(0, splitIdx);
+            const delim = buf.slice(idxOrZero(splitIdx, buf)).match(/^\r?\n\r?\n/)?.[0].length ?? 2;
+            buf = buf.slice(splitIdx + delim);
+            if (frame.trim()) processFrame(frame);
+            splitIdx = buf.search(/\r?\n\r?\n/);
+          }
+        }
+        buf += decoder.decode();
+        if (buf.trim()) processFrame(buf);
+      } finally {
+        reader.releaseLock();
       }
-    } else if (eventName === "text_reset") {
-      onDelta?.("");
-    } else if (eventName === "status") {
-      try {
-        const parsed = JSON.parse(rawData) as { text?: string | null };
-        onStatus?.(typeof parsed.text === "string" ? parsed.text : null);
-      } catch {
-        /* ignore malformed status chunk */
-      }
-    } else if (eventName === "done") {
-      onStatus?.(null);
-      donePayload = JSON.parse(rawData) as T;
-    } else if (eventName === "error") {
-      onStatus?.(null);
-      let msg = "Stream failed";
-      try {
-        const parsed = JSON.parse(rawData) as { error?: string };
-        if (typeof parsed.error === "string" && parsed.error) msg = parsed.error;
-      } catch {
-        /* ignore */
-      }
-      throw new SendError(msg, 502);
-    }
-  };
 
-  try {
-    while (true) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      buf += decoder.decode(value, { stream: true });
-      let splitIdx = buf.search(/\r?\n\r?\n/);
-      while (splitIdx !== -1) {
-        const frame = buf.slice(0, splitIdx);
-        const delim = buf.slice(splitIdx).match(/^\r?\n\r?\n/)?.[0].length ?? 2;
-        buf = buf.slice(splitIdx + delim);
-        if (frame.trim()) processFrame(frame);
-        splitIdx = buf.search(/\r?\n\r?\n/);
+      if (donePayload === undefined) {
+        throw new SendError("Stream ended before response completed.", 502);
       }
+      return donePayload;
+    } catch (err) {
+      const canRetry =
+        attempt < backoffs.length &&
+        (idempotent
+          ? isTransientTransportError(err, init.signal)
+          : !gotResponseHeaders && err instanceof TypeError && !init.signal?.aborted && Date.now() - attemptStart < 2500);
+      if (!canRetry) throw err;
+      onStatus?.("Reconnecting…");
+      await waitUntilActiveNetwork(init.signal);
+      await sleepOrAbort(backoffs[attempt]!, init.signal);
     }
-    buf += decoder.decode();
-    if (buf.trim()) processFrame(buf);
-  } finally {
-    reader.releaseLock();
   }
+  throw new SendError("Stream ended before response completed.", 502);
+}
 
-  if (donePayload === undefined) {
-    throw new SendError("Stream ended before response completed.", 502);
-  }
-  return donePayload;
+function idxOrZero(idx: number, _buf: string): number {
+  return idx >= 0 ? idx : 0;
 }
 
 export interface DependencyLensNode {
@@ -717,6 +836,7 @@ export function submitAttemptTurn(
     },
     onDelta,
     onStatus,
+    { idempotent: Boolean(payload.turn_id) },
   );
 }
 
