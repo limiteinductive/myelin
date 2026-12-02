@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { INLINE, inlineCodeClass } from "../src/text.js";
+import { INLINE, LEARNER_INLINE, inlineCodeClass } from "../src/text.js";
 
 describe("inline math regex", () => {
   const splitPieces = (s: string) => s.split(INLINE).filter(Boolean);
@@ -59,5 +59,18 @@ describe("inlineCodeClass", () => {
     expect(inlineCodeClass("(B, H, T, D)")).toBe("app-code is-nowrap");
     expect(inlineCodeClass("torch.einsum")).toBe("app-code is-nowrap");
     expect(inlineCodeClass("dx = (dx_hat - dx_hat.mean(-1, keepdim=True)) / std")).toBe("app-code");
+  });
+});
+
+describe("LEARNER_INLINE", () => {
+  it("extracts inline code and math while leaving asterisks and underscores literal", () => {
+    const line = "Does `np.einsum` match x_1 * y_2 for $(4, 5)$?";
+    expect(line.split(LEARNER_INLINE).filter(Boolean)).toEqual([
+      "Does ",
+      "`np.einsum`",
+      " match x_1 * y_2 for ",
+      "$(4, 5)$",
+      "?",
+    ]);
   });
 });

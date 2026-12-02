@@ -65,6 +65,11 @@ export const INLINE = new RegExp(
 
 const MATH_ONLY = /(\$\$[^$\n]+?\$\$|(?<!\\)\$(?=[^\s$])(?:\\\$|[^$\n])*?(?:\\\$|[^\s$\\])\$(?!\d))/g;
 
+export const LEARNER_INLINE = new RegExp(
+  `(${INLINE_CODE_PAT}|\\$\\$[^$\\n]+?\\$\\$|\\\\\\$|${INLINE_MATH_PAT})`,
+  "g",
+);
+
 /**
  * Renders only $...$ and $$...$$ math inside learner-written beats while leaving underscores
  * (like `x_1`, `1_i`) and asterisks (like `sigma**2`) completely untouched as literal text.
@@ -75,6 +80,30 @@ export function mathOnly(text: string): JSX.Element[] {
     if (!piece) continue;
     if (i % 2 === 0) out.push(piece);
     else if (piece.startsWith("$$")) {
+      const tex = piece.slice(2, -2).trim();
+      out.push(<span class="myl-math app-math-display" data-tex={tex} innerHTML={mathHtml(tex, true)} />);
+    } else {
+      const tex = piece.slice(1, -1);
+      out.push(<span class="myl-math" data-tex={tex} innerHTML={mathHtml(tex, false)} />);
+    }
+  }
+  return out;
+}
+
+/**
+ * Renders inline code spans (`...`) and math ($...$, $$...$$) inside learner prose cells
+ * while keeping underscores and asterisks literal (so `x_1` or `a * b` never turn into italics).
+ */
+export function learnerInline(text: string): JSX.Element[] {
+  const out: JSX.Element[] = [];
+  for (const [i, piece] of text.split(LEARNER_INLINE).entries()) {
+    if (!piece) continue;
+    if (i % 2 === 0) out.push(piece);
+    else if (piece === "\\$") out.push("$");
+    else if (piece.startsWith("`")) {
+      const code = piece.slice(1, -1);
+      out.push(<code class={inlineCodeClass(code)}>{code}</code>);
+    } else if (piece.startsWith("$$")) {
       const tex = piece.slice(2, -2).trim();
       out.push(<span class="myl-math app-math-display" data-tex={tex} innerHTML={mathHtml(tex, true)} />);
     } else {

@@ -41,7 +41,7 @@ import { PracticeContext, sessionHasWork, type Beat, type SittingSlot, type Sitt
 import { handlePadIndentKey } from "./padKeys.js";
 import { formatStructuredPrompt } from "./promptFormat.js";
 import { SendError } from "./sync.js";
-import { Body, inline, mathOnly } from "./text.js";
+import { Body, inline, learnerInline, mathOnly } from "./text.js";
 
 function PromptDisplay(props: {
   prompt: string;
@@ -354,34 +354,83 @@ function BeatCitations(props: { items?: readonly Citation[] | undefined }) {
   );
 }
 
-function AddedUnitsList(props: { items?: readonly AddedUnit[] | undefined; removingId: string | null; onUndo: (u: AddedUnit) => void }) {
+function AddedUnitsList(props: {
+  items?: readonly AddedUnit[] | undefined;
+  removingId: string | null;
+  onUndo: (u: AddedUnit) => void;
+  foldable?: boolean | undefined;
+}) {
   const practice = useContext(PracticeContext);
+  const canFold = () => Boolean(props.foldable) && (props.items?.length ?? 0) >= 2;
+  const [folded, setFolded] = createSignal(canFold());
+  const [userToggled, setUserToggled] = createSignal(false);
+
+  createEffect(
+    () => canFold(),
+    (nowFoldable) => {
+      if (!nowFoldable) {
+        setFolded(false);
+        setUserToggled(false);
+      } else if (!userToggled()) {
+        setFolded(true);
+      }
+    },
+  );
+
+  const isFolded = () => canFold() && folded();
+  const activeCount = () => {
+    const items = props.items ?? [];
+    return items.filter((u) => !practice.state.removedUnits[u.unit_id]).length;
+  };
+  const summaryLabel = () => {
+    const total = props.items?.length ?? 0;
+    const active = activeCount();
+    if (active === 0) return `Removed ${total} from practice`;
+    return `Added ${active} to practice`;
+  };
+
   return (
     <Show when={props.items && props.items.length > 0}>
-      <div class="v2-added-list">
-        <For each={props.items ?? []} keyed={(u) => u.unit_id}>
-          {(u) => {
-            const removed = () => Boolean(practice.state.removedUnits[u().unit_id]);
-            return (
-              <div class={{ "v2-added-row": true, "is-removed": removed() }}>
-                <div class="v2-added-head">
-                  <span class="v2-added-tag">{removed() ? "Removed" : u().observe_only ? "Added move" : "Added to practice"}</span>
-                  <Show when={!removed()}>
-                    <button
-                      type="button"
-                      class="v2-added-undo"
-                      disabled={props.removingId === u().unit_id}
-                      onClick={() => props.onUndo(u())}
-                    >
-                      Remove
-                    </button>
-                  </Show>
+      <div class={{ "v2-added-list": true, "is-collapsed": isFolded() }}>
+        <Show when={canFold()}>
+          <button
+            type="button"
+            class="v2-added-fold"
+            aria-expanded={isFolded() ? "false" : "true"}
+            onClick={() => {
+              setUserToggled(true);
+              setFolded((v) => !v);
+            }}
+          >
+            <span class="v2-exp-fold-chev" aria-hidden="true">▸</span>
+            <span>{summaryLabel()}</span>
+          </button>
+        </Show>
+        <Show when={!isFolded()}>
+          <For each={props.items ?? []} keyed={(u) => u.unit_id}>
+            {(u) => {
+              const removed = () => Boolean(practice.state.removedUnits[u().unit_id]);
+              return (
+                <div class={{ "v2-added-row": true, "is-removed": removed() }}>
+                  <div class="v2-added-head">
+                    <span class="v2-added-tag">{removed() ? "Removed" : u().observe_only ? "Added move" : "Added to practice"}</span>
+                    <Show when={!removed()}>
+                      <button
+                        type="button"
+                        class="v2-added-undo"
+                        disabled={props.removingId === u().unit_id}
+                        onClick={() => props.onUndo(u())}
+                      >
+                        Remove
+                      </button>
+                    </Show>
+                  </div>
+                  <div class="v2-added-text">{inline(u().text)}</div>
                 </div>
-                <div class="v2-added-text">{inline(u().text)}</div>
-              </div>
-            );
-          }}
-        </For>
+              );
+            }}
+          </For>
+        </Show>
       </div>
     </Show>
   );
@@ -457,10 +506,54 @@ function markCapturedCheckResultsSent(beats: Beat[], captured: readonly Captured
  *    with tick switcher, difficulty-clustered bars, stacked grid panels (zero layout jump), and 0ms feedback.
  * 2. Full-width ruled branches list (`branches[]` with title + 1-line detail) on the latest settled beat.
  */
+const ASK_WHY_PAIR_RE = /^Why is "([\s\S]+)" right rather than "([\s\S]+)"\?$/;
+const ASK_WHY_SINGLE_RE = /^Can you explain why "([\s\S]+)" wasn't right\?$/;
+
 function buildAskWhyPrompt(choice: ExploreCheckChoice, correctChoice: ExploreCheckChoice | null): string {
   return correctChoice
     ? `Why is "${correctChoice.text}" right rather than "${choice.text}"?`
     : `Can you explain why "${choice.text}" wasn't right?`;
+}
+
+function parseAskWhy(user: string): { right?: string; picked: string } | null {
+  const trimmed = user.trim();
+  const pair = ASK_WHY_PAIR_RE.exec(trimmed);
+  if (pair && pair[1] && pair[2]) return { right: pair[1], picked: pair[2] };
+  const single = ASK_WHY_SINGLE_RE.exec(trimmed);
+  if (single && single[1]) return { picked: single[1] };
+  return null;
+}
+
+function LearnerSaid(props: { text: string; onDblClick?: (() => void) | undefined }) {
+  const ask = createMemo(() => parseAskWhy(props.text));
+  return (
+    <Show
+      when={ask()}
+      fallback={
+        <div class="v2-beat-said" onDblClick={props.onDblClick}>
+          {learnerInline(props.text)}
+        </div>
+      }
+    >
+      {(parsed) => (
+        <div class="v2-beat-ask" onDblClick={props.onDblClick}>
+          <div class="v2-beat-ask-title">{parsed().right ? "Why is this right?" : "Why wasn't this right?"}</div>
+          <Show when={parsed().right}>
+            {(rightText) => (
+              <div class="v2-beat-ask-row is-right">
+                <span class="v2-beat-ask-mark" aria-hidden="true">✓</span>
+                <span class="v2-beat-ask-text">{inline(rightText())}</span>
+              </div>
+            )}
+          </Show>
+          <div class="v2-beat-ask-row is-picked">
+            <span class="v2-beat-ask-mark" aria-hidden="true">×</span>
+            <span class="v2-beat-ask-text">{inline(parsed().picked)}</span>
+          </div>
+        </div>
+      )}
+    </Show>
+  );
 }
 
 function ExploreTurnAffordances(props: {
@@ -487,6 +580,42 @@ function ExploreTurnAffordances(props: {
   const resultFor = (chk: ExploreCheck, idx: number) =>
     beatCheckResultFor(props.checkResults, props.checkResult, chk.id ?? `c${idx + 1}`, idx);
 
+  const allAnswered = createMemo(() => {
+    const list = deck();
+    return list.length > 0 && list.every((c, i) => Boolean(resultFor(c, i)?.picked_id));
+  });
+  const answeredCount = createMemo(() => {
+    const list = deck();
+    let count = 0;
+    for (let i = 0; i < list.length; i++) {
+      if (resultFor(list[i]!, i)?.picked_id) count += 1;
+    }
+    return count;
+  });
+  const correctCount = createMemo(() => {
+    const list = deck();
+    let count = 0;
+    for (let i = 0; i < list.length; i++) {
+      if (resultFor(list[i]!, i)?.correct === true) count += 1;
+    }
+    return count;
+  });
+
+  const [folded, setFolded] = createSignal(!props.isLatest && allAnswered());
+  const [userToggledFold, setUserToggledFold] = createSignal(false);
+  let prevLaterCount = props.laterBeats?.length ?? 0;
+  createEffect(
+    () => props.laterBeats?.length ?? 0,
+    (len) => {
+      const grew = len > prevLaterCount;
+      prevLaterCount = len;
+      if (grew && !userToggledFold() && allAnswered()) {
+        setFolded(true);
+      }
+    },
+  );
+  const isFolded = () => !props.isLatest && folded();
+
   const initialIdx = () => {
     const list = deck();
     const firstOpen = list.findIndex((c, i) => !resultFor(c, i)?.picked_id);
@@ -502,7 +631,26 @@ function ExploreTurnAffordances(props: {
   };
 
   let cardEl: HTMLDivElement | undefined;
+  let foldBtnEl: HTMLButtonElement | undefined;
   const tickRefs: (HTMLButtonElement | undefined)[] = [];
+  const deckBodyId = `v2-deck-${uuidv7()}`;
+
+  const toggleFold = (nextFolded: boolean) => {
+    setUserToggledFold(true);
+    setFolded(nextFolded);
+    requestAnimationFrame(() => {
+      if (nextFolded) {
+        foldBtnEl?.focus();
+      } else {
+        const tick = tickRefs[safeActiveIdx()];
+        if (tick) {
+          tick.focus();
+        } else {
+          cardEl?.querySelector<HTMLButtonElement>(".v2-exp-choice, .v2-exp-deck-collapse")?.focus();
+        }
+      }
+    });
+  };
 
   const nextUnansweredIndex = (fromIdx: number): number | null => {
     const list = deck();
@@ -528,6 +676,7 @@ function ExploreTurnAffordances(props: {
   };
 
   const handleCardKeyDown = (e: KeyboardEvent) => {
+    if (isFolded()) return;
     if (e.metaKey || e.ctrlKey || e.altKey || e.isComposing || e.repeat) return;
     const target = e.target as HTMLElement | null;
     if (target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.isContentEditable)) return;
@@ -567,74 +716,146 @@ function ExploreTurnAffordances(props: {
           const isDeck = () => deck().length > 1;
           const activeCheck = () => deck()[safeActiveIdx()];
           const activeDifficulty = () => activeCheck()?.difficulty;
+          const showHead = () => isDeck() || !props.isLatest;
+          const foldScoreText = () => {
+            const list = deck();
+            if (list.length === 1) {
+              const r = resultFor(list[0]!, 0);
+              if (!r?.picked_id) return "Open";
+              return r.correct === true ? "Right" : "Missed";
+            }
+            if (allAnswered()) return `${correctCount()} of ${list.length}`;
+            return `${answeredCount()} of ${list.length}`;
+          };
           return (
             <div
               ref={cardEl}
-              class={{ "v2-exp-check": true, "is-deck": isDeck() }}
+              class={{ "v2-exp-check": true, "is-deck": isDeck(), "is-collapsed": isFolded() }}
               onPointerDown={() => props.onDeckInteract?.()}
               onKeyDown={(e) => {
                 props.onDeckInteract?.();
                 handleCardKeyDown(e);
               }}
             >
-              <Show when={isDeck()}>
-                <div class="v2-exp-deck-head">
-                  <div class="v2-exp-deck-ticks" role="tablist" aria-label="Quick checks">
-                    <For each={deck()}>
-                      {(chk, i) => {
-                        const res = () => resultFor(chk, i());
-                        const isActive = () => safeActiveIdx() === i();
-                        const isRight = () => res()?.correct === true;
-                        const isWrong = () => res()?.correct === false;
-                        const isGroupStart = () => {
-                          const idx = i();
-                          if (idx <= 0) return false;
-                          const prev = deck()[idx - 1];
-                          return Boolean(chk.difficulty && prev?.difficulty && chk.difficulty !== prev.difficulty);
-                        };
-                        const label = () => {
-                          const diff = chk.difficulty ? `, ${CHECK_DIFFICULTY_LABEL[chk.difficulty].toLowerCase()}` : "";
-                          const state = isRight()
-                            ? "answered correctly"
-                            : isWrong()
-                              ? "answered incorrectly"
-                              : "unanswered";
-                          return `Check ${i() + 1} of ${deck().length}${diff}, ${state}`;
-                        };
-                        return (
-                          <button
-                            ref={(el) => {
-                              tickRefs[i()] = el;
-                            }}
-                            type="button"
-                            role="tab"
-                            aria-selected={isActive() ? "true" : "false"}
-                            aria-label={label()}
-                            title={label()}
-                            tabindex={isActive() ? 0 : -1}
-                            class={{
-                              "v2-exp-deck-tick": true,
-                              "is-active": isActive(),
-                              "is-correct": isRight(),
-                              "is-wrong": isWrong(),
-                              "is-group-start": isGroupStart(),
-                            }}
-                            onClick={() => setActiveIdx(i())}
-                            onKeyDown={(e) => handleTickKeyDown(e, i())}
-                          >
-                            <span class="v2-exp-deck-bar" aria-hidden="true" />
-                          </button>
-                        );
-                      }}
-                    </For>
+              <Show
+                when={!isFolded()}
+                fallback={
+                  <button
+                    ref={foldBtnEl}
+                    type="button"
+                    class="v2-exp-fold"
+                    aria-expanded="false"
+                    aria-controls={deckBodyId}
+                    onClick={() => toggleFold(false)}
+                  >
+                    <span class="v2-exp-fold-chev" aria-hidden="true">▸</span>
+                    <span class="v2-exp-fold-label">{deck().length === 1 ? "Check" : `${deck().length} checks`}</span>
+                    <span class="v2-exp-deck-ticks" aria-hidden="true">
+                      <For each={deck()}>
+                        {(chk, i) => {
+                          const res = () => resultFor(chk, i());
+                          const isRight = () => res()?.correct === true;
+                          const isWrong = () => res()?.correct === false;
+                          const isGroupStart = () => {
+                            const idx = i();
+                            if (idx <= 0) return false;
+                            const prev = deck()[idx - 1];
+                            return Boolean(chk.difficulty && prev?.difficulty && chk.difficulty !== prev.difficulty);
+                          };
+                          return (
+                            <span
+                              class={{
+                                "v2-exp-deck-tick": true,
+                                "is-correct": isRight(),
+                                "is-wrong": isWrong(),
+                                "is-group-start": isGroupStart(),
+                              }}
+                            >
+                              <span class="v2-exp-deck-bar" />
+                            </span>
+                          );
+                        }}
+                      </For>
+                    </span>
+                    <span class="v2-exp-fold-score">{foldScoreText()}</span>
+                  </button>
+                }
+              >
+                <Show when={showHead()}>
+                  <div class="v2-exp-deck-head">
+                    <Show when={isDeck()} fallback={<span class="v2-exp-deck-single-label">Check</span>}>
+                      <div class="v2-exp-deck-ticks" role="tablist" aria-label="Quick checks">
+                        <For each={deck()}>
+                          {(chk, i) => {
+                            const res = () => resultFor(chk, i());
+                            const isActive = () => safeActiveIdx() === i();
+                            const isRight = () => res()?.correct === true;
+                            const isWrong = () => res()?.correct === false;
+                            const isGroupStart = () => {
+                              const idx = i();
+                              if (idx <= 0) return false;
+                              const prev = deck()[idx - 1];
+                              return Boolean(chk.difficulty && prev?.difficulty && chk.difficulty !== prev.difficulty);
+                            };
+                            const label = () => {
+                              const diff = chk.difficulty ? `, ${CHECK_DIFFICULTY_LABEL[chk.difficulty].toLowerCase()}` : "";
+                              const state = isRight()
+                                ? "answered correctly"
+                                : isWrong()
+                                  ? "answered incorrectly"
+                                  : "unanswered";
+                              return `Check ${i() + 1} of ${deck().length}${diff}, ${state}`;
+                            };
+                            return (
+                              <button
+                                ref={(el) => {
+                                  tickRefs[i()] = el;
+                                }}
+                                type="button"
+                                role="tab"
+                                aria-selected={isActive() ? "true" : "false"}
+                                aria-label={label()}
+                                title={label()}
+                                tabindex={isActive() ? 0 : -1}
+                                class={{
+                                  "v2-exp-deck-tick": true,
+                                  "is-active": isActive(),
+                                  "is-correct": isRight(),
+                                  "is-wrong": isWrong(),
+                                  "is-group-start": isGroupStart(),
+                                }}
+                                onClick={() => setActiveIdx(i())}
+                                onKeyDown={(e) => handleTickKeyDown(e, i())}
+                              >
+                                <span class="v2-exp-deck-bar" aria-hidden="true" />
+                              </button>
+                            );
+                          }}
+                        </For>
+                      </div>
+                    </Show>
+                    <div class="v2-exp-deck-head-right">
+                      <Show when={isDeck() && activeDifficulty()}>
+                        {(diff) => <span class="v2-exp-deck-level">{CHECK_DIFFICULTY_LABEL[diff()]}</span>}
+                      </Show>
+                      <Show when={!props.isLatest}>
+                        <button
+                          type="button"
+                          class="v2-exp-deck-collapse"
+                          aria-expanded="true"
+                          aria-controls={deckBodyId}
+                          aria-label="Collapse checks"
+                          title="Collapse checks"
+                          onClick={() => toggleFold(true)}
+                        >
+                          <span class="v2-exp-fold-chev" aria-hidden="true">▸</span>
+                        </button>
+                      </Show>
+                    </div>
                   </div>
-                  <Show when={activeDifficulty()}>
-                    {(diff) => <span class="v2-exp-deck-level">{CHECK_DIFFICULTY_LABEL[diff()]}</span>}
-                  </Show>
-                </div>
-              </Show>
+                </Show>
 
-              <div class={{ "v2-exp-deck-panels": isDeck() }}>
+                <div id={deckBodyId} class={{ "v2-exp-deck-panels": isDeck() }}>
                 <For each={deck()}>
                   {(chk, i) => {
                     const isActive = () => safeActiveIdx() === i();
@@ -757,6 +978,7 @@ function ExploreTurnAffordances(props: {
                   }}
                 </For>
               </div>
+              </Show>
             </div>
           );
         })()}
@@ -4257,50 +4479,73 @@ export function DrillView() {
                       }
                     >
                       <Show when={beat.user || beat.sketch || (beat.citations && beat.citations.length > 0)}>
-                        <div class={{ "v2-beat-user": true, "has-pins": annoSummary().matchedCount > 0 }} data-citable="true">
-                          <Show when={canEdit()}>
-                            <button
-                              type="button"
-                              class={{ "v2-beat-edit-btn": true, "is-suggested": annoSummary().hasActionPin }}
-                              data-tip="Edit derivation in place"
-                              onClick={() => startEditingBeat(idx())}
+                        {(() => {
+                          const isProseBeat = () =>
+                            isNonUnit() ||
+                            isMcq() ||
+                            (!beat.user.includes("\n") && !/[=<>]|torch\.|np\.|def\s/.test(beat.user));
+                          const isWorkBeat = () => !isProseBeat() || annoSummary().matchedCount > 0 || Boolean(beat.sketch);
+                          return (
+                            <div
+                              class={{
+                                "v2-beat-user": true,
+                                "has-pins": annoSummary().matchedCount > 0,
+                                "is-work": isWorkBeat(),
+                                "can-edit": canEdit(),
+                              }}
+                              data-citable="true"
                             >
-                              Edit
-                            </button>
-                          </Show>
-                          <BeatCitations items={beat.citations} />
-                          <Show when={beat.user}>
-                            <Show
-                              when={annoSummary().matchedCount > 0}
-                              fallback={
-                                <pre
-                                  class={{
-                                    "v2-beat-code": true,
-                                    "is-prose":
-                                      isNonUnit() ||
-                                      isMcq() ||
-                                      (!beat.user.includes("\n") && !/[=<>]|torch\.|np\.|def\s/.test(beat.user)),
-                                  }}
-                                  onDblClick={() => {
-                                    if (canEdit()) startEditingBeat(idx());
-                                  }}
+                              <Show when={canEdit()}>
+                                <button
+                                  type="button"
+                                  class={{ "v2-beat-edit-btn": true, "is-suggested": annoSummary().hasActionPin }}
+                                  data-tip="Edit derivation in place"
+                                  onClick={() => startEditingBeat(idx())}
                                 >
-                                  {mathOnly(beat.user)}
-                                </pre>
-                              }
-                            >
-                              <AnnotatedUserWork
-                                text={beat.user}
-                                annotations={beat.annotations!}
-                                canEdit={canEdit()}
-                                onEdit={() => startEditingBeat(idx())}
-                              />
-                            </Show>
-                          </Show>
-                          <Show when={beat.sketch}>
-                            {(img) => <img class="v2-beat-sketch" src={img()} alt="Sketch" />}
-                          </Show>
-                        </div>
+                                  Edit
+                                </button>
+                              </Show>
+                              <BeatCitations items={beat.citations} />
+                              <Show when={beat.user}>
+                                <Show
+                                  when={annoSummary().matchedCount > 0}
+                                  fallback={
+                                    <Show
+                                      when={isProseBeat()}
+                                      fallback={
+                                        <pre
+                                          class="v2-beat-code"
+                                          onDblClick={() => {
+                                            if (canEdit()) startEditingBeat(idx());
+                                          }}
+                                        >
+                                          {mathOnly(beat.user)}
+                                        </pre>
+                                      }
+                                    >
+                                      <LearnerSaid
+                                        text={beat.user}
+                                        onDblClick={() => {
+                                          if (canEdit()) startEditingBeat(idx());
+                                        }}
+                                      />
+                                    </Show>
+                                  }
+                                >
+                                  <AnnotatedUserWork
+                                    text={beat.user}
+                                    annotations={beat.annotations!}
+                                    canEdit={canEdit()}
+                                    onEdit={() => startEditingBeat(idx())}
+                                  />
+                                </Show>
+                              </Show>
+                              <Show when={beat.sketch}>
+                                {(img) => <img class="v2-beat-sketch" src={img()} alt="Sketch" />}
+                              </Show>
+                            </div>
+                          );
+                        })()}
                       </Show>
                     </Show>
 
@@ -4361,7 +4606,12 @@ export function DrillView() {
                           </Match>
                         </Switch>
 
-                        <AddedUnitsList items={beat.added} removingId={removingId()} onUndo={(u) => void handleUndoAddedUnit(u)} />
+                        <AddedUnitsList
+                          items={beat.added}
+                          removingId={removingId()}
+                          onUndo={(u) => void handleUndoAddedUnit(u)}
+                          foldable={idx() < beats().length - 1}
+                        />
 
                         <Show
                           when={beat.question && !beat.pending && !failed()}
@@ -4449,7 +4699,7 @@ export function DrillView() {
                       <div class="v2-beat-user" data-citable="true">
                         <BeatCitations items={beat.citations} />
                         <Show when={beat.user}>
-                          <pre class="v2-beat-code is-prose">{mathOnly(beat.user)}</pre>
+                          <LearnerSaid text={beat.user} />
                         </Show>
                       </div>
                       <div
@@ -4495,7 +4745,12 @@ export function DrillView() {
                             </div>
                           </Match>
                         </Switch>
-                        <AddedUnitsList items={beat.added} removingId={removingId()} onUndo={(u) => void handleUndoAddedUnit(u)} />
+                        <AddedUnitsList
+                          items={beat.added}
+                          removingId={removingId()}
+                          onUndo={(u) => void handleUndoAddedUnit(u)}
+                          foldable={idx() < postBeats().length - 1}
+                        />
                         <Show when={beat.question && !beat.pending && !failed()}>
                           <div class="v2-beat-question-past" data-citable="true">
                             <Body text={beat.question!} />
