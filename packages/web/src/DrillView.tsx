@@ -457,12 +457,19 @@ function markCapturedCheckResultsSent(beats: Beat[], captured: readonly Captured
  *    with tick switcher, difficulty-clustered bars, stacked grid panels (zero layout jump), and 0ms feedback.
  * 2. Full-width ruled branches list (`branches[]` with title + 1-line detail) on the latest settled beat.
  */
+function buildAskWhyPrompt(choice: ExploreCheckChoice, correctChoice: ExploreCheckChoice | null): string {
+  return correctChoice
+    ? `Why is "${correctChoice.text}" right rather than "${choice.text}"?`
+    : `Can you explain why "${choice.text}" wasn't right?`;
+}
+
 function ExploreTurnAffordances(props: {
   check?: ExploreCheck | undefined;
   checks?: readonly ExploreCheck[] | undefined;
   checkResult?: ExploreCheckResult | undefined;
   checkResults?: Record<string, ExploreCheckResult & { sent?: boolean }> | undefined;
   branches?: readonly (string | ExploreBranch)[] | undefined;
+  laterBeats?: readonly Beat[] | undefined;
   isLatest: boolean;
   busy: boolean;
   onSelectChoice: (check: ExploreCheck, checkIdx: number, choice: ExploreCheckChoice) => void;
@@ -472,13 +479,10 @@ function ExploreTurnAffordances(props: {
 }) {
   const deck = createMemo(() => normalizeBeatChecks(props.checks, props.check));
   const branchRows = createMemo(() => (props.branches ?? []).map(normalizeExploreBranch));
-  const [askingCheckKey, setAskingCheckKey] = createSignal<string | null>(null);
-  createEffect(
-    () => props.busy,
-    (isBusy) => {
-      if (!isBusy && askingCheckKey() !== null) setAskingCheckKey(null);
-    },
-  );
+  const laterBeatForPrompt = (promptText: string): Beat | undefined => {
+    const want = promptText.trim();
+    return (props.laterBeats ?? []).find((b) => !isFailedBeat(b) && b.user.trim() === want);
+  };
 
   const resultFor = (chk: ExploreCheck, idx: number) =>
     beatCheckResultFor(props.checkResults, props.checkResult, chk.id ?? `c${idx + 1}`, idx);
@@ -706,26 +710,24 @@ function ExploreTurnAffordances(props: {
                           <Show when={settled() && selectedChoice()}>
                             {(sel) => {
                               const isRight = () => sel().id === chk.answer_id;
-                              const checkKey = () => chk.id ?? `c${i() + 1}`;
-                              const isAskingThis = () => props.busy && askingCheckKey() === checkKey();
+                              const askPrompt = () => buildAskWhyPrompt(sel(), correctChoice());
+                              const askedBeat = () => (isRight() ? undefined : laterBeatForPrompt(askPrompt()));
+                              const isAskingThis = () => Boolean(askedBeat()?.pending);
+                              const alreadyAnswered = () => Boolean(askedBeat() && !askedBeat()?.pending);
+                              const showAskBtn = () => !isRight() && !alreadyAnswered() && (!props.busy || isAskingThis());
                               return (
                                 <div class={{ "v2-exp-check-why": true, "is-right": isRight(), "is-wrong": !isRight() }} data-citable="true">
                                   <span class="v2-exp-check-why-text">{inline(sel().why)}</span>
-                                  <Show when={(!isRight() && (!props.busy || isAskingThis())) || nextIdx() !== null}>
+                                  <Show when={showAskBtn() || nextIdx() !== null}>
                                     <div class="v2-exp-check-actions">
-                                      <Show when={!isRight() && (!props.busy || isAskingThis())}>
+                                      <Show when={showAskBtn()}>
                                         <button
                                           type="button"
                                           class="v2-exp-check-ask"
                                           disabled={isAskingThis()}
                                           onClick={() => {
                                             if (props.busy) return;
-                                            const corr = correctChoice();
-                                            const ask = corr
-                                              ? `Why is "${corr.text}" right rather than "${sel().text}"?`
-                                              : `Can you explain why "${sel().text}" wasn't right?`;
-                                            setAskingCheckKey(checkKey());
-                                            props.onAskWhy(ask, nextIdx() !== null);
+                                            props.onAskWhy(askPrompt(), nextIdx() !== null);
                                           }}
                                         >
                                           {isAskingThis() ? "Asking…" : "Ask why"}
@@ -4376,6 +4378,7 @@ export function DrillView() {
                             checkResult={beat.checkResult}
                             checkResults={beat.checkResults}
                             branches={beat.branches}
+                            laterBeats={beats().slice(idx() + 1)}
                             isLatest={idx() === beats().length - 1}
                             busy={busy()}
                             onSelectChoice={(chk, cIdx, choice) => selectBeatCheckChoice("beats", idx(), chk, cIdx, choice)}
@@ -4505,6 +4508,7 @@ export function DrillView() {
                             checkResult={beat.checkResult}
                             checkResults={beat.checkResults}
                             branches={beat.branches}
+                            laterBeats={postBeats().slice(idx() + 1)}
                             isLatest={idx() === postBeats().length - 1}
                             busy={postBusy()}
                             onSelectChoice={(chk, cIdx, choice) => selectBeatCheckChoice("post", idx(), chk, cIdx, choice)}
