@@ -333,6 +333,7 @@ export class EventStore {
         expected_revision INTEGER NOT NULL,
         state TEXT NOT NULL,
         lease_until INTEGER,
+        lease_token TEXT,
         response_json TEXT,
         updated_at INTEGER NOT NULL,
         PRIMARY KEY(attempt_id, turn_id)
@@ -477,6 +478,10 @@ export class EventStore {
     }
     if (!attemptCols.some((c) => c.name === "attempt_state_json")) {
       this.db.exec("ALTER TABLE drill_attempts ADD COLUMN attempt_state_json TEXT");
+    }
+    const turnReqCols = this.db.prepare("PRAGMA table_info(attempt_turn_requests)").all() as unknown as { name?: string }[];
+    if (!turnReqCols.some((c) => c.name === "lease_token")) {
+      this.db.exec("ALTER TABLE attempt_turn_requests ADD COLUMN lease_token TEXT");
     }
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS diagnostic_notes (
@@ -1206,7 +1211,7 @@ export class EventStore {
     leaseMs?: number;
     now?: number;
   }):
-    | { status: "claimed" }
+    | { status: "claimed"; leaseToken: string }
     | { status: "completed"; response: unknown }
     | { status: "in_progress" }
     | { status: "conflict" }
@@ -1214,6 +1219,7 @@ export class EventStore {
     return this.runInTransaction(() => {
       const now = args.now ?? Date.now();
       const leaseUntil = now + (args.leaseMs ?? 120_000);
+      const leaseToken = uuidv7(now);
       const existing = this.getTurnRequest(args.attemptId, args.turnId);
       if (existing) {
         if (existing.payload_hash !== args.payloadHash) return { status: "conflict" };
@@ -1234,19 +1240,19 @@ export class EventStore {
         this.db
           .prepare(
             `UPDATE attempt_turn_requests
-             SET state = 'in_progress', expected_revision = ?, lease_until = ?, updated_at = ?
+             SET state = 'in_progress', expected_revision = ?, lease_until = ?, lease_token = ?, updated_at = ?
              WHERE attempt_id = ? AND turn_id = ?`,
           )
-          .run(args.expectedRevision, leaseUntil, now, args.attemptId, args.turnId);
-        return { status: "claimed" };
+          .run(args.expectedRevision, leaseUntil, leaseToken, now, args.attemptId, args.turnId);
+        return { status: "claimed", leaseToken };
       }
       this.db
         .prepare(
-          `INSERT INTO attempt_turn_requests (attempt_id, turn_id, payload_hash, expected_revision, state, lease_until, response_json, updated_at)
-           VALUES (?, ?, ?, ?, 'in_progress', ?, NULL, ?)`,
+          `INSERT INTO attempt_turn_requests (attempt_id, turn_id, payload_hash, expected_revision, state, lease_until, lease_token, response_json, updated_at)
+           VALUES (?, ?, ?, ?, 'in_progress', ?, ?, NULL, ?)`,
         )
-        .run(args.attemptId, args.turnId, args.payloadHash, args.expectedRevision, leaseUntil, now);
-      return { status: "claimed" };
+        .run(args.attemptId, args.turnId, args.payloadHash, args.expectedRevision, leaseUntil, leaseToken, now);
+      return { status: "claimed", leaseToken };
     });
   }
 
@@ -1278,7 +1284,23 @@ export class EventStore {
     });
   }
 
-  renewTurnRequestLease(attemptId: string, turnId: string, leaseMs = 120_000, now = Date.now()): void {
+  renewTurnRequestLease(
+    attemptId: string,
+    turnId: string,
+    leaseMs = 120_000,
+    now = Date.now(),
+    leaseToken?: string,
+  ): void {
+    if (leaseToken) {
+      this.db
+        .prepare(
+          `UPDATE attempt_turn_requests
+           SET lease_until = ?, updated_at = ?
+           WHERE attempt_id = ? AND turn_id = ? AND state = 'in_progress' AND lease_token = ?`,
+        )
+        .run(now + leaseMs, now, attemptId, turnId, leaseToken);
+      return;
+    }
     this.db
       .prepare(
         `UPDATE attempt_turn_requests
@@ -1288,21 +1310,47 @@ export class EventStore {
       .run(now + leaseMs, now, attemptId, turnId);
   }
 
-  completeTurnRequest(attemptId: string, turnId: string, response: unknown, now = Date.now()): void {
+  completeTurnRequest(
+    attemptId: string,
+    turnId: string,
+    response: unknown,
+    now = Date.now(),
+    leaseToken?: string,
+  ): void {
+    if (leaseToken) {
+      this.db
+        .prepare(
+          `UPDATE attempt_turn_requests
+           SET state = 'completed', lease_until = NULL, lease_token = NULL, response_json = ?, updated_at = ?
+           WHERE attempt_id = ? AND turn_id = ? AND lease_token = ?`,
+        )
+        .run(JSON.stringify(response), now, attemptId, turnId, leaseToken);
+      return;
+    }
     this.db
       .prepare(
         `UPDATE attempt_turn_requests
-         SET state = 'completed', lease_until = NULL, response_json = ?, updated_at = ?
+         SET state = 'completed', lease_until = NULL, lease_token = NULL, response_json = ?, updated_at = ?
          WHERE attempt_id = ? AND turn_id = ?`,
       )
       .run(JSON.stringify(response), now, attemptId, turnId);
   }
 
-  failTurnRequest(attemptId: string, turnId: string, now = Date.now()): void {
+  failTurnRequest(attemptId: string, turnId: string, now = Date.now(), leaseToken?: string): void {
+    if (leaseToken) {
+      this.db
+        .prepare(
+          `UPDATE attempt_turn_requests
+           SET state = 'failed', lease_until = NULL, lease_token = NULL, updated_at = ?
+           WHERE attempt_id = ? AND turn_id = ? AND state != 'completed' AND lease_token = ?`,
+        )
+        .run(now, attemptId, turnId, leaseToken);
+      return;
+    }
     this.db
       .prepare(
         `UPDATE attempt_turn_requests
-         SET state = 'failed', lease_until = NULL, updated_at = ?
+         SET state = 'failed', lease_until = NULL, lease_token = NULL, updated_at = ?
          WHERE attempt_id = ? AND turn_id = ? AND state != 'completed'`,
       )
       .run(now, attemptId, turnId);

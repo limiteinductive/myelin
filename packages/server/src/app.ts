@@ -2890,8 +2890,8 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
               { id: uuidv7(fixNow + 2), device_id: DRILL_DEVICE, ts: fixNow + 2 },
             ),
           ]);
-          // Replay uncommitted transaction events onto a projected state so scoreAll reflects the new grade immediately.
-          const projectedState = replay(store.read(store.state.seq, -1), store.scheduler, store.state);
+          // Replay uncommitted transaction events onto a cloned projection so live store.state is never mutated pre-commit.
+          const projectedState = replay(store.read(store.state.seq, -1), store.scheduler, structuredClone(store.state));
           const after = scoreAll(projectedState, store.scheduler, fixNow + 3, store.listUnitDueOverrides());
           nextInMs = after.scores.get(repUnit.id)?.next_in_ms ?? null;
         }
@@ -5592,6 +5592,7 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
   interface ActiveTurnRun {
     ac: AbortController;
     payloadHash: string;
+    leaseToken: string;
     promise: Promise<unknown>;
     listeners: Set<(ev: { event: string; data: string }) => void>;
     lastDelta: string;
@@ -5781,6 +5782,7 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
 
     const wantStream = c.req.query("stream") === "1";
     const runKey = turnId ? `${user.id}:${attemptId}:${turnId}` : null;
+    let claimedLeaseToken: string | undefined;
 
     // Check live in-memory worker FIRST so a slow turn past 120s can never acquire a second worker.
     if (turnId && runKey) {
@@ -5819,6 +5821,7 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
       if (claim.status === "stale") {
         return c.json({ error: "attempt revision mismatch", attempt_id: attemptId, revision: claim.revision }, 409);
       }
+      claimedLeaseToken = claim.leaseToken;
     } else if (hasExpectedRevision && body.expected_revision !== currentRevision) {
       return c.json({ error: "attempt revision mismatch", attempt_id: attemptId, revision: currentRevision }, 409);
     }
@@ -5972,11 +5975,13 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
     // Passive mobile disconnects/reloads detach the outer SSE listener while this pump keeps
     // running to completion, commits to SQLite, and marks the turn receipt completed.
     headers.set("x-myelin-internal-abort", "1");
+    const leaseToken = claimedLeaseToken!;
     const workAc = new AbortController();
     const listeners = new Set<(ev: { event: string; data: string }) => void>();
     const live: ActiveTurnRun = {
       ac: workAc,
       payloadHash,
+      leaseToken,
       promise: Promise.resolve(),
       listeners,
       lastDelta: "",
@@ -5989,7 +5994,7 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
 
     const leaseRenew = setInterval(() => {
       if (!workAc.signal.aborted) {
-        store.renewTurnRequestLease(attemptId, turnId);
+        store.renewTurnRequestLease(attemptId, turnId, 120_000, Date.now(), leaseToken);
       }
     }, 30_000);
     if (typeof leaseRenew.unref === "function") leaseRenew.unref();
@@ -6005,12 +6010,12 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
         const res = await app.fetch(forwarded);
         const ct = (res.headers.get("content-type") ?? "").toLowerCase();
         if (workAc.signal.aborted) {
-          store.failTurnRequest(attemptId, turnId);
+          store.failTurnRequest(attemptId, turnId, Date.now(), leaseToken);
           throw new Error("Turn cancelled");
         }
         if (!res.ok) {
           const errBody = (await res.json().catch(() => ({ error: `HTTP ${res.status}` }))) as Record<string, unknown>;
-          store.failTurnRequest(attemptId, turnId);
+          store.failTurnRequest(attemptId, turnId, Date.now(), leaseToken);
           throw new TurnHttpError(res.status, errBody);
         }
         const isFailedTurnPayload = (val: unknown): boolean =>
@@ -6019,13 +6024,13 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
         if (ct.includes("application/json")) {
           const data = await res.json();
           if (workAc.signal.aborted) {
-            store.failTurnRequest(attemptId, turnId);
+            store.failTurnRequest(attemptId, turnId, Date.now(), leaseToken);
             throw new Error("Turn cancelled");
           }
           if (isFailedTurnPayload(data)) {
-            store.failTurnRequest(attemptId, turnId);
+            store.failTurnRequest(attemptId, turnId, Date.now(), leaseToken);
           } else {
-            store.completeTurnRequest(attemptId, turnId, data);
+            store.completeTurnRequest(attemptId, turnId, data, Date.now(), leaseToken);
           }
           return data;
         }
@@ -6071,23 +6076,23 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
           });
           if (capturedDone !== undefined) {
             if (workAc.signal.aborted) {
-              store.failTurnRequest(attemptId, turnId);
+              store.failTurnRequest(attemptId, turnId, Date.now(), leaseToken);
               throw new Error("Turn cancelled");
             }
             if (isFailedTurnPayload(capturedDone)) {
-              store.failTurnRequest(attemptId, turnId);
+              store.failTurnRequest(attemptId, turnId, Date.now(), leaseToken);
             } else {
-              store.completeTurnRequest(attemptId, turnId, capturedDone);
+              store.completeTurnRequest(attemptId, turnId, capturedDone, Date.now(), leaseToken);
             }
             return capturedDone;
           }
-          store.failTurnRequest(attemptId, turnId);
+          store.failTurnRequest(attemptId, turnId, Date.now(), leaseToken);
           throw new Error(capturedError ?? (workAc.signal.aborted ? "Turn cancelled" : "Stream ended before completion"));
         }
-        store.failTurnRequest(attemptId, turnId);
+        store.failTurnRequest(attemptId, turnId, Date.now(), leaseToken);
         throw new Error("Unexpected turn response content type");
       } catch (err) {
-        store.failTurnRequest(attemptId, turnId);
+        store.failTurnRequest(attemptId, turnId, Date.now(), leaseToken);
         throw err;
       } finally {
         clearInterval(leaseRenew);
@@ -6112,14 +6117,14 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
     const turnId = c.req.param("turnId").trim();
     const runKey = `${user.id}:${attemptId}:${turnId}`;
     const live = activeTurnRuns.get(runKey);
-    // Only fail the shared receipt when THIS instance owns and aborts the live worker;
-    // never revoke an unexpired lease belonging to a still-running worker in another instance.
+    // Only fail the shared receipt when THIS instance owns and aborts the live worker (fenced by leaseToken);
+    // never revoke an unexpired lease belonging to a still-running worker in another instance or a replacement worker.
     if (live) {
       if (!live.ac.signal.aborted) {
         live.ac.abort();
       }
       if (attemptId && turnId) {
-        store.failTurnRequest(attemptId, turnId);
+        store.failTurnRequest(attemptId, turnId, Date.now(), live.leaseToken);
       }
       return c.json({ ok: true, cancelled: true });
     }

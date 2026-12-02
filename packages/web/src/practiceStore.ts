@@ -256,12 +256,16 @@ const LEGACY_SITTING_KEY = "myelin:v2:sitting:v1";
 const PERSIST_DEBOUNCE_MS = 400;
 
 function checkDeckSignature(turn: {
-  checks?: readonly { prompt: string }[] | undefined;
-  check?: { prompt: string } | undefined;
+  checks?: readonly ExploreCheck[] | undefined;
+  check?: ExploreCheck | undefined;
 }): string {
-  if (turn.checks && turn.checks.length > 0) return turn.checks.map((c) => c.prompt).join("\0");
-  if (turn.check) return turn.check.prompt;
-  return "";
+  const list = turn.checks && turn.checks.length > 0 ? turn.checks : turn.check ? [turn.check] : [];
+  return list
+    .map(
+      (c) =>
+        `${c.id ?? ""}\x1f${c.prompt}\x1f${c.answer_id ?? ""}\x1f${(c.choices ?? []).map((ch) => `${ch.id}:${ch.text}`).join("\x1e")}`,
+    )
+    .join("\0");
 }
 
 function cleanBeats(beats: Beat[], dropSketches: boolean): Beat[] {
@@ -1745,19 +1749,23 @@ export function createPracticeStore(userId: string, opts: { autoLoad?: boolean }
           const usedPostIndices = new Set<number>();
           const findMatchingLocalPost = (t: (typeof ra.post_turns)[number], coachText: string, idx?: number): Beat | undefined => {
             if (prevPostPool.length === 0) return undefined;
+            const srvSig = checkDeckSignature(t);
+            const deckCompatible = (b: Beat): boolean => {
+              const bSig = checkDeckSignature(b);
+              return bSig === srvSig || (bSig === "" && !b.checkResult && !b.checkResults);
+            };
             if (t.id) {
               const byId = prevPostPool.findIndex((b, bi) => !usedPostIndices.has(bi) && b.serverTurnId === t.id);
               if (byId >= 0) {
                 usedPostIndices.add(byId);
-                return prevPostPool[byId];
+                const candidate = prevPostPool[byId]!;
+                return deckCompatible(candidate) ? candidate : undefined;
               }
             }
-            const srvSig = checkDeckSignature(t);
             const matches = (b: Beat | undefined): boolean => {
               if (!b || b.user !== t.user || b.coach !== coachText) return false;
               if (t.id && b.serverTurnId && b.serverTurnId !== t.id) return false;
-              const bSig = checkDeckSignature(b);
-              return bSig === srvSig || (bSig === "" && !b.checkResult && !b.checkResults);
+              return deckCompatible(b);
             };
             if (typeof idx === "number" && !usedPostIndices.has(idx) && matches(prevPostPool[idx])) {
               usedPostIndices.add(idx);
@@ -2028,12 +2036,15 @@ export function createPracticeStore(userId: string, opts: { autoLoad?: boolean }
             const usedLocalIndices = new Set<number>();
             for (let i = 0; i < e.turns.length; i++) {
               const srvTurn = e.turns[i]!;
+              const srvId = (srvTurn as { id?: string }).id;
               const srvSig = checkDeckSignature(srvTurn);
               const localBeat = existing.beats[i];
               const localSig = localBeat ? checkDeckSignature(localBeat) : "";
+              const sameServerId = !srvId || !localBeat?.serverTurnId || localBeat.serverTurnId === srvId;
               const sameChecks = localSig === srvSig || (localSig === "" && !localBeat?.checkResult && !localBeat?.checkResults);
-              if (localBeat && localBeat.user === srvTurn.user && localBeat.coach === srvTurn.coach && sameChecks) {
+              if (localBeat && sameServerId && localBeat.user === srvTurn.user && localBeat.coach === srvTurn.coach && sameChecks) {
                 usedLocalIndices.add(i);
+                if (srvId && !localBeat.serverTurnId) localBeat.serverTurnId = srvId;
                 const srvAdded = srvTurn.added;
                 if (srvAdded && srvAdded.length > (localBeat.added?.length ?? 0)) {
                   localBeat.added = srvAdded;

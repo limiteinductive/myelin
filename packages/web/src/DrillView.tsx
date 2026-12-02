@@ -1870,7 +1870,7 @@ export function DrillView() {
     const pendingBeat: Beat = {
       user: text,
       ...(beatKind ? { kind: beatKind } : {}),
-      ...(showPivot ? { showPivot: true } : {}),
+      showPivot,
       ...(pendingCitations.length > 0 ? { citations: pendingCitations } : {}),
       coach: "",
       pending: true,
@@ -1985,6 +1985,8 @@ export function DrillView() {
       const added = out.kind === "drill" ? out.res.added_units : out.added;
       const failed = out.kind === "drill" ? Boolean(out.res.failed) : out.failed;
 
+      const failedExpectedRevision =
+        out.kind === "drill" && typeof out.res.revision === "number" ? out.res.revision : expectedRevision;
       const settled: Beat = {
         user: text,
         ...(beatKind ? { kind: beatKind } : {}),
@@ -2000,9 +2002,9 @@ export function DrillView() {
         ...(failed
           ? {
               failed: true,
-              ...(showPivot ? { showPivot: true } : {}),
+              showPivot,
               ...(turnId ? { turnId } : {}),
-              ...(typeof expectedRevision === "number" ? { expectedRevision } : {}),
+              ...(typeof failedExpectedRevision === "number" ? { expectedRevision: failedExpectedRevision } : {}),
             }
           : {}),
       };
@@ -2061,7 +2063,7 @@ export function DrillView() {
       const failedBeat: Beat = {
         user: text,
         ...(beatKind ? { kind: beatKind } : {}),
-        ...(showPivot ? { showPivot: true } : {}),
+        showPivot,
         ...(pendingCitations.length > 0 ? { citations: pendingCitations } : {}),
         ...(turnId ? { turnId } : {}),
         ...(typeof expectedRevision === "number" ? { expectedRevision } : {}),
@@ -2160,6 +2162,9 @@ export function DrillView() {
     };
 
     try {
+      const retryShowPivot = Boolean(
+        target.showPivot || (target.showPivot === undefined && target.user.trim() === "Show answer."),
+      );
       const out = await executeBeatRequest({
         modeExplore,
         explorationId: savedExp?.id ?? null,
@@ -2175,9 +2180,7 @@ export function DrillView() {
         payloadText,
         sketch: target.sketch ?? null,
         testMe,
-        showPivot: Boolean(
-          target.showPivot || (target.showPivot === undefined && target.user.trim() === "Show answer."),
-        ),
+        showPivot: retryShowPivot,
         clarify: target.kind === "clarify",
         submittedStarter: target.kind === "starter",
         signal: ctrl.signal,
@@ -2217,6 +2220,8 @@ export function DrillView() {
       const added = out.kind === "drill" ? out.res.added_units : out.added;
       const failed = out.kind === "drill" ? Boolean(out.res.failed) : out.failed;
 
+      const failedRetryRevision =
+        out.kind === "drill" && typeof out.res.revision === "number" ? out.res.revision : retryExpectedRevision;
       const settled: Beat = {
         user: target.user,
         ...(target.kind ? { kind: target.kind } : {}),
@@ -2233,9 +2238,9 @@ export function DrillView() {
         ...(failed
           ? {
               failed: true,
-              ...(target.showPivot ? { showPivot: true } : {}),
+              showPivot: retryShowPivot,
               ...(retryTurnId ? { turnId: retryTurnId } : {}),
-              ...(typeof retryExpectedRevision === "number" ? { expectedRevision: retryExpectedRevision } : {}),
+              ...(typeof failedRetryRevision === "number" ? { expectedRevision: failedRetryRevision } : {}),
             }
           : {}),
       };
