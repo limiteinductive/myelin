@@ -323,6 +323,10 @@ export function ProgressRail(props: {
             const longTip = () =>
               h().long > 0 ? `${units(h().long)} not due for a week or more` : "Nothing scheduled a week or more out";
 
+            const hasSittingProgress = () => Object.keys(practice.state.sittingCompletedIds).length > 0;
+            const practiceActionLabel = () =>
+              status() === "practice" ? (hasSittingProgress() ? "Resume" : "Start") : "Practice";
+
             return (
               <section
                 class={{
@@ -339,12 +343,12 @@ export function ProgressRail(props: {
                   </span>
                   <Show when={headEnd() === "practice"}>
                     <button type="button" class="rp-hz-act" onClick={handleStartPractice}>
-                      Practice
+                      {practiceActionLabel()}
                     </button>
                   </Show>
                   <Show when={headEnd() === "explore"}>
                     <button type="button" class="rp-hz-act" onClick={handleExplore}>
-                      Explore
+                      New
                     </button>
                   </Show>
                   <Show when={headEnd() === "cleared"}>
