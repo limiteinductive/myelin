@@ -86,6 +86,7 @@ export interface Evidence {
   mcq_item_id?: string;
   mcq_outcome?: McqOutcome;
   mcq_choice_id?: string;
+  companion_credit?: true;
 }
 
 /** True when an evidence record is an MCQ probe rather than a production probe. */
@@ -275,6 +276,10 @@ function resetLearning(u: Unit, s: Scheduler): void {
   u.ladders = { explain: null, use: null };
 }
 
+function isCompanionCreditProbe(ev: Evidence): boolean {
+  return ev.companion_credit === true;
+}
+
 /** One step of the learning fold. Recall and rebuild feed the memory model; explain and use climb a ladder. */
 function learn(u: Unit, ev: Evidence, s: Scheduler): void {
   const grade = ev.grade!;
@@ -286,6 +291,15 @@ function learn(u: Unit, ev: Evidence, s: Scheduler): void {
   if (isRecognitionProbe(ev)) {
     if (isStandaloneMcqCredit(ev)) {
       u.memory = s.update(u.memory, { grade: grade === "again" ? "again" : "hard", at: ev.at });
+      u.memory_reviews++;
+    }
+    return;
+  }
+  // Synthesis companion credit conservatively refreshes already-demonstrated units without
+  // promoting untouched units, rebuilt_once, or explain/use ladders.
+  if (isCompanionCreditProbe(ev)) {
+    if (grade !== "again" && u.first_success_at !== null) {
+      u.memory = s.update(u.memory, { grade: "hard", at: ev.at });
       u.memory_reviews++;
     }
     return;
@@ -440,6 +454,7 @@ const reducers: { [T in EventType]?: Reducer<T> } = {
       ...(p.mcq_item_id ? { mcq_item_id: p.mcq_item_id } : {}),
       ...(p.mcq_outcome ? { mcq_outcome: p.mcq_outcome } : {}),
       ...(p.mcq_choice_id ? { mcq_choice_id: p.mcq_choice_id } : {}),
+      ...(p.companion_credit ? { companion_credit: true as const } : {}),
     };
     state.evidence[e.id] = ev;
     u.evidence.push(e.id);

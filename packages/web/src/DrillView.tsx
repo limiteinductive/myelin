@@ -53,7 +53,7 @@ import {
   WorkedSolutionCard,
   type CapturedCheckResult,
 } from "./ExploreAffordances.js";
-import { PracticeContext, sessionHasWork, type Beat, type SittingSlot, type SittingSlotStatus } from "./practiceStore.js";
+import { COMPACT_VIEWPORT_QUERY, PracticeContext, sessionHasWork, type Beat, type SittingSlot, type SittingSlotStatus } from "./practiceStore.js";
 import { handlePadIndentKey } from "./padKeys.js";
 import { formatStructuredPrompt } from "./promptFormat.js";
 import { SendError } from "./sync.js";
@@ -627,6 +627,7 @@ export function DrillView() {
   const [gateHoldingChoiceId, setGateHoldingChoiceId] = createSignal<string | null>(null);
   const [gatePeekOpen, setGatePeekOpen] = createSignal(false);
   const [gateContinuing, setGateContinuing] = createSignal(false);
+  const [diagOpening, setDiagOpening] = createSignal(false);
   const [gateJustOpened, setGateJustOpened] = createSignal(false);
   const [gateAnnouncement, setGateAnnouncement] = createSignal("");
   let gateHoldTimer: ReturnType<typeof setTimeout> | null = null;
@@ -755,7 +756,10 @@ export function DrillView() {
   let mcqClarifyEl: HTMLInputElement | undefined;
   let mcqStageEl: HTMLDivElement | undefined;
   let mcqVerdictEl: HTMLDivElement | undefined;
-  let mcqOptionEls: (HTMLDivElement | undefined)[] = [];
+  let mcqNextBtnEl: HTMLButtonElement | undefined;
+  let mcqOptionEls: (HTMLElement | undefined)[] = [];
+  let warmupTabEls: (HTMLButtonElement | undefined)[] = [];
+  let pendingWarmupFocusIdx: number | null = null;
   let blankEls: (HTMLSpanElement | undefined)[] = [];
   let citeTextarea!: HTMLTextAreaElement;
   let padEl!: HTMLDivElement;
@@ -844,6 +848,28 @@ export function DrillView() {
     mcqOptionEls = [];
   };
 
+  const warmupIds = () => practice.warmupDeckUnitIds();
+  const inWarmupDeck = () => {
+    const ids = warmupIds();
+    return !isPreliminaryGate() && ids.length >= 2 && ids.includes(sessionKey());
+  };
+  const nextWarmupTarget = () => {
+    const ids = warmupIds();
+    if (ids.length < 2) return null;
+    const cur = sessionKey();
+    const curIdx = ids.indexOf(cur);
+    if (curIdx < 0) return null;
+    for (let offset = 1; offset < ids.length; offset++) {
+      const idx = (curIdx + offset) % ids.length;
+      const uid = ids[idx]!;
+      const sess = practice.state.sessions[uid];
+      if (!sess?.passedVerdict?.ok && !practice.state.sittingCompletedIds[uid]) {
+        return { unitId: uid, idx, total: ids.length };
+      }
+    }
+    return null;
+  };
+
   const transitionToNext = () => {
     if (exiting()) return;
     const curId = rep()?.unit_id ?? activeUnitId();
@@ -855,6 +881,45 @@ export function DrillView() {
       setExiting(false);
       practice.advanceFromUnit(curId);
     }, 180);
+  };
+
+  const flushMcqReadingTime = () => {
+    if (!mcqOpen() || mcqShownAt <= 0) return;
+    const ownerKey = sessionKey();
+    const elapsed = Math.max(0, Date.now() - mcqShownAt);
+    mcqShownAt = 0;
+    if (elapsed > 0) {
+      activeMs += elapsed;
+      practice.updateUnitSession(ownerKey, (d) => {
+        d.activeMs = Math.min(MCQ_LATENCY_CAP_MS, Math.round(activeMs));
+      });
+    }
+  };
+
+  const switchWarmupTab = (uid: string, focusTabIdx?: number) => {
+    if (busy() || uid === sessionKey()) return;
+    flushMcqReadingTime();
+    pendingWarmupFocusIdx = typeof focusTabIdx === "number" ? focusTabIdx : null;
+    practice.selectUnit(uid);
+    if (typeof focusTabIdx === "number") {
+      requestAnimationFrame(() => {
+        const el = warmupTabEls[focusTabIdx];
+        if (el && document.contains(el)) {
+          el.focus();
+          pendingWarmupFocusIdx = null;
+        }
+      });
+    }
+  };
+
+  const advanceFromMcq = () => {
+    const nextWarmup = inWarmupDeck() ? nextWarmupTarget() : null;
+    if (nextWarmup) {
+      flushMcqReadingTime();
+      practice.selectUnit(nextWarmup.unitId);
+      return;
+    }
+    transitionToNext();
   };
 
   const loadUnit = async (unitId: string) => {
@@ -899,7 +964,7 @@ export function DrillView() {
         .filter((u) => u.unit_id !== unitId)
         .slice(0, 4)
         .map((u) => u.unit_id);
-      const isCompactViewport = typeof matchMedia === "function" && matchMedia("(max-width: 900px)").matches;
+      const isCompactViewport = typeof matchMedia === "function" && matchMedia(COMPACT_VIEWPORT_QUERY).matches;
       const res = await fetchNextDrill(
         {
           unitId,
@@ -908,6 +973,8 @@ export function DrillView() {
           compact: isCompactViewport,
           manual: practice.isManualPractice(unitId),
           retry: practice.isRetryUnit(unitId),
+          plannedRole: practice.plannedRoleForUnit(unitId),
+          allowSynthesis: practice.allowSynthesisForUnit(unitId),
           nextIds: upcomingIds,
         },
         ctrl.signal,
@@ -940,9 +1007,16 @@ export function DrillView() {
       lastActivityAt = 0;
       mcqShownAt = Date.now();
       if (!issuedMcq) {
+        pendingWarmupFocusIdx = null;
         requestAnimationFrame(() => {
           autoGrow();
           if (!isTouchDevice()) textarea?.focus();
+        });
+      } else if (pendingWarmupFocusIdx !== null) {
+        const focusIdx = pendingWarmupFocusIdx;
+        pendingWarmupFocusIdx = null;
+        requestAnimationFrame(() => {
+          warmupTabEls[focusIdx]?.focus();
         });
       }
     } catch (e) {
@@ -1216,6 +1290,7 @@ export function DrillView() {
       } else if (passedVerdict()?.ok && e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
         e.preventDefault();
         if (postInput().trim().length > 0 || citations().length > 0) void sendPostFollowUp();
+        else if (isMcq()) advanceFromMcq();
         else transitionToNext();
       } else if (mcqOpen()) {
         handleMcqKey(e);
@@ -1498,7 +1573,11 @@ export function DrillView() {
   };
 
   /** Settle an issued MCQ from the server's verdict. The option card carries the verdict, so no beat is added. */
-  const settleMcq = (ownerKey: string, res: CheckDrillResponse) => {
+  const settleMcq = (ownerKey: string, res: CheckDrillResponse, expectedAttemptId?: string) => {
+    if (expectedAttemptId) {
+      const currentAttemptId = practice.state.sessions[ownerKey]?.attemptId ?? practice.state.sessions[ownerKey]?.rep?.attempt_id;
+      if (currentAttemptId && currentAttemptId !== expectedAttemptId) return;
+    }
     practice.updateUnitSession(ownerKey, (d) => {
       d.passedVerdict = res;
       d.overridden = false;
@@ -1513,12 +1592,161 @@ export function DrillView() {
     practice.markUnitCompleted(ownerKey, res.credited_unit_ids);
     if (practice.stageKey() !== ownerKey) return;
     requestAnimationFrame(() => {
-      mcqVerdictEl?.scrollIntoView({ block: "nearest", behavior: "smooth" });
+      const target = mcqNextBtnEl ?? mcqVerdictEl;
+      target?.scrollIntoView({ block: "nearest", behavior: "smooth" });
       const active = document.activeElement;
       if (!isTouchDevice() && (!active || active === document.body || stageEl.contains(active))) {
-        mcqVerdictEl?.focus({ preventScroll: true });
+        target?.focus({ preventScroll: true });
       }
     });
+  };
+
+  /** Explicitly promotes a settled standalone MCQ miss/"I don't know" into diagnostic Exploration on demand. */
+  const openDiagnosticExploreFromMcq = async () => {
+    const r = rep();
+    const ownerKey = sessionKey();
+    const attemptId = mcqAttemptId();
+    if (!r || !attemptId || diagOpening() || busy()) return;
+    const ctrl = new AbortController();
+    activeAbort = ctrl;
+    setDiagOpening(true);
+    setBusy(true);
+    setError(null);
+    try {
+      const promoted = await promoteDrillAttempt(attemptId, { diagnostic_idk: true });
+      if (disposed || ctrl.signal.aborted) return;
+      const exp = promoted.exploration;
+      const expKey = `explore:${exp.id}`;
+      const diagUserText = "I don't know — help me pinpoint the gap.";
+      const pendingId = uuidv7();
+      const priorTurnsForApi: { role: "user" | "assistant"; text: string }[] = [];
+      const seededBeats: Beat[] = [];
+      for (const t of exp.turns) {
+        if (t.user.trim()) priorTurnsForApi.push({ role: "user", text: t.user });
+        if (t.coach.trim()) priorTurnsForApi.push({ role: "assistant", text: t.coach });
+        seededBeats.push({
+          user: t.user,
+          coach: t.coach,
+          ...(t.question ? { question: t.question } : {}),
+          ...(t.check ? { check: t.check } : {}),
+          ...(t.check_context ? { checkContext: t.check_context } : {}),
+          ...(t.checks && t.checks.length > 0 ? { checks: t.checks } : {}),
+          ...(t.branches && t.branches.length > 0 ? { branches: t.branches } : {}),
+          ...(t.added && t.added.length > 0 ? { added: t.added } : {}),
+        });
+      }
+      seededBeats.push({
+        user: diagUserText,
+        coach: "",
+        pending: true,
+        pendingId,
+        statusLabel: "Narrowing down the gap…",
+      });
+
+      if (activeAbort === ctrl) activeAbort = null;
+      setBusy(false);
+      setDiagOpening(false);
+      practice.promotePostFollowUpToExploration(ownerKey, { id: exp.id, title: exp.title }, seededBeats);
+
+      queueMicrotask(() => {
+        if (disposed || practice.stageKey() !== expKey) return;
+        const diagCtrl = new AbortController();
+        const diagReqId = uuidv7();
+        activeAbort = diagCtrl;
+        activeExploreReqId = diagReqId;
+        setBusy(true);
+        setError(null);
+        void exploreDrill(
+          {
+            client_req_id: diagReqId,
+            mode: "explore",
+            exploration_id: exp.id,
+            initial: r.prompt,
+            turns: priorTurnsForApi,
+            reply: diagUserText,
+            diagnostic_idk: { attempt_id: attemptId, unit_id: r.unit_id },
+          },
+          diagCtrl.signal,
+          (partial) => {
+            if (disposed || diagCtrl.signal.aborted) return;
+            updateBeatsFor(expKey, (list) => {
+              const p = list.find((b) => b.pending && b.pendingId === pendingId);
+              if (p) {
+                p.coach = partial;
+                if (partial.trim()) p.statusLabel = undefined;
+              }
+            });
+          },
+          (label) => {
+            if (disposed || diagCtrl.signal.aborted) return;
+            updateBeatsFor(expKey, (list) => {
+              const p = list.find((b) => b.pending && b.pendingId === pendingId);
+              if (p) p.statusLabel = label ?? undefined;
+            });
+          },
+        )
+          .then((diagRes) => {
+            if (disposed || diagCtrl.signal.aborted) return;
+            const settled: Beat = {
+              user: diagUserText,
+              coach: diagRes.message,
+              ...(diagRes.question ? { question: diagRes.question } : {}),
+              ...(diagRes.check ? { check: diagRes.check } : {}),
+              ...(diagRes.check_context ? { checkContext: diagRes.check_context } : {}),
+              ...(diagRes.checks && diagRes.checks.length > 0 ? { checks: diagRes.checks } : {}),
+              ...(diagRes.branches && diagRes.branches.length > 0 ? { branches: diagRes.branches } : {}),
+              ...(diagRes.added_units && diagRes.added_units.length > 0 ? { added: diagRes.added_units } : {}),
+              ...(diagRes.failed ? { failed: true } : {}),
+            };
+            updateBeatsFor(expKey, (list) => {
+              const idx = list.findIndex((b) => b.pending && b.pendingId === pendingId);
+              if (idx >= 0) list[idx] = settled;
+              else list.push(settled);
+            });
+            void practice.refreshExplorations();
+            requestAnimationFrame(() => {
+              autoGrow();
+              scrollPadIntoView();
+            });
+          })
+          .catch((err) => {
+            const aborted = diagCtrl.signal.aborted || (err instanceof DOMException && err.name === "AbortError");
+            if (aborted) {
+              updateBeatsFor(expKey, (list) => {
+                const idx = list.findIndex((b) => b.pending && b.pendingId === pendingId);
+                if (idx >= 0) list.splice(idx, 1);
+              });
+              return;
+            }
+            if (disposed) return;
+            updateBeatsFor(expKey, (list) => {
+              const idx = list.findIndex((b) => b.pending && b.pendingId === pendingId);
+              const failedBeat: Beat = {
+                user: diagUserText,
+                coach: err instanceof Error ? err.message : "Could not generate diagnostic checks.",
+                failed: true,
+              };
+              if (idx >= 0) list[idx] = failedBeat;
+              else list.push(failedBeat);
+            });
+          })
+          .finally(() => {
+            if (activeExploreReqId === diagReqId) activeExploreReqId = null;
+            if (activeAbort === diagCtrl) {
+              activeAbort = null;
+              if (!disposed) setBusy(false);
+            }
+          });
+      });
+    } catch (e) {
+      if (!disposed) setMcqError(e instanceof Error ? e.message : "Couldn't open diagnostic exploration just now.");
+    } finally {
+      if (activeAbort === ctrl) activeAbort = null;
+      if (!disposed) {
+        setDiagOpening(false);
+        setBusy(false);
+      }
+    }
   };
 
   const submitMcq = async (mode: "choice" | "idk", explicitChoiceId?: string) => {
@@ -1584,156 +1812,9 @@ export function DrillView() {
         return;
       }
 
-      // "I don't know" on an MCQ: record the honest miss, then transition straight into Exploration
-      // mode without spoiling the answer and stream easier diagnostic MCQs to pinpoint the gap.
-      if (mode === "idk") {
-        practice.updateUnitSession(ownerKey, (d) => {
-          d.passedVerdict = res;
-          d.overridden = false;
-          d.mcqSelectedChoiceId = null;
-          d.draft = "";
-        });
-        setMcqError(null);
-        setBumpOpen(false);
-        setPreviewDelayMs(null);
-        practice.markUnitCompleted(ownerKey, res.credited_unit_ids);
-
-        try {
-          const promoted = await promoteDrillAttempt(attemptId, { diagnostic_idk: true });
-          if (disposed || ctrl.signal.aborted) return;
-          const exp = promoted.exploration;
-          const expKey = `explore:${exp.id}`;
-          const diagUserText = "I don't know — help me pinpoint the gap.";
-          const pendingId = uuidv7();
-          const priorTurnsForApi: { role: "user" | "assistant"; text: string }[] = [];
-          const seededBeats: Beat[] = [];
-          for (const t of exp.turns) {
-            if (t.user.trim()) priorTurnsForApi.push({ role: "user", text: t.user });
-            if (t.coach.trim()) priorTurnsForApi.push({ role: "assistant", text: t.coach });
-            seededBeats.push({
-              user: t.user,
-              coach: t.coach,
-              ...(t.question ? { question: t.question } : {}),
-              ...(t.check ? { check: t.check } : {}),
-              ...(t.check_context ? { checkContext: t.check_context } : {}),
-              ...(t.checks && t.checks.length > 0 ? { checks: t.checks } : {}),
-              ...(t.branches && t.branches.length > 0 ? { branches: t.branches } : {}),
-              ...(t.added && t.added.length > 0 ? { added: t.added } : {}),
-            });
-          }
-          seededBeats.push({
-            user: diagUserText,
-            coach: "",
-            pending: true,
-            pendingId,
-            statusLabel: "Narrowing down the gap…",
-          });
-
-          // Release the MCQ request handle before switching stages so resetTransient() never aborts our handoff.
-          if (activeAbort === ctrl) activeAbort = null;
-          setBusy(false);
-          setMcqSubmitting(null);
-          practice.promotePostFollowUpToExploration(ownerKey, { id: exp.id, title: exp.title }, seededBeats);
-
-          // Start streaming the diagnostic Exploration checks right after the stage transition settles.
-          queueMicrotask(() => {
-            if (disposed || practice.stageKey() !== expKey) return;
-            const diagCtrl = new AbortController();
-            const diagReqId = uuidv7();
-            activeAbort = diagCtrl;
-            activeExploreReqId = diagReqId;
-            setBusy(true);
-            setError(null);
-            void exploreDrill(
-              {
-                client_req_id: diagReqId,
-                mode: "explore",
-                exploration_id: exp.id,
-                initial: r.prompt,
-                turns: priorTurnsForApi,
-                reply: diagUserText,
-                diagnostic_idk: { attempt_id: attemptId, unit_id: r.unit_id },
-              },
-              diagCtrl.signal,
-              (partial) => {
-                if (disposed || diagCtrl.signal.aborted) return;
-                updateBeatsFor(expKey, (list) => {
-                  const p = list.find((b) => b.pending && b.pendingId === pendingId);
-                  if (p) {
-                    p.coach = partial;
-                    if (partial.trim()) p.statusLabel = undefined;
-                  }
-                });
-              },
-              (label) => {
-                if (disposed || diagCtrl.signal.aborted) return;
-                updateBeatsFor(expKey, (list) => {
-                  const p = list.find((b) => b.pending && b.pendingId === pendingId);
-                  if (p) p.statusLabel = label ?? undefined;
-                });
-              },
-            )
-              .then((diagRes) => {
-                if (disposed || diagCtrl.signal.aborted) return;
-                const settled: Beat = {
-                  user: diagUserText,
-                  coach: diagRes.message,
-                  ...(diagRes.question ? { question: diagRes.question } : {}),
-                  ...(diagRes.check ? { check: diagRes.check } : {}),
-                  ...(diagRes.check_context ? { checkContext: diagRes.check_context } : {}),
-                  ...(diagRes.checks && diagRes.checks.length > 0 ? { checks: diagRes.checks } : {}),
-                  ...(diagRes.branches && diagRes.branches.length > 0 ? { branches: diagRes.branches } : {}),
-                  ...(diagRes.added_units && diagRes.added_units.length > 0 ? { added: diagRes.added_units } : {}),
-                  ...(diagRes.failed ? { failed: true } : {}),
-                };
-                updateBeatsFor(expKey, (list) => {
-                  const idx = list.findIndex((b) => b.pending && b.pendingId === pendingId);
-                  if (idx >= 0) list[idx] = settled;
-                  else list.push(settled);
-                });
-                void practice.refreshExplorations();
-                requestAnimationFrame(() => {
-                  autoGrow();
-                  scrollPadIntoView();
-                });
-              })
-              .catch((err) => {
-                const aborted = diagCtrl.signal.aborted || (err instanceof DOMException && err.name === "AbortError");
-                if (aborted) {
-                  updateBeatsFor(expKey, (list) => {
-                    const idx = list.findIndex((b) => b.pending && b.pendingId === pendingId);
-                    if (idx >= 0) list.splice(idx, 1);
-                  });
-                  return;
-                }
-                if (disposed) return;
-                updateBeatsFor(expKey, (list) => {
-                  const idx = list.findIndex((b) => b.pending && b.pendingId === pendingId);
-                  const failedBeat: Beat = {
-                    user: diagUserText,
-                    coach: err instanceof Error ? err.message : "Could not generate diagnostic checks.",
-                    failed: true,
-                  };
-                  if (idx >= 0) list[idx] = failedBeat;
-                  else list.push(failedBeat);
-                });
-              })
-              .finally(() => {
-                if (activeExploreReqId === diagReqId) activeExploreReqId = null;
-                if (activeAbort === diagCtrl) {
-                  activeAbort = null;
-                  if (!disposed) setBusy(false);
-                }
-              });
-          });
-          return;
-        } catch {
-          // If promotion failed transiently, fall back to settling the MCQ card normally so the user is never stuck.
-          if (disposed || ctrl.signal.aborted) return;
-        }
-      }
-
-      settleMcq(ownerKey, res);
+      // Settle in-place (including "I don't know"): preserves sitting/warm-up deck position while
+      // exposing an explicit "Explore why" action beside the bottom Next row.
+      settleMcq(ownerKey, res, attemptId);
     } catch (e) {
       if (disposed || ctrl.signal.aborted || (e instanceof DOMException && e.name === "AbortError")) return;
       setMcqError("Couldn't check that just now. Tap an option to try again.");
@@ -1934,7 +2015,13 @@ export function DrillView() {
       }
       return;
     }
-    if (editable || e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) return;
+    if (editable || e.metaKey || e.ctrlKey || e.altKey) return;
+    if (e.key === "?") {
+      e.preventDefault();
+      void submitMcq("idk");
+      return;
+    }
+    if (e.shiftKey) return;
     // Match the physical digit row too, so layouts that need Shift for digits (AZERTY) still work unshifted.
     const digit = /^[1-9]$/.test(e.key) ? Number(e.key) : Number(/^Digit([1-9])$/.exec(e.code)?.[1] ?? 0);
     const list = mcqChoices();
@@ -3423,12 +3510,27 @@ export function DrillView() {
     return `\n\nIt was asked as multiple choice with these options:\n${lines.join("\n")}${res ? `\n${outcomes[res.outcome]}` : ""}`;
   };
 
-  // What the next rep will ask for, when it differs from this one. Stated as an assignment, not an award.
+  // What the next rep will ask for, when it differs from this one, plus truthful synthesis companion refresh note.
   const nextDepthNote = () => {
     const v = passedVerdict();
-    const depth = rep()?.depth;
-    if (!v || !v.ok || v.grade === "again" || !v.next_depth || !depth || v.next_depth === depth) return "";
-    return `next time: ${DEPTH_LABEL[v.next_depth]}`;
+    const r = rep();
+    if (!v || !v.ok || v.grade === "again") return "";
+    const parts: string[] = [];
+    if (v.next_depth && r?.depth && v.next_depth !== r.depth) {
+      parts.push(`next time: ${DEPTH_LABEL[v.next_depth]}`);
+    }
+    const credited = (v.credited_unit_ids ?? []).filter((id) => id && id !== r?.unit_id);
+    if (credited.length > 0) {
+      const bundledMatch = (r?.bundled_units ?? []).find((b) => credited.includes(b.unit_id));
+      if (bundledMatch) {
+        const shortText =
+          bundledMatch.text.length > 52 ? `${bundledMatch.text.slice(0, 49).trimEnd()}…` : bundledMatch.text;
+        parts.push(`also refreshed: ${shortText}`);
+      } else {
+        parts.push(`also refreshed ${credited.length} related`);
+      }
+    }
+    return parts.join(" · ");
   };
 
   const inSittingLine = () => {
@@ -3452,6 +3554,7 @@ export function DrillView() {
     note?: () => string;
     clean: () => boolean;
     extraClass?: string;
+    hideNext?: boolean;
     secondary?: () => any;
   }) => {
     const note = () => props.note?.() ?? "";
@@ -3493,21 +3596,25 @@ export function DrillView() {
               </span>
             </Show>
           </span>
-          <div class="v2-pass-actions">
-            {props.secondary?.()}
-            <button
-              type="button"
-              class={{ "v2-btn-primary": true, "is-passed": props.clean() }}
-              onClick={transitionToNext}
-            >
-              <Show when={props.clean()}>
-                <svg class="v2-check-svg" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                  <path d="M3.2 8.4l3.2 3.2 6.4-7" />
-                </svg>
+          <Show when={!props.hideNext || props.secondary}>
+            <div class="v2-pass-actions">
+              {props.secondary?.()}
+              <Show when={!props.hideNext}>
+                <button
+                  type="button"
+                  class={{ "v2-btn-primary": true, "is-passed": props.clean() }}
+                  onClick={transitionToNext}
+                >
+                  <Show when={props.clean()}>
+                    <svg class="v2-check-svg" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <path d="M3.2 8.4l3.2 3.2 6.4-7" />
+                    </svg>
+                  </Show>
+                  Next <span class="v2-kbd">⌘↵</span>
+                </button>
               </Show>
-              Next <span class="v2-kbd">⌘↵</span>
-            </button>
-          </div>
+            </div>
+          </Show>
         </div>
         <Show when={bumpOpen() && rep()?.unit_id}>
           {(() => {
@@ -3804,8 +3911,8 @@ export function DrillView() {
           )}
         </Show>
 
-        {/* Prompt wrap (hidden when Stage 1 preliminary gate renders its own prompt inside .v2-gate) */}
-        <Show when={!isPreliminaryGate()}>
+        {/* Prompt wrap (hidden for MCQ cards, which render their prompt inside the Open-ledger / gate card) */}
+        <Show when={!isMcq()}>
           <div
             class={{ "v2-prompt-wrap": true, "v2-gate-enter": gateJustOpened() }}
             style={gateJustOpened() ? { "--v2-enter-i": "0" } : undefined}
@@ -3893,21 +4000,140 @@ export function DrillView() {
           </div>
         </Show>
 
-        {/* Bounded one-tap MCQ (standalone or Stage 1 preliminary gate) */}
+        {/* Bounded one-tap Open-ledger MCQ (standalone, chained Warm-Up Deck, or Stage 1 preliminary gate) */}
         <Show when={isMcq()}>
           {(() => {
-            const renderMcqStage = () => (
+            const warmupTabStatus = (uid: string): "open" | "pass" | "miss" => {
+              const outcome = practice.state.sittingOutcomes[uid];
+              if (outcome === "pass") return "pass";
+              if (outcome === "missed" || outcome === "retry") return "miss";
+              const sessVerdict = practice.state.sessions[uid]?.passedVerdict;
+              if (sessVerdict?.ok) {
+                const mo = sessVerdict.mcq_result?.outcome;
+                return mo === "correct" ? "pass" : "miss";
+              }
+              return "open";
+            };
+            const onWarmupTabKey = (e: KeyboardEvent, idx: number) => {
+              if (busy()) return;
+              const ids = warmupIds();
+              if (ids.length < 2) return;
+              if (e.key === "ArrowRight" || e.key === "ArrowLeft" || e.key === "Home" || e.key === "End") {
+                e.preventDefault();
+                const nextIdx =
+                  e.key === "Home"
+                    ? 0
+                    : e.key === "End"
+                      ? ids.length - 1
+                      : (idx + (e.key === "ArrowRight" ? 1 : ids.length - 1)) % ids.length;
+                const nextId = ids[nextIdx];
+                if (nextId) switchWarmupTab(nextId, nextIdx);
+              }
+            };
+            const nextRowInfo = () => {
+              const nw = inWarmupDeck() ? nextWarmupTarget() : null;
+              if (nw) {
+                const q = practice.state.queue.find((u) => u.unit_id === nw.unitId);
+                const rawPreview = practice.state.promptMap[nw.unitId] || q?.prompt || q?.topic || q?.text || "";
+                return {
+                  meta: `Next · Warm-up ${nw.idx + 1} of ${nw.total}`,
+                  preview: rawPreview || "Next warm-up question",
+                };
+              }
+              const curId = sessionKey();
+              const nextDue = practice.dueQueue().find((u) => u.unit_id !== curId);
+              if (nextDue) {
+                const rawPreview = practice.state.promptMap[nextDue.unit_id] || nextDue.prompt || nextDue.topic || nextDue.text || "";
+                return {
+                  meta: inWarmupDeck() ? "Next · Practice" : "Next",
+                  preview: rawPreview || "Continue sitting",
+                };
+              }
+              return {
+                meta: "Finish sitting",
+                preview: "View sitting summary",
+              };
+            };
+
+            const renderMcqStage = (embedPrompt: boolean) => (
               <div ref={mcqStageEl} class="v2-mcq-stage">
                 <div
                   class={{
-                    "v2-pad": true,
-                    "v2-textured": true,
+                    "v2-mcq-ledger": true,
                     "v2-mcq": true,
                     "is-submitting": mcqSubmitting() !== null && mcqSubmitting() !== "__idk__",
                     "is-settled": !mcqOpen(),
                   }}
                 >
-                  <div class="v2-mcq-options" role="group" aria-label="Answer choices">
+                  <Show when={embedPrompt && inWarmupDeck()}>
+                    <div class="v2-mcq-ledger-head">
+                      <span class="v2-mcq-ledger-label">Warm-up</span>
+                      <div class="v2-exp-deck-tabs" role="tablist" aria-label="Warm-up questions">
+                        <For each={warmupIds()}>
+                          {(uid, idx) => {
+                            const active = () => uid === sessionKey();
+                            const status = () => warmupTabStatus(uid);
+                            const tabLabel = () => {
+                              const st = status();
+                              const suffix = st === "pass" ? ", correct" : st === "miss" ? ", missed" : "";
+                              return `Warm-up ${idx() + 1} of ${warmupIds().length}${suffix}`;
+                            };
+                            return (
+                              <button
+                                ref={(el) => {
+                                  warmupTabEls[idx()] = el;
+                                }}
+                                type="button"
+                                role="tab"
+                                class="v2-exp-deck-tab"
+                                aria-label={tabLabel()}
+                                aria-selected={active() ? "true" : "false"}
+                                tabindex={active() ? 0 : -1}
+                                onClick={() => switchWarmupTab(uid)}
+                                onKeyDown={(e) => onWarmupTabKey(e, idx())}
+                              >
+                                <span
+                                  class={{
+                                    "v2-exp-pip": true,
+                                    "is-active": active(),
+                                    "is-correct": status() === "pass",
+                                    "is-wrong": status() === "miss",
+                                  }}
+                                >
+                                  <Switch fallback={idx() + 1}>
+                                    <Match when={status() === "pass"}>
+                                      <svg class="v2-exp-glyph" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                                        <path d="M3.2 8.4l3.2 3.2 6.4-7" />
+                                      </svg>
+                                    </Match>
+                                    <Match when={status() === "miss"}>
+                                      <svg class="v2-exp-glyph" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" aria-hidden="true">
+                                        <path d="M4.2 4.2l7.6 7.6M11.8 4.2l-7.6 7.6" />
+                                      </svg>
+                                    </Match>
+                                  </Switch>
+                                </span>
+                              </button>
+                            );
+                          }}
+                        </For>
+                      </div>
+                    </div>
+                  </Show>
+
+                  <Show when={embedPrompt && rep()}>
+                    {(r) => (
+                      <div class="v2-mcq-ledger-prompt" data-citable="true">
+                        {inline(r().prompt)}
+                      </div>
+                    )}
+                  </Show>
+
+                  <div
+                    class={{ "v2-exp-choices": true, "v2-mcq-options": true, "is-settled": !mcqOpen() }}
+                    role="group"
+                    aria-label="Answer choices"
+                  >
                     <For each={mcqChoices()} keyed={(c) => c.id}>
                       {(choice, i) => {
                         const selected = () => mcqSelectedId() === choice().id;
@@ -3915,18 +4141,18 @@ export function DrillView() {
                         const isCorrect = () =>
                           gateHoldingChoiceId() === choice().id || mcqResult()?.correct_id === choice().id;
                         const isWrongPick = () => mcqResult()?.outcome === "wrong" && selected() && !isCorrect();
-                        const isIdkOrRevealed = () =>
-                          mcqResult()?.outcome === "idk" || mcqResult()?.outcome === "revealed";
                         return (
                           <div
                             ref={(el) => {
                               mcqOptionEls[i()] = el;
                             }}
                             class={{
+                              "v2-exp-choice": true,
                               "v2-mcq-option": true,
                               "is-selected": selected(),
                               "is-pending": isPending(),
                               "is-correct": isCorrect(),
+                              "is-wrong": isWrongPick(),
                               "is-locked": !mcqOpen(),
                             }}
                             role="button"
@@ -3937,9 +4163,8 @@ export function DrillView() {
                             onClick={(e) => onMcqOptionClick(e, choice().id)}
                             onKeyDown={(e) => onMcqOptionKey(e, i())}
                           >
-                            <span class="v2-mcq-mark" aria-hidden="true">
-                              <Show
-                                when={isCorrect()}
+                            <span class="v2-exp-choice-mark v2-mcq-mark" aria-hidden="true">
+                              <Switch
                                 fallback={
                                   <>
                                     <span class="v2-mcq-num">{i() + 1}</span>
@@ -3949,163 +4174,191 @@ export function DrillView() {
                                   </>
                                 }
                               >
-                                <svg class="v2-check-svg" width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
-                                  <path d="M3.2 8.4l3.2 3.2 6.4-7" />
-                                </svg>
-                              </Show>
+                                <Match when={isCorrect()}>
+                                  <svg class="v2-exp-glyph" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                                    <path d="M3.2 8.4l3.2 3.2 6.4-7" />
+                                  </svg>
+                                </Match>
+                                <Match when={isWrongPick()}>
+                                  <svg class="v2-exp-glyph" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round">
+                                    <path d="M4.2 4.2l7.6 7.6M11.8 4.2l-7.6 7.6" />
+                                  </svg>
+                                </Match>
+                              </Switch>
                             </span>
-                            <span class="v2-mcq-text" data-citable="true">
+                            <span class="v2-exp-choice-text v2-mcq-text" data-citable="true">
                               {inline(choice().text)}
                             </span>
                             <Show when={isCorrect() || isWrongPick()}>
-                              <span class="v2-mcq-badge">
-                                {isCorrect() ? (isIdkOrRevealed() ? "Answer" : "Correct") : "Your choice"}
+                              <span class="v2-sr-only">
+                                {isCorrect()
+                                  ? mcqResult()?.outcome === "idk" || mcqResult()?.outcome === "revealed"
+                                    ? " (Answer)"
+                                    : " (Correct)"
+                                  : " (Your choice)"}
                               </span>
                             </Show>
                           </div>
                         );
                       }}
                     </For>
-                    <Show when={mcqOpen() || mcqResult()?.outcome === "idk"}>
-                      {(() => {
-                        const idkIdx = () => mcqChoices().length;
-                        const isPendingIdk = () => mcqSubmitting() === "__idk__";
-                        const isSelectedIdk = () => mcqResult()?.outcome === "idk";
-                        return (
-                          <div
-                            ref={(el) => {
-                              mcqOptionEls[idkIdx()] = el;
-                            }}
-                            class={{
-                              "v2-mcq-option": true,
-                              "is-idk": true,
-                              "is-selected": isSelectedIdk(),
-                              "is-pending": isPendingIdk(),
-                              "is-locked": !mcqOpen(),
-                            }}
-                            role="button"
-                            aria-keyshortcuts={String(idkIdx() + 1)}
-                            aria-disabled={!mcqOpen() || busy() ? "true" : undefined}
-                            data-tip="Explore with easier diagnostic checks to pinpoint the gap"
-                            tabindex={mcqOpen() && !busy() ? 0 : -1}
-                            onPointerDown={onMcqOptionPointerDown}
-                            onClick={() => {
-                              if (!mcqOpen() || busy()) return;
-                              void submitMcq("idk");
-                            }}
-                            onKeyDown={(e) => onMcqOptionKey(e, idkIdx())}
-                          >
-                            <span class="v2-mcq-mark" aria-hidden="true">
-                              <span class="v2-mcq-num">{idkIdx() + 1}</span>
-                              <Show when={isPendingIdk()}>
-                                <span class="v2-spinner v2-mcq-spin" />
-                              </Show>
-                            </span>
-                            <span class="v2-mcq-text">
-                              <Show when={isPendingIdk()} fallback="I don't know">
-                                Opening diagnostic exploration…
-                              </Show>
-                            </span>
-                          </div>
-                        );
-                      })()}
-                    </Show>
                   </div>
-                  <Show when={mcqOpen() && mcqError()}>
+
+                  <Show when={mcqOpen()}>
+                    {(() => {
+                      const idkIdx = () => mcqChoices().length;
+                      const isPendingIdk = () => mcqSubmitting() === "__idk__";
+                      return (
+                        <button
+                          ref={(el) => {
+                            mcqOptionEls[idkIdx()] = el;
+                          }}
+                          type="button"
+                          class={{
+                            "v2-exp-idk": true,
+                            "is-pending": isPendingIdk(),
+                          }}
+                          aria-keyshortcuts={`? ${idkIdx() + 1}`}
+                          disabled={!mcqOpen() || busy()}
+                          onPointerDown={onMcqOptionPointerDown}
+                          onClick={() => {
+                            if (!mcqOpen() || busy()) return;
+                            void submitMcq("idk");
+                          }}
+                          onKeyDown={(e) => onMcqOptionKey(e, idkIdx())}
+                        >
+                          <span class="v2-exp-choice-mark" aria-hidden="true">
+                            <Show when={isPendingIdk()} fallback="?">
+                              <span class="v2-spinner v2-mcq-spin" />
+                            </Show>
+                          </span>
+                          <span>{isPendingIdk() ? "Checking…" : "I don't know"}</span>
+                        </button>
+                      );
+                    })()}
+                  </Show>
+
+                  <Show when={mcqError()}>
                     {(msg) => (
                       <p class="v2-error-line v2-mcq-error" role="alert">
                         {msg()}
                       </p>
                     )}
                   </Show>
-                </div>
 
-                <Show when={passedVerdict()?.ok ? passedVerdict() : null}>
-                  {(v) => {
-                    const m = () => v()?.mcq_result ?? null;
-                    const outcome = () => m()?.outcome ?? null;
-                    const isGateVerdict = () => m()?.role === "preliminary";
-                    const isPass = () => outcome() === "correct";
-                    const isRevealedStyle = () => outcome() === "idk" || outcome() === "revealed";
-                    const verdictTitle = () => {
-                      const o = outcome();
-                      if (o === "correct") return "Correct";
-                      if (o === "assisted_correct") return "Correct with help";
-                      if (o === "idk" || o === "revealed") return "Answer shown";
-                      return "Not quite";
-                    };
-                    return (
-                      <div
-                        ref={mcqVerdictEl}
-                        class={{
-                          "v2-beat-coach": true,
-                          "v2-mcq-verdict": true,
-                          "is-pass": isPass(),
-                          "is-missed": !isPass() && !isRevealedStyle(),
-                          "is-revealed": isRevealedStyle(),
-                        }}
-                        role="status"
-                        tabindex={-1}
-                      >
-                        <p class="v2-mcq-verdict-title">{verdictTitle()}</p>
-                        <Show when={m()}>
-                          {(mr) => (
-                            <div class="v2-verdict-body" data-citable="true">
-                              <Show
-                                when={isGateVerdict()}
-                                fallback={
-                                  <>
+                  <Show when={passedVerdict()?.ok ? passedVerdict() : null}>
+                    {(v) => {
+                      const m = () => v()?.mcq_result ?? null;
+                      const outcome = () => m()?.outcome ?? null;
+                      const isGateVerdict = () => m()?.role === "preliminary";
+                      const isPass = () => outcome() === "correct";
+                      const isRevealedStyle = () => outcome() === "idk" || outcome() === "revealed";
+                      const canExploreMiss = () =>
+                        !isGateVerdict() && (outcome() === "wrong" || outcome() === "idk" || outcome() === "revealed");
+                      const verdictTitle = () => {
+                        const o = outcome();
+                        if (o === "correct") return "Correct";
+                        if (o === "assisted_correct") return "Correct with help";
+                        if (o === "idk" || o === "revealed") return "Answer";
+                        return "Not quite";
+                      };
+                      return (
+                        <>
+                          <div
+                            ref={mcqVerdictEl}
+                            class={{
+                              "v2-exp-check-why": true,
+                              "v2-mcq-verdict": true,
+                              "is-right": isPass(),
+                              "is-wrong": !isPass() && !isRevealedStyle(),
+                              "is-idk": isRevealedStyle(),
+                              "is-pass": isPass(),
+                            }}
+                            role="status"
+                            tabindex={-1}
+                          >
+                            <span class="v2-exp-check-why-lead">{verdictTitle()}</span>
+                            <Show when={m()}>
+                              {(mr) => (
+                                <div class="v2-exp-check-why-text v2-verdict-body" data-citable="true">
+                                  <Show
+                                    when={isGateVerdict()}
+                                    fallback={
+                                      <>
+                                        <Show when={mr()?.outcome === "wrong" && mr()?.why_wrong_selected}>
+                                          {(why) => <p>{inline(why() ?? "")}</p>}
+                                        </Show>
+                                        <p>{inline(mr()?.explanation ?? "")}</p>
+                                      </>
+                                    }
+                                  >
+                                    <p class="v2-gate-principle">{inline(mr()?.explanation ?? "")}</p>
                                     <Show when={mr()?.outcome === "wrong" && mr()?.why_wrong_selected}>
                                       {(why) => <p>{inline(why() ?? "")}</p>}
                                     </Show>
-                                    <p>{inline(mr()?.explanation ?? "")}</p>
-                                  </>
-                                }
-                              >
-                                <p class="v2-gate-principle">{inline(mr()?.explanation ?? "")}</p>
-                                <Show when={mr()?.outcome === "wrong" && mr()?.why_wrong_selected}>
-                                  {(why) => <p>{inline(why() ?? "")}</p>}
-                                </Show>
-                                <Show when={mr()?.worked_step}>
-                                  {(step) => (
-                                    <div class="v2-gate-step">
-                                      <span class="v2-gate-step-label">One step</span>
-                                      <p>{inline(step() ?? "")}</p>
-                                    </div>
-                                  )}
-                                </Show>
-                              </Show>
-                            </div>
-                          )}
-                        </Show>
-                        <VerdictFoot
-                          label={mcqScheduleLabel}
-                          clean={isPass}
-                          extraClass={isGateVerdict() ? "v2-gate-foot" : undefined}
-                          secondary={
-                            isGateVerdict() && m()?.can_continue_production
-                              ? () => (
-                                  <button
-                                    type="button"
-                                    class="v2-gate-continue"
-                                    disabled={gateContinuing()}
-                                    onClick={() => void continueGateToProduction()}
-                                  >
-                                    {gateContinuing() ? "Opening…" : "Try the full problem anyway"}
-                                  </button>
-                                )
-                              : undefined
-                          }
-                        />
-                      </div>
-                    );
-                  }}
-                </Show>
+                                    <Show when={mr()?.worked_step}>
+                                      {(step) => (
+                                        <div class="v2-gate-step">
+                                          <span class="v2-gate-step-label">One step</span>
+                                          <p>{inline(step() ?? "")}</p>
+                                        </div>
+                                      )}
+                                    </Show>
+                                  </Show>
+                                </div>
+                              )}
+                            </Show>
+                            <VerdictFoot
+                              label={mcqScheduleLabel}
+                              clean={isPass}
+                              hideNext={true}
+                              extraClass={`v2-mcq-ledger-foot${isGateVerdict() ? " v2-gate-foot" : ""}`}
+                              secondary={
+                                isGateVerdict() && m()?.can_continue_production
+                                  ? () => (
+                                      <button
+                                        type="button"
+                                        class="v2-exp-check-ask"
+                                        disabled={gateContinuing()}
+                                        onClick={() => void continueGateToProduction()}
+                                      >
+                                        {gateContinuing() ? "Opening…" : "Try the full problem anyway"}
+                                      </button>
+                                    )
+                                  : canExploreMiss()
+                                    ? () => (
+                                        <button
+                                          type="button"
+                                          class="v2-exp-check-ask"
+                                          disabled={diagOpening() || busy()}
+                                          onClick={() => void openDiagnosticExploreFromMcq()}
+                                        >
+                                          {diagOpening() ? "Opening…" : "Explore why"}
+                                        </button>
+                                      )
+                                    : undefined
+                              }
+                            />
+                          </div>
+                          <button
+                            ref={mcqNextBtnEl}
+                            type="button"
+                            class="v2-exp-next v2-mcq-next"
+                            onClick={advanceFromMcq}
+                          >
+                            <span class="v2-exp-next-meta">{nextRowInfo().meta}</span>
+                            <span class="v2-exp-next-prompt">{inline(nextRowInfo().preview)}</span>
+                          </button>
+                        </>
+                      );
+                    }}
+                  </Show>
+                </div>
               </div>
             );
 
             return (
-              <Show when={isPreliminaryGate()} fallback={renderMcqStage()}>
+              <Show when={isPreliminaryGate()} fallback={renderMcqStage(true)}>
                 <section class="v2-gate" aria-label="Quick check">
                   <p class="v2-gate-cue">
                     <span class="v2-gate-steps" aria-hidden="true">
@@ -4131,7 +4384,7 @@ export function DrillView() {
                           </div>
                         )}
                       </Show>
-                      {renderMcqStage()}
+                      {renderMcqStage(false)}
                     </div>
                   </div>
                 </section>

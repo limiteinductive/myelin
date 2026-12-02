@@ -1584,6 +1584,7 @@ export class FastJudge {
   private readonly fetchFn: typeof fetch;
   private readonly promptCache = new Map<string, PromptCacheEntry>();
   private readonly inflightPrompts = new Map<string, { promise: Promise<PromptCacheEntry>; background: boolean }>();
+  private readonly inflightMcqs = new Map<string, Promise<PromptCacheEntry | null>>();
   private readonly unitCacheVersion = new Map<string, number>();
   private activeForegroundCalls = 0;
   /** Global concurrency=1 background warming queue so overlapping warmPrompts/warmMcqs calls never pile up on ACP. */
@@ -1720,6 +1721,10 @@ export class FastJudge {
     for (const inflightKey of [...this.inflightPrompts.keys()]) {
       if (prefix && !inflightKey.startsWith(prefix)) continue;
       if (inflightKey.includes(unitSegment)) this.inflightPrompts.delete(inflightKey);
+    }
+    for (const inflightKey of [...this.inflightMcqs.keys()]) {
+      if (prefix && !inflightKey.startsWith(prefix)) continue;
+      if (inflightKey.includes(unitSegment)) this.inflightMcqs.delete(inflightKey);
     }
     if (userId && this.promptCacheStore?.supersedeUnit) {
       this.promptCacheStore.supersedeUnit(userId, unitId);
@@ -6168,12 +6173,12 @@ ${targetRule}
     }[],
   ): void {
     if (!this.enabled || items.length === 0) return;
-    for (const item of items.slice(0, 3)) {
+    for (const item of items.slice(0, 4)) {
       const key = this.mcqCacheKey(item.unit, item.restsOn, item.variant ?? 0, item.role, item.pairedProduction?.prompt);
       const inflightKey = this.scopedCacheKey(key, item.userId);
-      if (this.cacheLookup(key, item.userId) || this.inflightPrompts.has(inflightKey)) continue;
+      if (this.cacheLookup(key, item.userId) || this.inflightMcqs.has(inflightKey)) continue;
       this.enqueueBackgroundWarm(`mcq:${inflightKey}`, async () => {
-        if (this.cacheLookup(key, item.userId) || this.inflightPrompts.has(inflightKey)) return;
+        if (this.cacheLookup(key, item.userId) || this.inflightMcqs.has(inflightKey)) return;
         await this.generateMcqEntry(item.unit, item.restsOn, {
           userId: item.userId,
           variant: item.variant,
@@ -6184,6 +6189,74 @@ ${targetRule}
         });
       });
     }
+  }
+
+  /**
+   * Prefetches a paired production prompt AND its exact non-spoiling preliminary MCQ together
+   * so preliminary gates are already hot before issuance and never starved by cached production prompts.
+   */
+  warmPreliminaryPair(item: {
+    userId?: string;
+    unit: { id: string; text: string; kind: string; topic?: string | null };
+    restsOn: string[];
+    depth: Depth;
+    variant: number;
+    priorPrompts: string[];
+    delayedTransfer?: boolean;
+    learnerMemory?: string | null | undefined;
+    modality: RepModality;
+  }): void {
+    if (!this.enabled) return;
+    const prodKey = this.promptKey(item.unit, item.depth, item.restsOn, item.variant, item.modality, []);
+    const cachedProd = this.cacheLookup(prodKey, item.userId);
+    if (cachedProd) {
+      const mcqKey = this.mcqCacheKey(item.unit, item.restsOn, item.variant, "preliminary", cachedProd.prompt);
+      const mcqInflight = this.scopedCacheKey(mcqKey, item.userId);
+      if (this.cacheLookup(mcqKey, item.userId) || this.inflightMcqs.has(mcqInflight)) return;
+      this.warmMcqs([
+        {
+          userId: item.userId,
+          unit: item.unit,
+          restsOn: item.restsOn,
+          variant: item.variant,
+          priorPrompts: item.priorPrompts,
+          learnerMemory: item.learnerMemory,
+          role: "preliminary",
+          pairedProduction: {
+            prompt: cachedProd.prompt,
+            depth: item.depth,
+            ...(cachedProd.crux ? { expectedCrux: cachedProd.crux } : {}),
+          },
+        },
+      ]);
+      return;
+    }
+    const pairWarmKey = `prelim-pair:${this.scopedCacheKey(prodKey, item.userId)}`;
+    this.enqueueBackgroundWarm(pairWarmKey, async () => {
+      const prodEntry = await this.promptEntryFor(item.unit, item.restsOn, item.depth, {
+        userId: item.userId,
+        variant: item.variant,
+        priorPrompts: item.priorPrompts,
+        delayedTransfer: item.delayedTransfer,
+        learnerMemory: item.learnerMemory,
+        modality: item.modality,
+      });
+      if (!prodEntry?.prompt) return;
+      const mcqKey = this.mcqCacheKey(item.unit, item.restsOn, item.variant, "preliminary", prodEntry.prompt);
+      if (this.cacheLookup(mcqKey, item.userId)) return;
+      await this.generateMcqEntry(item.unit, item.restsOn, {
+        userId: item.userId,
+        variant: item.variant,
+        priorPrompts: item.priorPrompts,
+        learnerMemory: item.learnerMemory,
+        role: "preliminary",
+        pairedProduction: {
+          prompt: prodEntry.prompt,
+          depth: item.depth,
+          ...(prodEntry.crux ? { expectedCrux: prodEntry.crux } : {}),
+        },
+      });
+    });
   }
 
   /**
@@ -6205,6 +6278,31 @@ ${targetRule}
     const cached = this.cacheLookup(key, opts.userId);
     if (cached?.modality === "mcq" && cached.mcq) return cached;
     if (!this.enabled) return null;
+    const inflightKey = this.scopedCacheKey(key, opts.userId);
+    const existingInflight = this.inflightMcqs.get(inflightKey);
+    if (existingInflight) return existingInflight;
+
+    const runPromise = this.runGenerateMcqEntry(key, unit, restsOn, role, opts);
+    this.inflightMcqs.set(inflightKey, runPromise);
+    try {
+      return await runPromise;
+    } finally {
+      if (this.inflightMcqs.get(inflightKey) === runPromise) {
+        this.inflightMcqs.delete(inflightKey);
+      }
+    }
+  }
+
+  private async runGenerateMcqEntry(
+    key: string,
+    unit: { id: string; text: string; kind: string; topic?: string | null },
+    restsOn: string[],
+    role: "standalone" | "preliminary",
+    opts: PromptContextOptions & {
+      role?: "standalone" | "preliminary";
+      pairedProduction?: { prompt: string; depth: Depth; expectedCrux?: string | undefined };
+    },
+  ): Promise<PromptCacheEntry | null> {
 
     const genSys =
       role === "preliminary"

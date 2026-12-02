@@ -91,6 +91,8 @@ const ProbeRecord = z.object({
   mcq_item_id: z.string().optional(),
   mcq_outcome: McqOutcome.optional(),
   mcq_choice_id: z.string().optional(),
+  /** Optional synthesis companion-credit discriminator: keeps historical `in_context` direct probes untouched. */
+  companion_credit: z.literal(true).optional(),
 });
 
 /** A later correction ("that was lucky") is a new unit.probed event that names the probe it corrects. */

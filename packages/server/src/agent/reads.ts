@@ -5,7 +5,7 @@
 // 4. get_learning_snapshot
 import { resolveUnit, type Unit } from "@myelin/core";
 import { extractProseMirrorText, searchMemoryIndex } from "../learning/memory-index.js";
-import type { RwkvInstantEngine } from "../rwkv.js";
+import { computeCalibratedIntervals, isScoreDue, type RwkvInstantEngine } from "../rwkv.js";
 import type { EventStore } from "../store.js";
 import type {
   GetLearningSnapshotInput,
@@ -407,6 +407,7 @@ export function handleGetLearningSnapshot(
   const state = store.state;
   const now = Date.now();
   const rwkvScores = rwkv?.scoreUnits(state, now);
+  const calibrated = computeCalibratedIntervals(state, now, store.listUnitDueOverrides());
   const topicFilter = input.topic?.trim().toLowerCase() ?? "";
   const sinceMs = input.since_ms ?? 0;
   const activityLimit = Math.max(1, Math.min(10, input.activity_limit ?? 5));
@@ -424,11 +425,12 @@ export function handleGetLearningSnapshot(
   let newCount = 0;
   for (const u of filteredUnits) {
     const rs = rwkvScores?.get(u.id);
-    const reviews = rs?.reviews ?? u.evidence.filter((id) => state.evidence[id]?.source === "probe").length;
-    const pImm = rs?.p_imm ?? (u.memory ? store.scheduler.recall(u.memory, now) : 0);
-    const fsrsDue = typeof u.memory?.due === "number" ? u.memory.due : null;
-    const nextIn = rs ? rs.next_in_ms : fsrsDue !== null ? fsrsDue - now : null;
-    const isDue = reviews === 0 || (nextIn !== null ? nextIn <= 0 : pImm < 0.85);
+    const cal = calibrated.get(u.id);
+    const reviews = cal?.reviews ?? rs?.reviews ?? u.evidence.filter((id) => state.evidence[id]?.source === "probe").length;
+    const pImm = rs?.p_imm ?? cal?.fsrs_recall ?? (u.memory ? store.scheduler.recall(u.memory, now) : 0);
+    const fsrsDue = typeof u.memory?.due === "number" ? Math.max(0, u.memory.due - now) : null;
+    const nextIn = cal ? cal.next_in_ms : rs ? rs.next_in_ms : fsrsDue;
+    const isDue = isScoreDue({ reviews, next_in_ms: nextIn, p_imm: pImm });
     if (isDue) dueCount++;
     if (reviews === 0) newCount++;
     else if (reviews >= 2 && pImm >= 0.85) solidCount++;

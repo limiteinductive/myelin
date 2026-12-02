@@ -152,6 +152,8 @@ export interface StoredDrillExercise {
   expected_crux?: string | null;
   starter?: string | null;
   modality?: string | null;
+  /** Server-frozen synthesis companion unit IDs bound when this card was issued. */
+  bundled_unit_ids?: string[] | null;
   model?: string | null;
   policy_version?: string | null;
   /** Immutable ExerciseV2 contract bound when this card was served. */

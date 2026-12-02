@@ -660,10 +660,10 @@ export class RwkvInstantEngine {
     const noteKeyOf = (u: Unit | undefined, fallbackId: string) => (u?.rests_on.length ? `root:${u.rests_on[0]}` : `note:${fallbackId}`);
     const deckKeyOf = (u: Unit | undefined) => `deck:${u?.topic ?? "general"}`;
 
-    // All graded production probes in chronological order across the user's whole collection
-    // (recognition-only MCQ probes stay strictly out of the RWKV memory recurrence).
+    // All graded direct production probes in chronological order across the user's whole collection
+    // (recognition-only MCQ probes and synthesis companion credits stay strictly out of the RWKV recurrence).
     const probes = Object.values(state.evidence)
-      .filter((ev) => ev.source === "probe" && ev.modality !== "mcq" && ev.grade !== null)
+      .filter((ev) => ev.source === "probe" && ev.modality !== "mcq" && !ev.companion_credit && ev.grade !== null)
       .sort((a, b) => a.at - b.at || a.seq - b.seq);
 
     const firstReviewDay = probes.length > 0 ? Math.floor(probes[0]!.at / DAY_MS) : Math.floor(now / DAY_MS);
@@ -869,8 +869,8 @@ export function unitExposureStats(state: State, unitId: string, depth?: Depth, n
     if (!ev) continue;
     if (ev.at > (lastExposureAt ?? 0)) lastExposureAt = ev.at;
     if (depth && ev.depth === depth) depthExposures++;
-    // Recognition-only MCQ passes never increment production pass counters (nor satisfy delayed transfer).
-    if (ev.grade !== "again" && ev.modality !== "mcq") {
+    // Recognition-only MCQ passes and synthesis companion credits never increment direct production pass counters.
+    if (ev.grade !== "again" && ev.modality !== "mcq" && !ev.companion_credit) {
       passes++;
       if (depth && ev.depth === depth) depthPasses++;
     }
@@ -914,7 +914,7 @@ export function hasPendingMcqProductionCheck(u: Unit, state: State): boolean {
     if (!ev || ev.source !== "probe" || ev.grade === null) continue;
     if (ev.modality === "mcq") {
       if (ev.at >= lastMcqAt) lastMcqAt = ev.at;
-    } else if (ev.slot !== "in_context") {
+    } else if (!ev.companion_credit) {
       if (ev.at >= lastProdAt) lastProdAt = ev.at;
     }
   }
@@ -944,6 +944,23 @@ export interface McqDecisionOptions {
   standaloneUsed: number;
   preliminaryUsed: number;
   now?: number;
+}
+
+export function isScoreDue(
+  s: Pick<RwkvUnitScore, "reviews" | "next_in_ms" | "p_imm"> | null | undefined,
+): boolean {
+  if (!s) return true;
+  if (s.next_in_ms !== null && s.next_in_ms !== undefined) return s.next_in_ms <= 0;
+  return s.reviews === 0 || s.p_imm < 0.85;
+}
+
+export function isScoreDueWithin(
+  s: Pick<RwkvUnitScore, "reviews" | "next_in_ms" | "p_imm"> | null | undefined,
+  horizonMs: number,
+): boolean {
+  if (!s) return true;
+  if (s.next_in_ms !== null && s.next_in_ms !== undefined) return s.next_in_ms <= horizonMs;
+  return s.reviews === 0 || s.p_imm < 0.85;
 }
 
 /**
@@ -983,7 +1000,7 @@ export function decideMcqRole(
     .map((id) => state.evidence[id])
     .filter(
       (ev): ev is NonNullable<typeof ev> =>
-        Boolean(ev && ev.source === "probe" && ev.modality !== "mcq" && ev.grade !== null && ev.slot !== "imported" && ev.slot !== "in_context"),
+        Boolean(ev && ev.source === "probe" && ev.modality !== "mcq" && ev.grade !== null && !ev.companion_credit),
     )
     .sort((a, b) => a.at - b.at || a.seq - b.seq);
   const prodPasses = prodProbes.filter((ev) => ev.grade !== "again").length;
@@ -1107,7 +1124,17 @@ export function computeCalibratedIntervals(
     if (ancestors.size === 0) continue;
     for (const evId of child.evidence) {
       const ev = state.evidence[evId];
-      if (!ev || ev.source !== "probe" || ev.modality === "mcq" || ev.grade === null || ev.grade === "again" || ev.hints > 0) continue;
+      if (
+        !ev ||
+        ev.source !== "probe" ||
+        ev.modality === "mcq" ||
+        ev.companion_credit ||
+        ev.grade === null ||
+        ev.grade === "again" ||
+        ev.hints > 0
+      ) {
+        continue;
+      }
       for (const [ancId, hop] of ancestors) {
         const anc = state.units[ancId];
         if (!anc || ev.at < anc.found_at) continue;
@@ -1138,7 +1165,7 @@ export function computeCalibratedIntervals(
       ev.mcq_outcome !== "revealed";
 
     const fsrsProbes = allUnitProbes
-      .filter((ev) => ev.modality !== "mcq" || isFsrsStandaloneMcq(ev))
+      .filter((ev) => !ev.companion_credit && (ev.modality !== "mcq" || isFsrsStandaloneMcq(ev)))
       .map((ev) => ({
         at: ev.at,
         seq: ev.seq,
@@ -1147,6 +1174,10 @@ export function computeCalibratedIntervals(
         implicit: false,
         isStandaloneMcq: ev.modality === "mcq",
       }));
+
+    const contextualProbes = allUnitProbes.filter(
+      (ev) => ev.companion_credit === true && ev.modality !== "mcq" && ev.grade !== "again",
+    );
 
     const directProdProbes = fsrsProbes.filter((ev) => !ev.isStandaloneMcq);
     const hasDirectPass = directProdProbes.some((ev) => ev.grade !== "again");
@@ -1158,7 +1189,7 @@ export function computeCalibratedIntervals(
     const pendingMcq = latestNonFsrsMcq && latestNonFsrsMcq.at > lastFsrsAt ? latestNonFsrsMcq : null;
     const latestAnyMcq = allUnitProbes.filter((ev) => ev.modality === "mcq").at(-1) ?? null;
 
-    // FIRe-style guarded & discounted downward DAG credit:
+    // FIRe-style guarded & discounted downward DAG credit + contextual synthesis credit:
     // - Never credits an untested foundation (must have >=1 direct production pass first).
     // - Never clears an active lapse (`again`) or a pending post-MCQ production check.
     // - Discounted to `"hard"` (conservative stability step); depth-2 requires >=12h gap.
@@ -1166,6 +1197,16 @@ export function computeCalibratedIntervals(
       ? (downwardCredits.get(u.id) ?? []).sort((a, b) => a.at - b.at || a.seq - b.seq)
       : [];
     const merged: { at: number; seq: number; grade: Grade; hints: number; implicit: boolean; isStandaloneMcq: boolean }[] = [...fsrsProbes];
+    for (const ctxEv of contextualProbes) {
+      if (pendingMcq && ctxEv.at >= pendingMcq.at) continue;
+      const priorDirect = directProdProbes.filter((e) => e.at <= ctxEv.at);
+      if (priorDirect.length === 0 || !priorDirect.some((e) => e.grade !== "again")) continue;
+      if (priorDirect.at(-1)?.grade === "again") continue;
+      const nearExisting = merged.some((e) => Math.abs(e.at - ctxEv.at) < IMPLICIT_CREDIT_DEDUP_MS);
+      if (!nearExisting) {
+        merged.push({ at: ctxEv.at, seq: ctxEv.seq, grade: "hard", hints: ctxEv.hints, implicit: true, isStandaloneMcq: false });
+      }
+    }
     for (const imp of implicitRaw) {
       if (pendingMcq && imp.at >= pendingMcq.at) continue;
       // Require at least one prior direct pass before `imp.at`, and never clear an active direct lapse.
@@ -1393,7 +1434,10 @@ export function pickRepModality(
   const probes = state
     ? u.evidence
         .map((id) => state.evidence[id])
-        .filter((ev): ev is NonNullable<typeof ev> => Boolean(ev && ev.source === "probe" && ev.modality !== "mcq" && ev.grade !== null))
+        .filter(
+          (ev): ev is NonNullable<typeof ev> =>
+            Boolean(ev && ev.source === "probe" && ev.modality !== "mcq" && !ev.companion_credit && ev.grade !== null),
+        )
         .sort((a, b) => a.at - b.at || a.seq - b.seq)
     : [];
   const passes = probes.filter((ev) => ev.grade !== "again").length;
@@ -1430,7 +1474,11 @@ export function pickDrillDepth(u: Unit, state?: State): Depth {
     .map((id) => state.evidence[id])
     .filter(
       (ev): ev is NonNullable<typeof ev> =>
-        ev !== undefined && ev.source === "probe" && ev.modality !== "mcq" && ev.grade !== null,
+        ev !== undefined &&
+        ev.source === "probe" &&
+        ev.modality !== "mcq" &&
+        !ev.companion_credit &&
+        ev.grade !== null,
     )
     .sort((a, b) => a.at - b.at || a.seq - b.seq);
   const passingProbes = allProdProbes.filter((ev) => ev.grade !== "again" && (ev.hints ?? 0) < 2);

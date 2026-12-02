@@ -48,12 +48,16 @@ export type CriterionEvidenceRef =
 
 export type CriterionSupport = "none" | "nudge" | "step" | "solution";
 
+export type CriterionOrigin = "observed" | "equivalent_proof" | "legacy";
+
 export interface CriterionState {
   id: string;
   status: "open" | "met" | "contradicted";
   evidence: CriterionEvidenceRef[];
   support: CriterionSupport;
   probesWithoutProgress: number;
+  /** Provenance of a `met` judgment: only direct `"observed"` evidence can credit synthesis companions. */
+  origin?: CriterionOrigin | undefined;
 }
 
 export type AttemptPhase =
@@ -209,6 +213,39 @@ export function summarizeExerciseCrux(ex: ExerciseV2): string {
     .map((c) => c.accepts.trim())
     .filter(Boolean)
     .join(" AND ");
+}
+
+/**
+ * Returns companion unit IDs (`uid !== primaryUnitId`) whose mapped criteria on `ex`
+ * were independently demonstrated (`status === "met"`, non-empty evidence, and no
+ * `"step"`/`"solution"` assistance). Never credits a companion without explicit criteria.
+ */
+export function demonstratedCompanionUnitIds(
+  ex: ExerciseV2,
+  primaryUnitId: string,
+  state: AttemptState | null | undefined,
+): string[] {
+  if (!state) return [];
+  const stateByCrit = new Map(state.criteria.map((c) => [c.id, c]));
+  const companionIds = ex.unitIds.filter((id) => id && id !== primaryUnitId);
+  const credited: string[] = [];
+  for (const cid of companionIds) {
+    const mapped = ex.required.filter((c) => c.unitId === cid);
+    if (mapped.length === 0) continue;
+    const allDemonstrated = mapped.every((c) => {
+      const st = stateByCrit.get(c.id);
+      return Boolean(
+        st &&
+          st.status === "met" &&
+          st.origin === "observed" &&
+          st.evidence.length > 0 &&
+          st.support !== "step" &&
+          st.support !== "solution",
+      );
+    });
+    if (allDemonstrated) credited.push(cid);
+  }
+  return credited;
 }
 
 const VALID_MODALITIES = new Set<string>(["direct", "fix_bug", "faded_skeleton", "contrast", "synthesis", "mcq"]);
@@ -460,6 +497,15 @@ export function validateExerciseV2(
 
   if (required.length === 0) return null;
 
+  // For synthesis exercises with bundled companion units, every target (primary + each companion)
+  // must own at least one explicit checkable criterion so companion credit is never unverified.
+  if (opts.bundledUnitIds && opts.bundledUnitIds.length > 0) {
+    const coveredUnits = new Set(required.map((c) => c.unitId));
+    for (const uid of validUnitIds) {
+      if (!coveredUnits.has(uid)) return null;
+    }
+  }
+
   if (maxCriteria === 1) {
     if (requests.some((r) => hasCompoundQuestionDemand(r.text))) return null;
     if (required.some((c) => /\sAND\s/.test(c.accepts))) return null;
@@ -656,6 +702,7 @@ export function normalizeAttemptState(
       evidence: Array.isArray(prev.evidence) ? [...prev.evidence] : [],
       support: prev.support ?? "none",
       probesWithoutProgress: Math.max(0, prev.probesWithoutProgress ?? 0),
+      ...(prev.origin ? { origin: prev.origin } : {}),
     };
   });
   return {
@@ -901,17 +948,25 @@ export function decideAttemptTurn(input: DecideTurnInput): ServerTurnDecision {
       if (obs.judgment === "met") {
         if (state.status !== "met") newlyMetIds.add(state.id);
         state.status = "met";
-        if (ref) state.evidence.push(ref);
+        // Only mark `"observed"` when this affirmative judgment supplied a verified evidence ref
+        // (prevents a dropped/nonverbatim quote from upgrading a previously propagated primary quote).
+        if (ref) {
+          state.origin = "observed";
+          state.evidence.push(ref);
+        }
 
-        // Equivalent proof (e.g., valid counterexample L = sum x_hat_j = 0) settles all sibling
+        // Equivalent proof (e.g., valid counterexample L = sum x_hat_j = 0) settles sibling
         // criteria tied to the same public request without forcing unasked rubric steps.
+        // Propagated criteria carry `origin: "equivalent_proof"` so cross-unit synthesis
+        // companions never earn credit without an affirmative companion-specific observation.
         if (obs.equivalent_proof) {
           for (const siblingDef of input.exercise.required) {
-            if (siblingDef.requestId !== def.requestId) continue;
+            if (siblingDef.requestId !== def.requestId || siblingDef.id === def.id) continue;
             const sib = critStateById.get(siblingDef.id);
             if (sib && sib.status !== "met") {
               newlyMetIds.add(sib.id);
               sib.status = "met";
+              sib.origin = "equivalent_proof";
               if (ref) sib.evidence.push(ref);
             }
           }
@@ -926,11 +981,12 @@ export function decideAttemptTurn(input: DecideTurnInput): ServerTurnDecision {
       // "open" leaves existing status intact (never demotes an already-met criterion).
     }
   } else if (input.legacyDemonstrated) {
-    // Legacy compatibility: mark all remaining criteria as met.
+    // Legacy compatibility: mark all remaining criteria as met with `origin: "legacy"` (never earns companion credit).
     for (const c of nextCriteria) {
       if (c.status !== "met") {
         newlyMetIds.add(c.id);
         c.status = "met";
+        c.origin = "legacy";
         if (input.learnerText.trim()) {
           c.evidence.push({ turnId: input.turnId, quote: input.learnerText.trim().slice(0, 180) });
         }

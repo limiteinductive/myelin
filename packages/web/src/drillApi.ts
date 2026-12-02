@@ -11,11 +11,27 @@ export interface QueueUnit {
   prompt?: string | null;
   kind: string;
   topic: string | null;
+  rests_on?: string[];
   depth: Depth;
   p_imm: number;
   reviews: number;
   next_in_ms: number | null;
   due: boolean;
+}
+
+export interface PlannedSittingSlot {
+  unit_id: string;
+  bucket: "urgency" | "coverage" | "fresh" | "backfill" | "locked";
+  cluster: string;
+  planned_role: "standalone" | "preliminary" | "none";
+  depth: Depth;
+  modality: RepModality;
+}
+
+export interface BundledUnitSummary {
+  unit_id: string;
+  text: string;
+  kind: string;
 }
 
 export interface McqChoice {
@@ -128,6 +144,8 @@ interface ActiveAttempt {
   prompt_requests?: string[] | null;
   modality?: RepModality;
   starter?: string | null;
+  bundled_unit_ids?: string[];
+  bundled_units?: BundledUnitSummary[];
   mcq?: { role?: McqRole; choices: McqChoice[] };
   gate_summary?: GateSummary | null;
   turns: StoredTurnDto[];
@@ -159,6 +177,7 @@ export interface DrillQueueResponse {
   total_units: number;
   total_due?: number;
   earliest_next_in_ms?: number | null;
+  planned_sitting?: PlannedSittingSlot[];
   active_ids?: string[];
   active_attempts?: ActiveAttempt[];
   recent_attempts?: RecentAttempt[];
@@ -236,6 +255,7 @@ export interface DrillRep {
   gate_summary?: GateSummary | null;
   starter?: string | null;
   bundled_unit_ids?: string[];
+  bundled_units?: BundledUnitSummary[];
   rests_on: string[];
   p_imm: number;
   reviews: number;
@@ -639,13 +659,16 @@ export function fetchProgress(
 export function fetchDrillQueue(
   signal?: AbortSignal,
   includeIds?: readonly string[],
+  opts?: { recentIds?: readonly string[]; compact?: boolean },
 ): Promise<DrillQueueResponse> {
+  const qs = new URLSearchParams();
   const clean = includeIds?.filter(Boolean).slice(0, 32) ?? [];
-  const url =
-    clean.length > 0
-      ? `/api/drill/queue?include=${encodeURIComponent(clean.join(","))}`
-      : "/api/drill/queue";
-  return req<DrillQueueResponse>(url, signal ? { signal } : undefined);
+  if (clean.length > 0) qs.set("include", clean.join(","));
+  const recentClean = opts?.recentIds?.filter(Boolean).slice(0, 32) ?? [];
+  if (recentClean.length > 0) qs.set("recent_ids", recentClean.join(","));
+  if (opts?.compact) qs.set("compact", "1");
+  const q = qs.toString();
+  return req<DrillQueueResponse>(`/api/drill/queue${q ? `?${q}` : ""}`, signal ? { signal } : undefined);
 }
 
 export function tidyDraft(text: string, signal?: AbortSignal): Promise<{ text: string; changed: boolean }> {
@@ -799,6 +822,8 @@ export function fetchNextDrill(
     manual?: boolean;
     retry?: boolean;
     nextIds?: readonly string[];
+    plannedRole?: "standalone" | "preliminary" | "none" | null;
+    allowSynthesis?: boolean;
   } = {},
   signal?: AbortSignal,
 ): Promise<NextDrillResponse> {
@@ -810,6 +835,8 @@ export function fetchNextDrill(
   if (opts.compact) qs.set("compact", "1");
   if (opts.manual) qs.set("manual", "1");
   if (opts.retry) qs.set("retry", "1");
+  if (opts.plannedRole) qs.set("planned_role", opts.plannedRole);
+  if (opts.allowSynthesis) qs.set("allow_synthesis", "1");
   const nextClean = opts.nextIds?.filter(Boolean).slice(0, 6) ?? [];
   if (nextClean.length > 0) qs.set("next_ids", nextClean.join(","));
   const q = qs.toString();

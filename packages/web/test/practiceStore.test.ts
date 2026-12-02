@@ -868,4 +868,198 @@ describe("PracticeStore (Solid 2.0)", () => {
       dispose();
     }
   });
+
+  it("adopts server planned_sitting with warm-up deck roles and pulls a pending prerequisite forward in sittingOrder on miss without shifting sittingIds", async () => {
+    const items = [
+      { unit_id: "u_w1", text: "Warm-up 1", prompt: "W1?", kind: "concept", topic: "T1", rests_on: [], depth: "recall" as const, p_imm: 0.4, reviews: 1, next_in_ms: 0, due: true },
+      { unit_id: "u_w2", text: "Warm-up 2", prompt: "W2?", kind: "distinction", topic: "T2", rests_on: [], depth: "recall" as const, p_imm: 0.45, reviews: 1, next_in_ms: 0, due: true },
+      { unit_id: "u_main", text: "Main compound", prompt: "Main?", kind: "move", topic: "T1", rests_on: ["u_prereq"], depth: "rebuild" as const, p_imm: 0.3, reviews: 2, next_in_ms: 0, due: true },
+      { unit_id: "u_mid", text: "Other topic", prompt: "Mid?", kind: "move", topic: "T2", rests_on: [], depth: "explain" as const, p_imm: 0.5, reviews: 2, next_in_ms: 0, due: true },
+      { unit_id: "u_prereq", text: "Foundation prereq", prompt: "Prereq?", kind: "concept", topic: "T1", rests_on: [], depth: "recall" as const, p_imm: 0.55, reviews: 1, next_in_ms: 0, due: true },
+    ];
+    const planned_sitting = [
+      { unit_id: "u_w1", bucket: "urgency", cluster: "t1", planned_role: "standalone", depth: "recall", modality: "direct" },
+      { unit_id: "u_w2", bucket: "urgency", cluster: "t2", planned_role: "standalone", depth: "recall", modality: "contrast" },
+      { unit_id: "u_main", bucket: "urgency", cluster: "t1", planned_role: "none", depth: "rebuild", modality: "direct" },
+      { unit_id: "u_mid", bucket: "coverage", cluster: "t2", planned_role: "none", depth: "explain", modality: "direct" },
+      { unit_id: "u_prereq", bucket: "coverage", cluster: "t1", planned_role: "none", depth: "recall", modality: "direct" },
+    ];
+
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.startsWith("/api/frontiers") || url.startsWith("/api/explorations")) {
+        return new Response(JSON.stringify({ frontiers: [], explorations: [] }), { status: 200, headers: { "content-type": "application/json" } });
+      }
+      return new Response(
+        JSON.stringify({ scheduler: "rwkv+fsrs85", total_units: items.length, total_due: items.length, planned_sitting, items }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }) as typeof fetch;
+
+    let store!: PracticeStore;
+    const dispose = createRoot((d) => {
+      store = createPracticeStore("user_planned_sitting", { autoLoad: false });
+      return d;
+    });
+
+    try {
+      await store.refreshQueue({ selectInitial: true });
+      flush();
+
+      // Warm-up deck picks up the opening 2 consecutive standalone MCQs; synthesis is excluded from warm-up slots.
+      expect(store.state.sittingIds).toEqual(["u_w1", "u_w2", "u_main", "u_mid", "u_prereq"]);
+      expect(store.warmupDeckUnitIds()).toEqual(["u_w1", "u_w2"]);
+      expect(store.plannedRoleForUnit("u_w1")).toBe("standalone");
+      expect(store.allowSynthesisForUnit("u_w1")).toBe(false);
+      expect(store.allowSynthesisForUnit("u_main")).toBe(true);
+
+      // Finish the 2 warm-ups cleanly
+      store.markUnitCompleted("u_w1");
+      store.markUnitCompleted("u_w2");
+      flush();
+
+      // Miss u_main -> u_prereq (its pending rests_on prerequisite) is pulled ahead of u_mid in sittingOrder,
+      // while sittingIds (hairline ticks & fixed membership) stays untouched!
+      store.updateUnitSession("u_main", (s) => {
+        s.passedVerdict = {
+          ok: true,
+          grade: "again",
+          message: "Revisit the prerequisite first.",
+          tier: "system2",
+          probe_id: "p_main",
+          latency_ms: 8000,
+          prev_latency_ms: null,
+          next_in_ms: 1_200_000,
+          scheduler: "rwkv+fsrs85",
+        };
+      });
+      store.markUnitCompleted("u_main");
+      flush();
+
+      expect(store.state.sittingIds).toEqual(["u_w1", "u_w2", "u_main", "u_mid", "u_prereq"]);
+      store.advanceFromUnit("u_main");
+      flush();
+      expect(store.state.stage).toEqual({ kind: "unit", unitId: "u_prereq" });
+    } finally {
+      dispose();
+    }
+  });
+
+  it("clears a missed warm-up's old verdict when entering its cold tail retry after two intervening direct completions, and backfills partially stale next sitting plans", async () => {
+    const items = [
+      { unit_id: "u_w1", text: "Warm-up 1", prompt: "W1?", kind: "concept", topic: "T1", rests_on: [], depth: "recall" as const, p_imm: 0.4, reviews: 1, next_in_ms: 0, due: true },
+      { unit_id: "u_w2", text: "Warm-up 2", prompt: "W2?", kind: "distinction", topic: "T2", rests_on: [], depth: "recall" as const, p_imm: 0.45, reviews: 1, next_in_ms: 0, due: true },
+      { unit_id: "u_p1", text: "Prod 1", prompt: "P1?", kind: "move", topic: "T1", rests_on: [], depth: "rebuild" as const, p_imm: 0.3, reviews: 2, next_in_ms: 0, due: true },
+      { unit_id: "u_p2", text: "Prod 2", prompt: "P2?", kind: "move", topic: "T2", rests_on: [], depth: "explain" as const, p_imm: 0.5, reviews: 2, next_in_ms: 0, due: true },
+      { unit_id: "u_b1", text: "Backlog 1", prompt: "B1?", kind: "move", topic: "T3", rests_on: [], depth: "recall" as const, p_imm: 0.6, reviews: 1, next_in_ms: 0, due: true },
+      { unit_id: "u_b2", text: "Backlog 2", prompt: "B2?", kind: "move", topic: "T4", rests_on: [], depth: "recall" as const, p_imm: 0.62, reviews: 1, next_in_ms: 0, due: true },
+    ];
+    const planned_sitting = [
+      { unit_id: "u_w1", bucket: "urgency", cluster: "t1", planned_role: "standalone", depth: "recall", modality: "direct" },
+      { unit_id: "u_w2", bucket: "urgency", cluster: "t2", planned_role: "standalone", depth: "recall", modality: "contrast" },
+      { unit_id: "u_p1", bucket: "urgency", cluster: "t1", planned_role: "none", depth: "rebuild", modality: "direct" },
+      { unit_id: "u_p2", bucket: "coverage", cluster: "t2", planned_role: "none", depth: "explain", modality: "direct" },
+    ];
+
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.startsWith("/api/frontiers") || url.startsWith("/api/explorations")) {
+        return new Response(JSON.stringify({ frontiers: [], explorations: [] }), { status: 200, headers: { "content-type": "application/json" } });
+      }
+      return new Response(
+        JSON.stringify({ scheduler: "rwkv+fsrs85", total_units: items.length, total_due: items.length, planned_sitting, items }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }) as typeof fetch;
+
+    let store!: PracticeStore;
+    const dispose = createRoot((d) => {
+      store = createPracticeStore("user_warmup_retry", { autoLoad: false });
+      return d;
+    });
+
+    try {
+      await store.refreshQueue({ selectInitial: true });
+      flush();
+
+      // Miss warm-up 1 (MCQ) -> queued for tail retry after 2 intervening direct completions
+      store.updateUnitSession("u_w1", (s) => {
+        s.attemptId = "att_mcq_1";
+        s.rep = {
+          unit_id: "u_w1",
+          text: "Warm-up 1",
+          kind: "concept",
+          topic: "T1",
+          depth: "recall",
+          prompt: "W1?",
+          modality: "mcq",
+          attempt_id: "att_mcq_1",
+          rests_on: [],
+          p_imm: 0.4,
+          reviews: 1,
+          prev_latency_ms: null,
+          first_latency_ms: null,
+        };
+        s.passedVerdict = {
+          ok: true,
+          grade: "again",
+          message: "Not quite.",
+          tier: "system1",
+          probe_id: "p_w1",
+          latency_ms: 4000,
+          prev_latency_ms: null,
+          next_in_ms: 1_200_000,
+          scheduler: "rwkv+fsrs85",
+          mcq_result: {
+            role: "standalone",
+            outcome: "wrong",
+            selected_choice_id: "c2",
+            correct_id: "c1",
+            explanation: "Because...",
+            why_wrong_selected: "Wrong...",
+          },
+        };
+      });
+      store.markUnitCompleted("u_w1");
+      flush();
+
+      // Advance via warm-up deck tab (`selectUnit("u_w2")`), bypassing advanceFromUnit's exit cleanup on u_w1
+      store.selectUnit("u_w2");
+      flush();
+      expect(store.state.sessions["u_w1"]?.passedVerdict?.ok).toBe(true); // still viewable if reopening tab 1 during warm-up
+
+      // Complete warm-up 2 + 2 direct production cards (u_p1, u_p2)
+      store.markUnitCompleted("u_w2");
+      store.advanceFromUnit("u_w2");
+      flush();
+      expect(store.state.stage).toEqual({ kind: "unit", unitId: "u_p1" });
+
+      store.markUnitCompleted("u_p1");
+      store.advanceFromUnit("u_p1");
+      flush();
+      expect(store.state.stage).toEqual({ kind: "unit", unitId: "u_p2" });
+
+      store.markUnitCompleted("u_p2");
+      store.advanceFromUnit("u_p2");
+      flush();
+
+      // Reaches u_w1's cold tail retry with its old settled MCQ session CLEARED so loadUnit issues a fresh production rep!
+      expect(store.state.stage).toEqual({ kind: "unit", unitId: "u_w1" });
+      expect(store.isRetryUnit("u_w1")).toBe(true);
+      expect(store.state.sessions["u_w1"]).toBeUndefined();
+
+      // Complete retry & verify startNextSitting backfills beyond a 1-item surviving cached plan
+      store.markUnitCompleted("u_w1");
+      store.advanceFromUnit("u_w1");
+      flush();
+      expect(store.state.stage).toEqual({ kind: "sitting-done" });
+
+      // Mark only u_b1 in cached serverPlannedSitting while both u_b1 and u_b2 are due
+      store.startNextSitting(4);
+      flush();
+      expect(store.state.sittingIds).toEqual(["u_b1", "u_b2"]);
+    } finally {
+      dispose();
+    }
+  });
 });
