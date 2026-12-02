@@ -845,28 +845,31 @@ body,
   overflow-y: auto;
   transition: padding-right 240ms cubic-bezier(0.22, 1, 0.36, 1);
 }
-/* Reserve the right rail's width so the main drill column stays centered between both side panels. */
+/* Reserve the right rail's width so the main drill column stays centered between both side panels.
+   The top bar gives up the same strip: on a wide canvas the rail is always open and starts on the
+   bar's own line, so anything the bar shows on the right (a timed run's clock) ends beside it. */
 .v2-main.has-rail:not(.rail-overlay) .v2-body {
   padding-right: 304px;
 }
+.v2-main.has-rail:not(.rail-overlay) .v2-topbar {
+  padding-right: calc(304px + env(safe-area-inset-right, 0px));
+}
 
 /* ---------- Right-Hand Progress Rail ----------
-   One instrument, the Memory Horizon (see the .rp-* block). On a wide canvas it has no box at
-   all: no border, fill or shadow, just type and one thin line sitting on the page, so the air
-   around it is the page's own. Its right text edge is --v2-rail-pad from the window edge, which
-   lands within a couple of pixels of the top-right toggle glyph. Only the narrow-screen overlay,
-   which floats over the thread, is a surfaced card.
-   Type tiers: figures (body, medium, ink-1) > stance (label, medium, ink-1) > captions and keys
-   (meta, regular, ink-2 / ink-3). --v2-rail-pad is the single text axis; .v2-body reserves the
-   rail's width. */
+   One instrument, the Memory Horizon (see the .rp-* block). On a wide canvas it is always open
+   and has no box at all: no border, fill, shadow or toggle, just type and one thin line on the
+   page. It starts at the very top of the canvas so its first row shares the top bar's line, and
+   its figures end --v2-rail-pad from the window edge. Only the narrow-screen overlay, opened
+   from the readout pill and floating over the thread, is a surfaced card.
+   --v2-rail-pad is the mark axis; .v2-body and .v2-topbar reserve the rail's width. */
 .v2-rail {
   --v2-rail-w: 304px;
   --v2-rail-pad: 24px;
   position: absolute;
-  top: calc(64px + env(safe-area-inset-top, 0px));
+  top: env(safe-area-inset-top, 0px);
   right: env(safe-area-inset-right, 0px);
   width: var(--v2-rail-w);
-  max-height: calc(100% - 76px - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px));
+  max-height: calc(100% - 12px - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px));
   box-sizing: border-box;
   overflow-y: auto;
   overscroll-behavior: contain;
@@ -1545,6 +1548,11 @@ body,
   display: flex;
   flex-direction: column;
   gap: 6px;
+}
+.v2-msg-hr {
+  border: 0;
+  border-top: 1px solid var(--v2-hairline-soft);
+  margin: 6px 0;
 }
 
 /* ---------- Drill View (Micro-Production Flow) ---------- */
@@ -4231,92 +4239,40 @@ body,
 }
 
 /* ---------- Right Rail: The Memory Horizon ----------
-   A lone instrument, so it is set with a lot of air and very little ink.
-   Spacing is a strict 4px scale (4 / 8 / 12 / 16 / 24) and nothing else.
-   - One text axis: every glyph starts and ends on --v2-rail-pad.
-   - Vertical cadence, measured ink to ink: 24 between every band (stance, line, figures,
-     caption, footer), except 16 from the line to the figures it measures, and 4 from a key to
-     its figure. The footer hairline sits 24 from the text on either side of it.
-   - The one interactive row is an inset hover surface: it bleeds --rp-inset past the text axis
-     on both sides and pads its content back by the same amount, so the fill is a whole rounded
-     rectangle and its text never leaves the axis. The hairline above it is structure and
-     belongs to .rp-foot, never to the button. */
+   One story, read top to bottom: what to do now, where every unit sits in time, the way into
+   the Overview. It is set in ONE row grammar so nothing in it has to be decoded twice:
+
+     [mark]  label ...................................... figure
+
+   - Two axes on the left, one on the right. Marks (posture dot, bucket keys, verdict check,
+     link chevron) hang in an 8px gutter on --v2-rail-pad; every label starts --rp-indent in;
+     every figure and the one button end on the right pad. Each row is justified to both
+     edges, so the panel has no ragged, left-heavy lines.
+   - One focal point: the posture (body, medium). Figures and the link are label size; the
+     caption is the single meta voice.
+   - Spacing is a strict 4px scale. Ink to ink: 4 from the posture to its caption, 20 on to the
+     line, 12 from the line to its ledger, 24px rows, and 16 either side of the sum rule.
+   - Colour: the line runs from ink (due now) to faint (this week) and ends in green (not due
+     for a week or more). The only other tint is the posture dot.
+   - The one clickable row is an inset hover surface: it bleeds --rp-inset past both axes and
+     pads its content back by the same amount. The rule above it belongs to .rp-foot. */
 .rp-rail {
   --rp-ease: cubic-bezier(0.22, 1, 0.36, 1);
   --rp-inset: 12px;
   --rp-surface-radius: 8px;
+  --rp-mark: 8px;
+  --rp-indent: 16px;
 }
 
-/* One meta voice for every caption, key and footnote in the rail. */
-.rp-empty-note,
-.rp-hz-meta,
-.rp-hz-k,
-.rp-hz-cap,
-.rp-hz-foot-k,
-.rp-hz-foot-v {
-  font: var(--v2-type-meta);
-  font-weight: 400;
-  letter-spacing: var(--v2-track-meta);
-  font-variant-numeric: tabular-nums;
-  color: var(--v2-ink-3);
-}
-
-/* Quiet text button: a 24px hit box whose label sits 8px in. Ending a row, it is pulled out by
-   that 8px so the label, not the hit box, lands on the text axis. */
-.rp-quiet-btn {
-  appearance: none;
-  border: 0;
-  background: transparent;
-  height: 24px;
-  padding: 0 8px;
-  border-radius: var(--rp-surface-radius);
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  font: var(--v2-type-meta);
-  font-weight: 400;
-  letter-spacing: var(--v2-track-meta);
-  color: var(--v2-ink-3);
-  white-space: nowrap;
-  cursor: pointer;
-  transition: background-color 120ms ease, color 120ms ease, opacity 120ms ease;
-}
-.rp-quiet-btn:hover:not(:disabled) {
-  background: var(--v2-quiet-fill);
-  color: var(--v2-ink-1);
-}
-.rp-quiet-btn:disabled {
-  opacity: 0.6;
-  cursor: default;
-}
-.rp-quiet-btn:focus,
-.rp-hz-foot:focus {
-  outline: none;
-}
-.rp-quiet-btn:focus-visible,
-.rp-hz-foot:focus-visible {
-  outline: 1px solid var(--v2-border-strong);
-  outline-offset: -1px;
-}
-.rp-chev {
-  flex: none;
-  color: var(--v2-ink-3);
-  transition: transform 180ms var(--rp-ease), color 120ms ease;
-}
-.rp-empty-note {
-  margin-top: 8px;
-  line-height: 20px;
-  text-wrap: pretty;
-}
-
-/* Footer: the instrument's only rule, an inset hairline on the text axis. */
-.rp-foot {
-  margin-top: 24px;
-  border-top: 1px solid var(--v2-hairline-soft);
-}
-
+/* With no toggle to clear, the head row (28px) sits on the top bar's own line: 12px of padding
+   plus the rail's 1px edge centres it on the same axis as the bar's 28px icons. The floating
+   narrow-screen card keeps its even inner margin instead. */
 .rp-horizon {
+  padding-top: 12px;
   transition: opacity 240ms var(--rp-ease);
+}
+.v2-rail.is-overlay .rp-horizon {
+  padding-top: 20px;
 }
 .rp-horizon.is-dimmed {
   opacity: 0.62;
@@ -4325,24 +4281,46 @@ body,
 .rp-horizon.is-dimmed:focus-within {
   opacity: 1;
 }
+
+/* The single meta voice: caption and head aside. */
+.rp-hz-cap,
+.rp-hz-aside {
+  font: var(--v2-type-meta);
+  font-weight: 400;
+  letter-spacing: var(--v2-track-meta);
+  font-variant-numeric: tabular-nums;
+  color: var(--v2-ink-3);
+}
+
+/* 1. Now: the posture is the panel's headline; its action ends the row on the right axis. */
 .rp-hz-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  min-height: 24px;
+  min-height: 28px;
 }
 .rp-hz-stance {
   display: inline-flex;
   align-items: center;
-  gap: 8px;
-  font: var(--v2-type-label);
+  gap: calc(var(--rp-indent) - var(--rp-mark));
+  min-width: 0;
+  font: var(--v2-type-body);
   font-weight: 500;
+  line-height: 24px;
+  letter-spacing: -0.01em;
   color: var(--v2-ink-1);
+  white-space: nowrap;
+}
+.rp-hz-stance.is-loading {
+  font-weight: 400;
+  color: var(--v2-ink-3);
 }
 .rp-hz-dot {
+  box-sizing: content-box;
   width: 6px;
   height: 6px;
+  margin: 0 1px;
   border-radius: 50%;
   flex: none;
   background: var(--v2-ink-3);
@@ -4356,40 +4334,91 @@ body,
 .rp-hz-stance.is-explore .rp-hz-dot {
   background: var(--v2-success);
 }
-.rp-hz-meta {
+.rp-hz-aside {
   color: var(--v2-ink-2);
   white-space: nowrap;
 }
-.rp-hz-meta.is-quiet {
-  color: var(--v2-ink-3);
-}
+/* The rail's one button: a 28px outlined pill whose right edge is the figure axis. */
 .rp-hz-act {
-  margin-right: -8px;
-  color: var(--v2-ink-2);
+  appearance: none;
+  box-sizing: border-box;
+  flex: none;
+  height: 28px;
+  padding: 0 12px;
+  border: 1px solid var(--v2-border-strong);
+  border-radius: var(--rp-surface-radius);
+  background: transparent;
+  font: var(--v2-type-label);
+  color: var(--v2-ink-1);
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color 120ms ease, border-color 120ms ease;
+}
+.rp-hz-act:hover {
+  background: var(--v2-quiet-fill);
+}
+.rp-hz-act:focus,
+.rp-hz-foot:focus {
+  outline: none;
+}
+.rp-hz-act:focus-visible,
+.rp-hz-foot:focus-visible {
+  outline: 1px solid var(--v2-border-strong);
+  outline-offset: 1px;
 }
 
-/* The horizon line: 4px, no track behind it, so the 2px gaps between buckets are clean page.
-   Only its two ends carry colour (amber for shaky work due now, green for what is holding);
-   everything between is one neutral that thins out the further away the work is. */
+/* Caption: always two 20px lines tall (the read, then its detail), whether or not the second
+   line has anything to say, so a verdict swapping in moves nothing below it. The verdict check
+   hangs in the mark gutter, so the text does not move sideways either. */
+.rp-hz-cap {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  min-height: 40px;
+  margin-top: 4px;
+  padding-left: var(--rp-indent);
+  line-height: 20px;
+}
+.rp-hz-cap-lead {
+  min-height: 20px;
+  color: var(--v2-ink-2);
+  text-wrap: pretty;
+}
+.rp-hz-cap.is-verdict-pass .rp-hz-cap-lead {
+  color: color-mix(in srgb, var(--v2-success) 80%, var(--v2-ink-1));
+}
+.rp-hz-cap.is-verdict-again .rp-hz-cap-lead {
+  color: var(--v2-warn-ink);
+}
+.rp-hz-check {
+  position: absolute;
+  left: -1px;
+  top: 5px;
+  color: var(--v2-success);
+}
+
+/* 2. Time: one 4px line with no track behind it, then the same four buckets as a ledger. Each
+   row's key is a short piece of its stretch of the line. */
+.rp-hz-sched {
+  margin-top: 20px;
+}
 .rp-hz-strip {
   display: flex;
   align-items: stretch;
   gap: 2px;
   height: 4px;
-  margin-top: 20px;
 }
 .rp-hz-seg {
   position: relative;
-  display: flex;
   min-width: 4px;
   height: 100%;
-  transition: flex-grow 260ms var(--rp-ease);
+  transition: flex-grow 260ms var(--rp-ease), opacity 160ms ease;
 }
-/* A 4px line is too thin to hover, so each bucket's tip target reaches 8px above and below it. */
+/* A 4px line is too thin to hover, so each bucket's tip target reaches 6px above and below it. */
 .rp-hz-seg::after {
   content: "";
   position: absolute;
-  inset: -8px 0;
+  inset: -6px 0;
 }
 .rp-hz-seg:first-child {
   border-top-left-radius: 2px;
@@ -4399,118 +4428,89 @@ body,
   border-top-right-radius: 2px;
   border-bottom-right-radius: 2px;
 }
-.rp-hz-seg.is-now > i {
-  display: block;
-  height: 100%;
-  min-width: 2px;
+.rp-hz-seg.is-now,
+.rp-hz-row.is-now .rp-hz-key {
+  background: color-mix(in srgb, var(--v2-fg) 68%, transparent);
 }
-.rp-hz-seg.is-now > i:first-child {
-  border-top-left-radius: inherit;
-  border-bottom-left-radius: inherit;
+.rp-hz-seg.is-today,
+.rp-hz-row.is-today .rp-hz-key {
+  background: color-mix(in srgb, var(--v2-fg) 38%, transparent);
 }
-.rp-hz-seg.is-now > i:last-child {
-  border-top-right-radius: inherit;
-  border-bottom-right-radius: inherit;
+.rp-hz-seg.is-week,
+.rp-hz-row.is-week .rp-hz-key {
+  background: color-mix(in srgb, var(--v2-fg) 18%, transparent);
 }
-.rp-hz-seg.is-now > i.is-shaky {
-  background: color-mix(in srgb, var(--v2-warn) 88%, transparent);
-}
-.rp-hz-seg.is-now > i.is-review {
-  background: color-mix(in srgb, var(--v2-fg) 46%, transparent);
-}
-.rp-hz-seg.is-now > i.is-new {
-  background: color-mix(in srgb, var(--v2-fg) 30%, transparent);
-}
-.rp-hz-seg.is-today {
-  background: color-mix(in srgb, var(--v2-fg) 22%, transparent);
-}
-.rp-hz-seg.is-week {
-  background: color-mix(in srgb, var(--v2-fg) 14%, transparent);
-}
-.rp-hz-seg.is-long {
+.rp-hz-seg.is-long,
+.rp-hz-row.is-long .rp-hz-key {
   background: color-mix(in srgb, var(--v2-success) 64%, transparent);
 }
 
-/* Four equal columns; the first key and figure start on the text axis. The figures are the
-   instrument's reading, so they alone step up to body size. */
-.rp-hz-buckets {
-  display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  column-gap: 8px;
-  margin-top: 16px;
+.rp-hz-ledger {
+  margin: 12px 0 0;
+  padding: 0;
 }
-.rp-hz-col {
+.rp-hz-row {
   display: flex;
-  flex-direction: column;
-  gap: 4px;
-  min-width: 0;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-height: 24px;
+  font: var(--v2-type-label);
+  transition: opacity 160ms ease;
 }
-.rp-hz-v {
-  font: var(--v2-type-body);
-  font-weight: 500;
-  line-height: 24px;
-  letter-spacing: -0.01em;
+.rp-hz-row dt {
+  display: inline-flex;
+  align-items: center;
+  gap: calc(var(--rp-indent) - var(--rp-mark));
+  min-width: 0;
+  font-weight: 400;
+  color: var(--v2-ink-2);
+  white-space: nowrap;
+}
+.rp-hz-row dd {
+  margin: 0;
   font-variant-numeric: tabular-nums;
   color: var(--v2-ink-1);
 }
-.rp-hz-v.is-warn {
-  color: var(--v2-warn-ink);
+.rp-hz-key {
+  flex: none;
+  width: var(--rp-mark);
+  height: 4px;
+  border-radius: 2px;
 }
-.rp-hz-v.is-long {
-  color: color-mix(in srgb, var(--v2-success) 78%, var(--v2-ink-1));
+.rp-hz-row.is-now:not(.is-zero) dt {
+  color: var(--v2-ink-1);
 }
-.rp-hz-v.is-quiet {
+.rp-hz-row.is-zero dt,
+.rp-hz-row.is-zero dd {
   font-weight: 400;
   color: var(--v2-ink-3);
 }
-
-/* Caption: always two 20px lines tall (the read, then its detail), whether or not the second
-   line has anything to say, so a verdict swapping in moves nothing below it. */
-.rp-hz-cap {
-  display: flex;
-  flex-direction: column;
-  min-height: 40px;
-  margin-top: 24px;
-  line-height: 20px;
+.rp-hz-row.is-zero .rp-hz-key {
+  opacity: 0.45;
 }
-.rp-hz-cap-lead {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  min-height: 20px;
-  color: var(--v2-ink-2);
-  text-wrap: pretty;
-}
-.rp-hz-cap-detail {
-  color: var(--v2-ink-3);
-}
-.rp-hz-cap.is-verdict-pass .rp-hz-cap-lead {
-  color: color-mix(in srgb, var(--v2-success) 80%, var(--v2-ink-1));
-}
-.rp-hz-cap.is-verdict-again .rp-hz-cap-lead {
-  color: var(--v2-warn-ink);
-}
-.rp-hz-check {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 16px;
-  height: 16px;
-  border-radius: 50%;
-  flex: none;
-  background: var(--v2-success-soft);
-  color: var(--v2-success);
+/* Pointing at a bucket, in the line or in the ledger, quiets the other three in both. */
+.rp-hz-sched:has(.is-now:hover) :is(.rp-hz-seg, .rp-hz-row):not(.is-now),
+.rp-hz-sched:has(.is-today:hover) :is(.rp-hz-seg, .rp-hz-row):not(.is-today),
+.rp-hz-sched:has(.is-week:hover) :is(.rp-hz-seg, .rp-hz-row):not(.is-week),
+.rp-hz-sched:has(.is-long:hover) :is(.rp-hz-seg, .rp-hz-row):not(.is-long) {
+  opacity: 0.4;
 }
 
-/* Durable progress link: a 32px inset surface padded 8px above and below its one 16px line and
-   --rp-inset left and right. 16px of margin plus that 8px puts the line 24px under the hairline;
-   the -8px bottom margin gives the padding back so it also ends 24px above the section edge. */
+/* 3. Overview. The rule is the ledger's sum line: the total sits under the column of figures it
+   adds up, and the link's chevron leads its label from the mark gutter. The 32px surface is
+   padded 8px above and below its 16px line; 8px of margin puts that line 16px under the rule,
+   and the -8px bottom margin gives the padding back to the section's own 24px. */
+.rp-foot {
+  margin-top: 12px;
+  border-top: 1px solid var(--v2-hairline-soft);
+}
 .rp-hz-foot {
   appearance: none;
   box-sizing: border-box;
   width: calc(100% + 2 * var(--rp-inset));
   min-height: 32px;
-  margin: 16px calc(-1 * var(--rp-inset)) -8px;
+  margin: 8px calc(-1 * var(--rp-inset)) -8px;
   padding: 8px var(--rp-inset);
   border: 0;
   border-radius: var(--rp-surface-radius);
@@ -4519,6 +4519,7 @@ body,
   align-items: center;
   justify-content: space-between;
   gap: 12px;
+  font: var(--v2-type-label);
   text-align: left;
   cursor: pointer;
   transition: background-color 140ms ease;
@@ -4529,36 +4530,37 @@ body,
 .rp-hz-foot-k {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
-  transition: color 120ms ease;
+  gap: calc(var(--rp-indent) - var(--rp-mark));
+  color: var(--v2-ink-1);
 }
-.rp-hz-foot:hover .rp-hz-foot-k {
-  color: var(--v2-ink-2);
+.rp-hz-chev {
+  flex: none;
+  color: var(--v2-ink-3);
+  transition: transform 180ms var(--rp-ease), color 120ms ease;
 }
-.rp-hz-foot:hover .rp-chev {
-  color: var(--v2-ink-2);
+.rp-hz-foot:hover .rp-hz-chev {
+  color: var(--v2-ink-1);
   transform: translateX(2px);
 }
 .rp-hz-foot-v {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  color: var(--v2-ink-2);
+  font-weight: 400;
+  font-variant-numeric: tabular-nums;
+  color: var(--v2-ink-3);
   white-space: nowrap;
 }
 .rp-hz-foot-v b {
   font-weight: 500;
   color: var(--v2-ink-1);
 }
-.rp-hz-delta {
-  color: color-mix(in srgb, var(--v2-success) 75%, var(--v2-ink-2));
-}
 @media (prefers-reduced-motion: reduce) {
-  .rp-chev,
-  .rp-hz-seg {
+  .rp-horizon,
+  .rp-hz-chev,
+  .rp-hz-seg,
+  .rp-hz-row {
     transition: none;
   }
 }
+
 .v2-sb-foot {
   margin-top: auto;
   padding-top: 12px;

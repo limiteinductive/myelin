@@ -1,19 +1,22 @@
-// Single-section Right Rail: The Memory Horizon —
-// Global temporal view: stance, Now/Today/Week/7d+ distribution, honest effort / verdict caption,
-// and durable Holding 7d+ progress linking to Overview.
+// Right rail: the Memory Horizon. One story, told top to bottom in one row grammar
+// (mark, label, figure):
+//   1. what to do now: the posture, its one action, and what the due pile costs;
+//   2. where every unit sits in time: one line and a four-row ledger that adds up to the total;
+//   3. the way into the full Overview.
 import { createEffect, createMemo, createSignal, onSettled, Show, useContext } from "solid-js";
 import { fetchProgress, type ProgressHorizon, type ProgressResponse } from "./drillApi.js";
 import { PracticeContext } from "./practiceStore.js";
-import { BALANCE_LABEL, caughtUpCaption, dueSplit, fmtMinutes } from "./progressCopy.js";
+import { BALANCE_LABEL, caughtUpCaption, dueSplit, effortCaption, fmtMinutes } from "./progressCopy.js";
 
 const CheckIcon = () => (
   <svg
-    width="12"
-    height="12"
+    class="rp-hz-check"
+    width="10"
+    height="10"
     viewBox="0 0 12 12"
     fill="none"
     stroke="currentColor"
-    stroke-width="1.8"
+    stroke-width="2"
     stroke-linecap="round"
     stroke-linejoin="round"
     aria-hidden="true"
@@ -22,12 +25,13 @@ const CheckIcon = () => (
   </svg>
 );
 
+/** Leads the Overview label from the mark gutter; nothing sits on the row's far right edge. */
 const ChevronIcon = () => (
   <svg
-    class="rp-chev"
-    width="11"
-    height="11"
-    viewBox="0 0 12 12"
+    class="rp-hz-chev"
+    width="8"
+    height="12"
+    viewBox="0 0 8 12"
     fill="none"
     stroke="currentColor"
     stroke-width="1.5"
@@ -35,9 +39,27 @@ const ChevronIcon = () => (
     stroke-linejoin="round"
     aria-hidden="true"
   >
-    <path d="M4.5 2.75 7.75 6 4.5 9.25" />
+    <path d="M2.5 2.75 5.75 6 2.5 9.25" />
   </svg>
 );
+
+type Bucket = "now" | "today" | "week" | "long";
+
+/** One ledger row: the bucket's key (the tone of its stretch of the line), when, and how many. */
+function BucketRow(props: { bucket: Bucket; label: string; count: number; tip: string }) {
+  return (
+    <div
+      class={{ "rp-hz-row": true, [`is-${props.bucket}`]: true, "is-zero": props.count === 0 }}
+      data-tip={props.tip}
+    >
+      <dt>
+        <i class="rp-hz-key" aria-hidden="true" />
+        {props.label}
+      </dt>
+      <dd>{props.count}</dd>
+    </div>
+  );
+}
 
 export interface MobileProgressReadout {
   time?: string;
@@ -66,12 +88,6 @@ export function formatMobileProgressReadout(args: {
   }
   const parts = [time ? `${time} today` : null, due].filter(Boolean);
   return { time, due, label: `${parts.join(", ")}, toggle progress` };
-}
-
-function fmtSignedDelta(n: number): string {
-  if (n > 0) return `+${n}/wk`;
-  if (n < 0) return `${n}/wk`;
-  return "";
 }
 
 function fallbackHorizon(d: ProgressResponse): ProgressHorizon {
@@ -238,15 +254,16 @@ export function ProgressRail(props: {
         class={{ "v2-rail": true, "rp-rail": true, "is-overlay": props.overlay }}
         aria-label="Memory horizon"
       >
-        {/* 1. THE MEMORY HORIZON (Global · Temporal) */}
         <Show
           when={data() && horizon()}
           fallback={
             <section class="v2-rail-sec rp-horizon">
-              <div class="v2-rail-head">
-                <span class="v2-rail-label">Memory horizon</span>
+              <div class="rp-hz-head">
+                <span class="rp-hz-stance is-loading">
+                  <i class="rp-hz-dot" aria-hidden="true" />
+                  Loading…
+                </span>
               </div>
-              <div class="rp-empty-note">Loading schedule…</div>
             </section>
           }
         >
@@ -254,49 +271,57 @@ export function ProgressRail(props: {
             const d = () => data()!;
             const h = () => horizon()!;
             const status = () => d().balance.status;
+            const cleared = () => d().backlog.cleared_today;
             const isEmpty = () => h().total === 0;
             const isPracticeStage = () => stageKind() === "unit" || stageKind() === "sitting-done";
+
+            // The head row ends in the one thing worth doing, or, mid-sitting, in what is done.
+            const headEnd = (): "practice" | "explore" | "cleared" | null => {
+              if (!isPracticeStage() && h().now > 0 && props.onStartPractice) return "practice";
+              if (isPracticeStage() && status() === "explore" && h().now === 0 && props.onExplore) return "explore";
+              return cleared() > 0 ? "cleared" : null;
+            };
+
+            // What the due pile costs, in the Overview's own words. Always two lines tall, so a
+            // verdict swapping in moves nothing; its text never leaves the label axis.
+            const caption = (): { lead: string; detail: string | null } => {
+              if (isEmpty()) return { lead: "Units appear here after your first exploration.", detail: null };
+              if (verdictClosed()) {
+                if (verdictIsAgain()) return { lead: "Queued again for the end of this sitting", detail: null };
+                const n = creditedCount();
+                if (n > 0) {
+                  return { lead: "Cleared", detail: `Also refreshed ${n} due ${n === 1 ? "foundation" : "foundations"}` };
+                }
+                return { lead: "Cleared", detail: "Its next review moved further out" };
+              }
+              if (h().now === 0) {
+                return {
+                  lead: caughtUpCaption(d().backlog, false),
+                  detail: cleared() > 0 && headEnd() !== "cleared" ? `${cleared()} cleared today` : null,
+                };
+              }
+              return {
+                lead: effortCaption(d().backlog) || `${h().now} due now`,
+                detail: dueSplit(d().backlog.due) || null,
+              };
+            };
+
+            const units = (n: number) => `${n} ${n === 1 ? "unit" : "units"}`;
             const nowTip = () => {
               if (h().now === 0) return "Nothing due right now";
-              return dueSplit(d().backlog.due);
+              const split = dueSplit(d().backlog.due);
+              return split ? `${h().now} due now: ${split}` : `${h().now} due now`;
             };
             const todayTip = () =>
               h().today > 0 ? `${h().today} more due later today` : "Nothing else due today";
             const weekTip = () => {
+              if (h().week === 0) return "Nothing due over the next 6 days";
               const days = h().week_days;
               if (days.length === 0) return `${h().week} due over the next 6 days`;
               return days.map((x) => `${x.day} ${x.count}`).join(" · ");
             };
-            const longTip = () => `${h().long} ${h().long === 1 ? "unit" : "units"} scheduled 7+ days out`;
-
-            const useAnchored = () => h().holding_7d < 5 && h().anchored_1d > h().holding_7d;
-            const durableLabel = () => (useAnchored() ? "Anchored 1d+" : "Holding 7d+");
-            const durableCount = () => (useAnchored() ? h().anchored_1d : h().holding_7d);
-            const durableDelta = () => fmtSignedDelta(useAnchored() ? h().anchored_1d_delta : h().holding_7d_delta);
-
-            // Two tiers instead of one edge-to-edge run: the read on the first line, its detail on
-            // the second. The block always reserves both lines, so swapping states shifts nothing.
-            const effort = (): { lead: string; detail: string | null } => {
-              if (isEmpty()) return { lead: "Units enter here after your first exploration.", detail: null };
-              if (verdictClosed()) {
-                if (verdictIsAgain()) return { lead: "Queued for end of sitting", detail: null };
-                const n = creditedCount();
-                if (n > 0) {
-                  return { lead: "Cleared", detail: `Refreshed ${n} due ${n === 1 ? "foundation" : "foundations"}` };
-                }
-                const cleared = d().backlog.cleared_today;
-                return { lead: "Cleared", detail: cleared > 0 ? `${cleared} today` : "Moved rightward" };
-              }
-              if (h().now === 0) {
-                const cleared = d().backlog.cleared_today;
-                return {
-                  lead: caughtUpCaption(d().backlog, false),
-                  detail: cleared > 0 ? `${cleared} cleared today` : null,
-                };
-              }
-              const est = fmtMinutes(d().backlog.estimated_minutes * 60_000);
-              return { lead: `~${est} to clear`, detail: dueSplit(d().backlog.due) || null };
-            };
+            const longTip = () =>
+              h().long > 0 ? `${units(h().long)} not due for a week or more` : "Nothing scheduled a week or more out";
 
             return (
               <section
@@ -306,94 +331,27 @@ export function ProgressRail(props: {
                   "is-dimmed": isDraftingMidAttempt(),
                 }}
               >
+                {/* 1. Now: the posture, and the one action it calls for */}
                 <div class="rp-hz-head">
                   <span class={{ "rp-hz-stance": true, [`is-${status()}`]: true }}>
                     <i class="rp-hz-dot" aria-hidden="true" />
                     {BALANCE_LABEL[status()]}
                   </span>
-
-                  <Show
-                    when={!isPracticeStage() && h().now > 0 && props.onStartPractice}
-                    fallback={
-                      <Show
-                        when={isPracticeStage() && status() === "explore" && h().now === 0 && props.onExplore}
-                        fallback={
-                          <span class={{ "rp-hz-meta": true, "is-quiet": d().backlog.cleared_today === 0 }}>
-                            {d().backlog.cleared_today > 0 ? `${d().backlog.cleared_today} cleared today` : "0 today"}
-                          </span>
-                        }
-                      >
-                        <button type="button" class="rp-quiet-btn rp-hz-act" onClick={handleExplore}>
-                          Explore
-                        </button>
-                      </Show>
-                    }
-                  >
-                    <button type="button" class="rp-quiet-btn rp-hz-act" onClick={handleStartPractice}>
+                  <Show when={headEnd() === "practice"}>
+                    <button type="button" class="rp-hz-act" onClick={handleStartPractice}>
                       Practice
                     </button>
                   </Show>
+                  <Show when={headEnd() === "explore"}>
+                    <button type="button" class="rp-hz-act" onClick={handleExplore}>
+                      Explore
+                    </button>
+                  </Show>
+                  <Show when={headEnd() === "cleared"}>
+                    <span class="rp-hz-aside">{cleared()} cleared today</span>
+                  </Show>
                 </div>
 
-                <Show when={!isEmpty()}>
-                  {/* Thin proportional horizon line strictly partitioning 100% of active units */}
-                  <div
-                    class="rp-hz-strip"
-                    role="img"
-                    aria-label={`Memory horizon across ${h().total} active units: ${h().now} due now, ${h().today} later today, ${h().week} this week, ${h().long} scheduled 7+ days out`}
-                  >
-                    <Show when={h().now > 0}>
-                      <span class="rp-hz-seg is-now" style={{ flex: h().now }} data-tip={nowTip()}>
-                        <Show when={h().now_shaky > 0}>
-                          <i class="is-shaky" style={{ flex: h().now_shaky }} />
-                        </Show>
-                        <Show when={h().now_review > 0}>
-                          <i class="is-review" style={{ flex: h().now_review }} />
-                        </Show>
-                        <Show when={h().now_new > 0}>
-                          <i class="is-new" style={{ flex: h().now_new }} />
-                        </Show>
-                      </span>
-                    </Show>
-                    <Show when={h().today > 0}>
-                      <span class="rp-hz-seg is-today" style={{ flex: h().today }} data-tip={todayTip()} />
-                    </Show>
-                    <Show when={h().week > 0}>
-                      <span class="rp-hz-seg is-week" style={{ flex: h().week }} data-tip={weekTip()} />
-                    </Show>
-                    <Show when={h().long > 0}>
-                      <span class="rp-hz-seg is-long" style={{ flex: h().long }} data-tip={longTip()} />
-                    </Show>
-                  </div>
-
-                  {/* 4-column tabular horizon buckets */}
-                  <div class="rp-hz-buckets">
-                    <div class="rp-hz-col" data-tip={nowTip()}>
-                      <span class="rp-hz-k">Now</span>
-                      <span class={{ "rp-hz-v": true, "is-warn": h().now_shaky > 0, "is-quiet": h().now === 0 }}>
-                        {h().now}
-                      </span>
-                    </div>
-                    <div class="rp-hz-col" data-tip={todayTip()}>
-                      <span class="rp-hz-k">Today</span>
-                      <span class={{ "rp-hz-v": true, "is-quiet": h().today === 0 }}>
-                        {h().today > 0 ? `+${h().today}` : "0"}
-                      </span>
-                    </div>
-                    <div class="rp-hz-col" data-tip={weekTip()}>
-                      <span class="rp-hz-k">Week</span>
-                      <span class={{ "rp-hz-v": true, "is-quiet": h().week === 0 }}>{h().week}</span>
-                    </div>
-                    <div class="rp-hz-col" data-tip={longTip()}>
-                      <span class="rp-hz-k">7d+</span>
-                      <span class={{ "rp-hz-v": true, "is-long": h().long > 0, "is-quiet": h().long === 0 }}>
-                        {h().long}
-                      </span>
-                    </div>
-                  </div>
-                </Show>
-
-                {/* Honest effort / verdict caption: a fixed two-line block (swaps in place, 0px shift) */}
                 <div
                   class={{
                     "rp-hz-cap": true,
@@ -403,41 +361,58 @@ export function ProgressRail(props: {
                 >
                   <div class="rp-hz-cap-lead">
                     <Show when={verdictClosed() && !verdictIsAgain()}>
-                      <span class="rp-hz-check" aria-hidden="true">
-                        <CheckIcon />
-                      </span>
+                      <CheckIcon />
                     </Show>
-                    <span>{effort().lead}</span>
+                    {caption().lead}
                   </div>
-                  <Show when={effort().detail}>
-                    <div class="rp-hz-cap-detail">{effort().detail}</div>
+                  <Show when={caption().detail}>
+                    <div class="rp-hz-cap-detail">{caption().detail}</div>
                   </Show>
                 </div>
 
-                {/* Durable progress footer -> opens full ProgressView Overview */}
-                {/* The hairline lives on the wrapper so the button stays a whole rounded hover surface.
-                    The chevron trails the label (as on the sidebar's Done row), not the right edge,
-                    and the tip opens downward so it never covers the caption above. */}
                 <Show when={!isEmpty()}>
+                  {/* 2. Time: every unit, by when it next comes due. The line is the proportion,
+                      the ledger under it is the same four buckets in figures, and they add up to
+                      the total under the rule. */}
+                  <div class="rp-hz-sched">
+                    <div class="rp-hz-strip" aria-hidden="true">
+                      <Show when={h().now > 0}>
+                        <span class="rp-hz-seg is-now" style={{ flex: h().now }} data-tip={nowTip()} />
+                      </Show>
+                      <Show when={h().today > 0}>
+                        <span class="rp-hz-seg is-today" style={{ flex: h().today }} data-tip={todayTip()} />
+                      </Show>
+                      <Show when={h().week > 0}>
+                        <span class="rp-hz-seg is-week" style={{ flex: h().week }} data-tip={weekTip()} />
+                      </Show>
+                      <Show when={h().long > 0}>
+                        <span class="rp-hz-seg is-long" style={{ flex: h().long }} data-tip={longTip()} />
+                      </Show>
+                    </div>
+                    <dl class="rp-hz-ledger" aria-label="When your units are next due">
+                      <BucketRow bucket="now" label="Due now" count={h().now} tip={nowTip()} />
+                      <BucketRow bucket="today" label="Later today" count={h().today} tip={todayTip()} />
+                      <BucketRow bucket="week" label="This week" count={h().week} tip={weekTip()} />
+                      <BucketRow bucket="long" label="In a week or more" count={h().long} tip={longTip()} />
+                    </dl>
+                  </div>
+
+                  {/* 3. The way into the full Overview. The rule above it is the ledger's sum line
+                      and belongs to the wrapper, so the button stays a whole rounded hover surface. */}
                   <div class="rp-foot">
                     <button
                       type="button"
                       class="rp-hz-foot"
                       onClick={handleOpenOverview}
-                      data-tip="Open full progress overview"
+                      data-tip="Open the full progress overview"
                       data-tip-side="bottom"
                     >
                       <span class="rp-hz-foot-k">
-                        {durableLabel()}
                         <ChevronIcon />
+                        Overview
                       </span>
                       <span class="rp-hz-foot-v">
-                        <b>
-                          {durableCount()}/{h().total}
-                        </b>
-                        <Show when={durableDelta()}>
-                          <span class="rp-hz-delta">{durableDelta()}</span>
-                        </Show>
+                        <b>{h().total}</b> {h().total === 1 ? "unit" : "units"}
                       </span>
                     </button>
                   </div>

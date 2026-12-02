@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { INLINE, LEARNER_INLINE, inlineCodeClass } from "../src/text.js";
+import { blocks, INLINE, LEARNER_INLINE, inlineCodeClass } from "../src/text.js";
 
 describe("inline math regex", () => {
   const splitPieces = (s: string) => s.split(INLINE).filter(Boolean);
@@ -71,6 +71,51 @@ describe("LEARNER_INLINE", () => {
       " match x_1 * y_2 for ",
       "$(4, 5)$",
       "?",
+    ]);
+  });
+});
+
+describe("blocks markdown parser", () => {
+  it("parses headings, paragraphs, and lists separated by single newlines without blank lines", () => {
+    const md = [
+      "### Why it isn't always $\\pm 1$ after step 1",
+      "Once you accumulate multiple steps, the ratio measures **SNR**:",
+      "- **Consistent sign (high SNR):** If $g_t$ keeps pointing the same way, full step $\\eta$.",
+      "- **Flipping sign (low SNR):** Positive and negative gradients cancel.",
+    ].join("\n");
+    expect(blocks(md)).toEqual([
+      { kind: "h", text: "Why it isn't always $\\pm 1$ after step 1" },
+      { kind: "p", text: "Once you accumulate multiple steps, the ratio measures **SNR**:" },
+      {
+        kind: "ul",
+        items: [
+          "**Consistent sign (high SNR):** If $g_t$ keeps pointing the same way, full step $\\eta$.",
+          "**Flipping sign (low SNR):** Positive and negative gradients cancel.",
+        ],
+      },
+    ]);
+  });
+
+  it("parses ordered lists, quotes, rules, fenced code, and display math together", () => {
+    const md = [
+      "#### Derivation",
+      "1. Expand the sum.",
+      "2) Group terms.",
+      "  with indented continuation.",
+      "> Key intuition",
+      "---",
+      "$$x + y = z$$",
+      "```py",
+      "x = 1",
+      "```",
+    ].join("\n");
+    expect(blocks(md)).toEqual([
+      { kind: "h", text: "Derivation" },
+      { kind: "ol", items: ["Expand the sum.", "Group terms.\nwith indented continuation."] },
+      { kind: "quote", text: "Key intuition" },
+      { kind: "hr" },
+      { kind: "math", tex: "x + y = z" },
+      { kind: "code", text: "x = 1" },
     ]);
   });
 });

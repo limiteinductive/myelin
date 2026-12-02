@@ -11,7 +11,94 @@ type Block =
   | { kind: "h"; text: string }
   | { kind: "quote"; text: string }
   | { kind: "ul"; items: string[] }
-  | { kind: "ol"; items: string[] };
+  | { kind: "ol"; items: string[] }
+  | { kind: "hr" };
+
+function parseTextSegment(seg: string, out: Block[]): void {
+  const lines = seg.split("\n");
+  let pBuf: string[] = [];
+  let qBuf: string[] = [];
+  let listKind: "ul" | "ol" | null = null;
+  let listItems: string[] = [];
+
+  const flushP = () => {
+    if (pBuf.length > 0) {
+      out.push({ kind: "p", text: pBuf.join("\n") });
+      pBuf = [];
+    }
+  };
+  const flushQ = () => {
+    if (qBuf.length > 0) {
+      out.push({ kind: "quote", text: qBuf.join("\n") });
+      qBuf = [];
+    }
+  };
+  const flushList = () => {
+    if (listKind && listItems.length > 0) {
+      out.push({ kind: listKind, items: listItems });
+    }
+    listKind = null;
+    listItems = [];
+  };
+  const flushAll = () => {
+    flushP();
+    flushQ();
+    flushList();
+  };
+
+  for (const rawLine of lines) {
+    const trimmed = rawLine.trim();
+    if (!trimmed) {
+      flushAll();
+      continue;
+    }
+    const hMatch = /^#{1,6}\s+(.+?)\s*#*$/.exec(trimmed);
+    if (hMatch) {
+      flushAll();
+      out.push({ kind: "h", text: hMatch[1]!.trim() });
+      continue;
+    }
+    if (/^(?:---+|\*\*\*+|___+)$/.test(trimmed)) {
+      flushAll();
+      out.push({ kind: "hr" });
+      continue;
+    }
+    const qMatch = /^>\s?(.*)$/.exec(trimmed);
+    if (qMatch) {
+      flushP();
+      flushList();
+      qBuf.push(qMatch[1]!);
+      continue;
+    }
+    const ulMatch = /^[-*+]\s+(.+)$/.exec(trimmed);
+    if (ulMatch) {
+      flushP();
+      flushQ();
+      if (listKind && listKind !== "ul") flushList();
+      listKind = "ul";
+      listItems.push(ulMatch[1]!);
+      continue;
+    }
+    const olMatch = /^\d+[.)]\s+(.+)$/.exec(trimmed);
+    if (olMatch) {
+      flushP();
+      flushQ();
+      if (listKind && listKind !== "ol") flushList();
+      listKind = "ol";
+      listItems.push(olMatch[1]!);
+      continue;
+    }
+    // Indented continuation line directly under an active list item
+    if (listKind && listItems.length > 0 && /^\s{2,}\S/.test(rawLine)) {
+      listItems[listItems.length - 1] = `${listItems[listItems.length - 1]}\n${trimmed}`;
+      continue;
+    }
+    flushQ();
+    flushList();
+    pBuf.push(trimmed);
+  }
+  flushAll();
+}
 
 export function blocks(text: string): Block[] {
   const out: Block[] = [];
@@ -31,22 +118,7 @@ export function blocks(text: string): Block[] {
         if (tex) out.push({ kind: "math", tex });
         return;
       }
-      for (const raw of seg.split(/\n{2,}/)) {
-        const t = raw.trim();
-        if (!t) continue;
-        const lines = t.split("\n");
-        if (lines.length === 1 && /^#{1,3}\s+/.test(t)) {
-          out.push({ kind: "h", text: t.replace(/^#{1,3}\s+/, "") });
-        } else if (lines.every((l) => /^>\s?/.test(l.trim()))) {
-          out.push({ kind: "quote", text: lines.map((l) => l.trim().replace(/^>\s?/, "")).join("\n") });
-        } else if (lines.every((l) => /^[-*]\s+/.test(l.trim()))) {
-          out.push({ kind: "ul", items: lines.map((l) => l.trim().replace(/^[-*]\s+/, "")) });
-        } else if (lines.every((l) => /^\d+\.\s+/.test(l.trim()))) {
-          out.push({ kind: "ol", items: lines.map((l) => l.trim().replace(/^\d+\.\s+/, "")) });
-        } else {
-          out.push({ kind: "p", text: t });
-        }
-      }
+      parseTextSegment(seg, out);
     });
   });
   return out;
@@ -281,6 +353,8 @@ export function Body(props: { text: string }) {
                 ))}
               </ol>
             );
+          case "hr":
+            return <hr class="v2-msg-hr" />;
           default:
             return <p>{inline(b.text)}</p>;
         }

@@ -76,12 +76,6 @@ const SidebarToggleIcon = () => (
     <path d="M6.75 3v12" />
   </svg>
 );
-const RailToggleIcon = () => (
-  <svg width="15" height="15" viewBox="0 0 18 18" {...ICON_STROKE}>
-    <rect x="2.5" y="3" width="13" height="12" rx="2.5" />
-    <path d="M11.25 3v12" />
-  </svg>
-);
 const BackIcon = () => (
   <svg width="14" height="14" viewBox="0 0 16 16" {...ICON_STROKE}>
     <path d="M12.5 8H3.5M7.5 4 3.5 8l4 4" />
@@ -209,23 +203,12 @@ function Workspace(props: { session: Me; go: (s: Screen) => void }) {
   const narrow = media("(max-width: 900px)");
   const [sidebarOpen, setSidebarOpen] = createSignal(typeof matchMedia === "function" ? !matchMedia("(max-width: 900px)").matches : true);
 
-  // Floating right Progress rail: persists preference in localStorage; overlay below 940px main width.
-  const railPrefKey = `myelin:rail-open:${props.session.user.id}`;
-  const readRailPref = () => {
-    try {
-      const saved = localStorage.getItem(railPrefKey);
-      if (saved === "0") return false;
-      if (saved === "1") return true;
-    } catch {
-      /* ignore */
-    }
-    return typeof matchMedia === "function" ? matchMedia("(min-width: 1160px)").matches : true;
-  };
-  const [railPrefOpen, setRailPrefOpen] = createSignal(readRailPref());
+  // Right Progress rail: always open while the main column has room for it beside the thread, with
+  // no toggle. Below that width it is an overlay card, opened from the readout pill in the top bar.
   const [railOverlayOpen, setRailOverlayOpen] = createSignal(false);
   const [mainWidth, setMainWidth] = createSignal(typeof window !== "undefined" ? window.innerWidth : 1440);
   const railOverlay = () => mainWidth() < 980;
-  const railOpen = () => (railOverlay() ? railOverlayOpen() : railPrefOpen());
+  const railOpen = () => (railOverlay() ? railOverlayOpen() : true);
   const toggleSidebar = () => {
     setSidebarOpen((v) => {
       const next = !v;
@@ -234,24 +217,14 @@ function Workspace(props: { session: Me; go: (s: Screen) => void }) {
     });
   };
   const toggleRail = () => {
-    if (railOverlay()) {
-      setRailOverlayOpen((v) => {
-        const next = !v;
-        if (next && narrow()) setSidebarOpen(false);
-        return next;
-      });
-    } else {
-      setRailPrefOpen((v) => {
-        const next = !v;
-        try {
-          localStorage.setItem(railPrefKey, next ? "1" : "0");
-        } catch {
-          /* ignore */
-        }
-        return next;
-      });
-    }
+    if (!railOverlay()) return;
+    setRailOverlayOpen((v) => {
+      const next = !v;
+      if (next && narrow()) setSidebarOpen(false);
+      return next;
+    });
   };
+
   let mainEl: HTMLDivElement | undefined;
   const [progressRev, setProgressRev] = createSignal(0);
   const [progressData, setProgressData] = createSignal<ProgressResponse | null>(null);
@@ -626,7 +599,7 @@ function Workspace(props: { session: Me; go: (s: Screen) => void }) {
   const mobileReadout = createMemo(() =>
     formatMobileProgressReadout({
       data: progressData(),
-      hasTimedRun: run() !== null && !railOpen(),
+      hasTimedRun: run() !== null,
       fallbackDueCount: practice.remainingCount() + practice.backlogDueCount(),
     }),
   );
@@ -876,24 +849,9 @@ function Workspace(props: { session: Me; go: (s: Screen) => void }) {
             </div>
 
             <div class="v2-topbar-right">
-              <Show when={!railOpen() ? run() : null}>{(r) => <RunClock run={r()} now={clockNow()} />}</Show>
-              <Show
-                when={narrow()}
-                fallback={
-                  <button
-                    type="button"
-                    class="v2-icon-toggle"
-                    data-rail-toggle="true"
-                    aria-label={railOpen() ? "Hide progress" : "Show progress"}
-                    aria-pressed={railOpen() ? "true" : "false"}
-                    data-tip={railOpen() ? "Hide progress" : "Show progress"}
-                    data-tip-side="bottom"
-                    onClick={toggleRail}
-                  >
-                    <RailToggleIcon />
-                  </button>
-                }
-              >
+              {/* The rail shows no clock, so a timed run's countdown always lives here. */}
+              <Show when={run()}>{(r) => <RunClock run={r()} now={clockNow()} />}</Show>
+              <Show when={railOverlay()}>
                 <button
                   type="button"
                   class={{ "v2-rail-pill": true, "is-open": railOpen() }}
@@ -948,7 +906,7 @@ function Workspace(props: { session: Me; go: (s: Screen) => void }) {
               open={railOpen()}
               overlay={railOverlay()}
               revision={progressRev()}
-              keepFresh={narrow() || isProgress()}
+              keepFresh={railOverlay() || isProgress()}
               overviewOpen={isProgress()}
               onOpenOverview={practice.selectProgress}
               onStartPractice={openPracticeFromProgress}

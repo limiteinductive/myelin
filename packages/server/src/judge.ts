@@ -529,7 +529,7 @@ const CHAT_URL = "https://openrouter.ai/api/v1/chat/completions";
 
 const DEFAULT_LLM = "google/gemini-4-neon";
 const DEFAULT_EFFORT = "medium";
-export const PROMPT_POLICY_VERSION = "v11";
+export const PROMPT_POLICY_VERSION = "v12";
 
 function parseJsonCriterionObservations(raw: unknown): TurnCriterionObservation[] {
   if (!Array.isArray(raw)) return [];
