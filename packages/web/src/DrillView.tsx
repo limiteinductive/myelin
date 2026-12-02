@@ -54,7 +54,7 @@ import { PracticeContext, sessionHasWork, type Beat, type SittingSlot, type Sitt
 import { handlePadIndentKey } from "./padKeys.js";
 import { formatStructuredPrompt } from "./promptFormat.js";
 import { SendError } from "./sync.js";
-import { Body, inline, mathOnly } from "./text.js";
+import { blocks, Body, inline, mathOnly } from "./text.js";
 
 function PromptDisplay(props: {
   prompt: string;
@@ -450,25 +450,23 @@ function AddedUnitsList(props: {
   );
 }
 
-function extractTurnFoldPreview(text: string): string {
-  const lines = text
-    .split("\n")
-    .map((l) => l.trim())
-    .filter((l) => l && !l.startsWith("```") && !l.startsWith("$$"));
-  const first = (lines[0] ?? text).replace(/^#{1,6}\s+/, "").replace(/^[-*+]\s+/, "").replace(/^\d+[.)]\s+/, "");
-  const clean = first.replace(/\s+/g, " ").trim();
-  if (clean.length <= 96) return clean;
-  let cut = 92;
-  let inMath = false;
-  for (let i = 0; i < Math.min(clean.length, 96); i++) {
-    if (clean[i] === "$" && clean[i - 1] !== "\\") inMath = !inMath;
-    if (!inMath && clean[i] === " " && i >= 48) cut = i;
+function renderTurnFoldPreview(text: string) {
+  const first = blocks(text).find((block) => block.kind !== "hr");
+  if (!first) return "Coach reply";
+
+  switch (first.kind) {
+    case "code":
+      return <code>{first.text.trim().split("\n", 1)[0]}</code>;
+    case "math":
+      return mathOnly(`$${first.tex.replace(/\s+/g, " ")}$`);
+    case "table":
+      return inline(first.headers.join(" · "));
+    case "ul":
+    case "ol":
+      return inline(first.items[0]!.replace(/\n/g, " "));
+    default:
+      return inline(first.text.replace(/\n/g, " "));
   }
-  if (inMath) {
-    const close = clean.indexOf("$", cut);
-    if (close > cut && close < 120) cut = close + 1;
-  }
-  return `${clean.slice(0, cut).trimEnd()}…`;
 }
 
 /**
@@ -537,8 +535,7 @@ function CollapsibleCoachBody(props: { text: string; autoFold: boolean }) {
           }}
         >
           <FoldChevron />
-          <span class="v2-turn-fold-text">{inline(extractTurnFoldPreview(props.text))}</span>
-          <span class="v2-turn-fold-hint">Show</span>
+          <span class="v2-turn-fold-text">{renderTurnFoldPreview(props.text)}</span>
         </button>
       }
     >
@@ -728,12 +725,6 @@ export function DrillView() {
       advanceTimer = null;
     }
     setExiting(false);
-  };
-
-  const focusComposer = () => {
-    if (passedVerdict()?.ok) postInputEl?.focus();
-    else if (isMcq()) mcqClarifyEl?.focus();
-    else textarea?.focus();
   };
 
   const cancelPending = () => {
@@ -1015,7 +1006,6 @@ export function DrillView() {
     setCiteEditor(null);
     clearSelectedMath();
     window.getSelection()?.removeAllRanges();
-    requestAnimationFrame(focusComposer);
   };
 
   const pinSelectionToMap = async () => {
@@ -1066,7 +1056,7 @@ export function DrillView() {
     setCiteComment("");
     setCitePill(null);
     setCiteEditor({ mode: "new", text: pill.text, top, left });
-    requestAnimationFrame(() => citeTextarea?.focus());
+    requestAnimationFrame(() => citeTextarea?.focus({ preventScroll: true }));
   };
 
   const openEditCiteEditor = (c: Citation, anchorEl: HTMLElement) => {
@@ -1080,7 +1070,7 @@ export function DrillView() {
     setCiteEditor({ mode: "edit", id: c.id, text: c.text, top, left });
     requestAnimationFrame(() => {
       if (!citeTextarea) return;
-      citeTextarea.focus();
+      citeTextarea.focus({ preventScroll: true });
       const len = citeTextarea.value.length;
       citeTextarea.setSelectionRange(len, len);
     });
@@ -1105,7 +1095,6 @@ export function DrillView() {
     setCiteComment("");
     clearSelectedMath();
     window.getSelection()?.removeAllRanges();
-    requestAnimationFrame(focusComposer);
   };
 
   const cancelCitation = () => {

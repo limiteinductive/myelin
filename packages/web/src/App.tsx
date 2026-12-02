@@ -10,6 +10,7 @@ import { createPracticeStore, PracticeContext, sessionHasWork, sessionKeyForStag
 import { login, SignInError, Sync, type Me } from "./sync.js";
 import { formatSidebarDrillLabel, plainSidebarText, sidebarLayout } from "./sidebar.js";
 import { installSidebarRoll, trackSidebarOverflow } from "./sidebarRoll.js";
+import { readScrollPosition, restoreScrollWhenReady, writeScrollPosition } from "./scrollRestore.js";
 import { installStyledTooltips } from "./tooltip.js";
 import type { ProgressResponse, QueueUnit } from "./drillApi.js";
 
@@ -226,6 +227,8 @@ function Workspace(props: { session: Me; go: (s: Screen) => void }) {
   };
 
   let mainEl: HTMLDivElement | undefined;
+  let bodyEl: HTMLDivElement | undefined;
+  let sidebarListEl: HTMLDivElement | undefined;
   const [progressRev, setProgressRev] = createSignal(0);
   const [progressData, setProgressData] = createSignal<ProgressResponse | null>(null);
 
@@ -242,6 +245,110 @@ function Workspace(props: { session: Me; go: (s: Screen) => void }) {
 
   // Single account-scoped reactive store owned by this authenticated session.
   const practice = createPracticeStore(props.session.user.id);
+
+  // Preserve scroll position for the active stage (`.v2-body`) and sidebar list across refreshes.
+  const activeScrollKey = createMemo(() =>
+    practice.state.queueLoaded ? sessionKeyForStage(practice.state.stage) : null,
+  );
+  let currentScrollKey: string | null = null;
+  let restoringBodyScroll = false;
+  let restoringSidebarScroll = false;
+
+  onSettled(() => {
+    const uid = props.session.user.id;
+    let bodyRaf = 0;
+    let sidebarRaf = 0;
+
+    const flushBody = () => {
+      if (!bodyEl || restoringBodyScroll || !currentScrollKey) return;
+      writeScrollPosition(uid, currentScrollKey, bodyEl.scrollTop);
+    };
+    const flushSidebar = () => {
+      if (!sidebarListEl || restoringSidebarScroll) return;
+      writeScrollPosition(uid, "__sidebar", sidebarListEl.scrollTop);
+    };
+    const onBodyScroll = () => {
+      if (restoringBodyScroll || !currentScrollKey || bodyRaf) return;
+      bodyRaf = requestAnimationFrame(() => {
+        bodyRaf = 0;
+        flushBody();
+      });
+    };
+    const onSidebarScroll = () => {
+      if (restoringSidebarScroll || sidebarRaf) return;
+      sidebarRaf = requestAnimationFrame(() => {
+        sidebarRaf = 0;
+        flushSidebar();
+      });
+    };
+    const flushAll = () => {
+      flushBody();
+      flushSidebar();
+    };
+    const onVisibility = () => {
+      if (document.visibilityState === "hidden") flushAll();
+    };
+
+    bodyEl?.addEventListener("scroll", onBodyScroll, { passive: true });
+    sidebarListEl?.addEventListener("scroll", onSidebarScroll, { passive: true });
+    window.addEventListener("pagehide", flushAll);
+    document.addEventListener("visibilitychange", onVisibility);
+
+    return () => {
+      if (bodyRaf) cancelAnimationFrame(bodyRaf);
+      if (sidebarRaf) cancelAnimationFrame(sidebarRaf);
+      bodyEl?.removeEventListener("scroll", onBodyScroll);
+      sidebarListEl?.removeEventListener("scroll", onSidebarScroll);
+      window.removeEventListener("pagehide", flushAll);
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
+  });
+
+  createEffect(
+    () => activeScrollKey(),
+    (key) => {
+      if (!key || !bodyEl) return;
+      const uid = props.session.user.id;
+      if (currentScrollKey && currentScrollKey !== key && !restoringBodyScroll) {
+        writeScrollPosition(uid, currentScrollKey, bodyEl.scrollTop);
+      }
+      currentScrollKey = key;
+      const saved = readScrollPosition(uid, key);
+      if (saved !== null && saved > 0) {
+        restoringBodyScroll = true;
+        const cancel = restoreScrollWhenReady(bodyEl, saved, {
+          onDone: () => {
+            restoringBodyScroll = false;
+          },
+        });
+        return () => {
+          cancel();
+          restoringBodyScroll = false;
+        };
+      }
+      restoringBodyScroll = false;
+      bodyEl.scrollTop = 0;
+    },
+  );
+
+  createEffect(
+    () => practice.state.queueLoaded,
+    (loaded) => {
+      if (!loaded || !sidebarListEl) return;
+      const saved = readScrollPosition(props.session.user.id, "__sidebar");
+      if (saved === null || saved <= 0) return;
+      restoringSidebarScroll = true;
+      const cancel = restoreScrollWhenReady(sidebarListEl, saved, {
+        onDone: () => {
+          restoringSidebarScroll = false;
+        },
+      });
+      return () => {
+        cancel();
+        restoringSidebarScroll = false;
+      };
+    },
+  );
 
   // Minimal Sync consumer: tracks timed runs (<Clock />), sign-out detection, and learner activity.
   const [run, setRun] = createSignal<Run | null>(null);
@@ -628,7 +735,13 @@ function Workspace(props: { session: Me; go: (s: Screen) => void }) {
           <div class="v2-sb-chrome">
             <NavChrome />
           </div>
-          <div class="v2-sidebar-list" ref={installSidebarRoll}>
+          <div
+            class="v2-sidebar-list"
+            ref={(el) => {
+              sidebarListEl = el;
+              installSidebarRoll(el);
+            }}
+          >
             <Show when={layout().practice}>
               <section class="v2-sb-section">
                 <div class="v2-sb-block">
@@ -872,7 +985,7 @@ function Workspace(props: { session: Me; go: (s: Screen) => void }) {
             </div>
           </header>
 
-          <div class="v2-body">
+          <div class="v2-body" ref={bodyEl}>
             <div class={{ "v2-stage-hidden": isProgress() }}>
               <Errored
                 fallback={(_err, reset) => (

@@ -166,6 +166,49 @@
   --v2-tip-shadow: 0 1px 2px rgba(0, 0, 0, 0.45), 0 6px 16px rgba(0, 0, 0, 0.38);
 }
 
+/* Non-auto standard scrollbar properties override the WebKit pseudo-elements in Chromium. */
+:root,
+[data-theme] {
+  --v2-scroll-thumb: var(--v2-border-strong);
+  --v2-scroll-thumb-hover: color-mix(in srgb, var(--v2-fg) 28%, transparent);
+  --v2-scroll-thumb-active: color-mix(in srgb, var(--v2-fg) 40%, transparent);
+}
+@media (forced-colors: none) {
+  @supports selector(::-webkit-scrollbar) {
+    ::-webkit-scrollbar {
+      width: 6px;
+      height: 6px;
+    }
+    ::-webkit-scrollbar-track,
+    ::-webkit-scrollbar-corner {
+      background: transparent;
+    }
+    ::-webkit-scrollbar-thumb {
+      border: 1px solid transparent;
+      border-radius: 999px;
+      background: var(--v2-scroll-thumb) padding-box;
+    }
+    ::-webkit-scrollbar-thumb:hover {
+      background-color: var(--v2-scroll-thumb-hover);
+    }
+    ::-webkit-scrollbar-thumb:active {
+      background-color: var(--v2-scroll-thumb-active);
+    }
+  }
+  @supports not selector(::-webkit-scrollbar) {
+    * {
+      scrollbar-width: thin;
+      scrollbar-color: var(--v2-scroll-thumb) transparent;
+    }
+    :where(:hover, :focus-visible) {
+      scrollbar-color: var(--v2-scroll-thumb-hover) transparent;
+    }
+    :where(:active) {
+      scrollbar-color: var(--v2-scroll-thumb-active) transparent;
+    }
+  }
+}
+
 html,
 body,
 #app {
@@ -202,8 +245,6 @@ body,
   overflow-x: auto;
   overflow-y: hidden;
   -webkit-overflow-scrolling: touch;
-  scrollbar-width: thin;
-  scrollbar-color: transparent transparent;
   -webkit-mask-image: linear-gradient(to right, transparent, #000 var(--ml), #000 calc(100% - var(--mr)), transparent);
   mask-image: linear-gradient(to right, transparent, #000 var(--ml), #000 calc(100% - var(--mr)), transparent);
 }
@@ -212,10 +253,6 @@ body,
 }
 .app-math-display[data-overflow-right="true"] {
   --mr: 28px;
-}
-.app-math-display:hover,
-.app-math-display:focus-within {
-  scrollbar-color: color-mix(in srgb, var(--v2-fg) 18%, transparent) transparent;
 }
 .app-math-display .katex-display {
   margin: 0;
@@ -316,13 +353,6 @@ body,
   /* Rows dissolve under the pinned action instead of colliding with it. */
   -webkit-mask-image: linear-gradient(to bottom, transparent 0, #000 8px);
   mask-image: linear-gradient(to bottom, transparent 0, #000 8px);
-  scrollbar-width: thin;
-  scrollbar-color: transparent transparent;
-  transition: scrollbar-color 200ms ease;
-}
-.v2-sidebar-list:hover,
-.v2-sidebar-list:focus-within {
-  scrollbar-color: color-mix(in srgb, var(--v2-fg) 16%, transparent) transparent;
 }
 
 /* Sections: generous quiet space instead of horizontal divider clutter. */
@@ -1580,9 +1610,6 @@ body,
   overflow-x: auto;
   overflow-y: hidden;
   -webkit-overflow-scrolling: touch;
-  scrollbar-width: thin;
-  scrollbar-color: transparent transparent;
-  transition: scrollbar-color 180ms ease;
   -webkit-mask-image: linear-gradient(to right, transparent, #000 var(--ml), #000 calc(100% - var(--mr)), transparent);
   mask-image: linear-gradient(to right, transparent, #000 var(--ml), #000 calc(100% - var(--mr)), transparent);
 }
@@ -1594,10 +1621,6 @@ body,
 }
 .v2-msg-table[data-overflow-right="true"] > .v2-msg-table-scroll {
   --mr: 28px;
-}
-.v2-msg-table:hover > .v2-msg-table-scroll,
-.v2-msg-table:focus-within > .v2-msg-table-scroll {
-  scrollbar-color: color-mix(in srgb, var(--v2-fg) 18%, transparent) transparent;
 }
 /* A table is as wide as its content asks for: a few short columns stay compact so figures sit near
    their labels, fuller ones grow to the stage and wrap, and one whose columns would drop under a
@@ -1739,24 +1762,39 @@ body,
 /* Auto-folded older long Exploration / post-rep turns */
 .v2-turn-fold {
   appearance: none;
+  box-sizing: border-box;
   width: 100%;
+  min-width: 0;
   min-height: 36px;
   display: flex;
   align-items: center;
   gap: 8px;
-  padding: 6px 10px;
-  margin: 0 -10px;
-  border: 0;
-  border-radius: 8px;
-  background: transparent;
+  padding: 6px var(--v2-gutter);
+  border: 1px solid var(--v2-hairline-soft);
+  border-radius: var(--v2-radius);
+  background: var(--v2-surface);
   text-align: left;
   cursor: pointer;
   color: var(--v2-ink-2);
-  transition: background-color 140ms ease, color 140ms ease;
+  transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
 }
-.v2-turn-fold:hover {
-  background: var(--v2-quiet-fill);
-  color: var(--v2-ink-1);
+.v2-turn-fold > .v2-exp-fold-chev {
+  color: inherit;
+}
+@media (hover: hover) {
+  .v2-turn-fold:hover {
+    background: var(--v2-surface-2);
+    border-color: var(--v2-border-strong);
+    color: var(--v2-ink-1);
+  }
+}
+.v2-turn-fold:focus-visible {
+  outline: 2px solid var(--v2-accent);
+  outline-offset: 2px;
+}
+.v2-turn-fold:active {
+  background: var(--v2-cell);
+  border-color: var(--v2-unit-line-focus);
 }
 .v2-turn-fold-text {
   flex: 1;
@@ -1765,15 +1803,6 @@ body,
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-}
-.v2-turn-fold-hint {
-  flex: none;
-  font: var(--v2-type-meta);
-  letter-spacing: var(--v2-track-meta);
-  color: var(--v2-ink-3);
-}
-.v2-turn-fold:hover .v2-turn-fold-hint {
-  color: var(--v2-ink-2);
 }
 .v2-verdict-body.is-collapsible {
   padding: 6px 10px;
@@ -2846,7 +2875,6 @@ body,
   overflow-x: auto;
   overflow-y: hidden;
   -webkit-overflow-scrolling: touch;
-  scrollbar-width: thin;
 }
 .v2-drill-stage .myl-math.app-math-display:first-child {
   margin-top: 0;
@@ -3847,13 +3875,6 @@ body,
   font: var(--v2-type-code);
   font-variant-ligatures: none;
   color: var(--v2-ink-2);
-  scrollbar-width: thin;
-  scrollbar-color: transparent transparent;
-  transition: scrollbar-color 180ms ease;
-}
-.myl-code:hover pre,
-.myl-code:focus-within pre {
-  scrollbar-color: color-mix(in srgb, var(--v2-fg) 18%, transparent) transparent;
 }
 .myl-code::before,
 .myl-code::after {
@@ -4106,7 +4127,6 @@ body,
   /* A wide formula scrolls inside its own row instead of pushing the card sideways. */
   overflow-x: auto;
   overflow-y: hidden;
-  scrollbar-width: thin;
 }
 .v2-mcq-badge {
   flex: none;
@@ -4965,7 +4985,6 @@ body,
   overflow-wrap: anywhere;
   overflow-x: auto;
   overflow-y: hidden;
-  scrollbar-width: thin;
 }
 .v2-exp-check-context .katex,
 [data-theme="dark"] .v2-exp-check-context .katex {
@@ -5111,7 +5130,6 @@ body,
   overflow-wrap: anywhere;
   overflow-x: auto;
   overflow-y: hidden;
-  scrollbar-width: thin;
 }
 /* Choices are full-width ledger rows: one hairline between each, no boxes, plain numerals in a
  * fixed column. The rows bleed to the card's edges so hover and verdict fills read as whole rows. */
@@ -5195,7 +5213,6 @@ body,
   overflow-wrap: anywhere;
   overflow-x: auto;
   overflow-y: hidden;
-  scrollbar-width: thin;
 }
 
 /* "I don't know": a quieter row under the ledger. Its "?" sits in the choices' numeral column and its
@@ -5343,7 +5360,6 @@ body,
   overflow-wrap: anywhere;
   overflow-x: auto;
   overflow-y: hidden;
-  scrollbar-width: thin;
 }
 .v2-exp-branch-title {
   font: var(--v2-type-body-sm);
@@ -5406,6 +5422,7 @@ body,
   }
 }
 @media (pointer: coarse) {
+  .v2-turn-fold,
   .v2-exp-fold {
     min-height: 44px;
   }
@@ -5429,6 +5446,7 @@ body,
   }
 }
 @media (prefers-reduced-motion: reduce) {
+  .v2-turn-fold,
   .v2-exp-pip,
   .v2-exp-choice-mark,
   .v2-exp-fold-chev {
