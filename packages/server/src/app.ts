@@ -7,6 +7,7 @@ import { serveStatic } from "@hono/node-server/serve-static";
 import {
   activeMs,
   addMark,
+  consumeSseStream,
   currentRun,
   EventError,
   makeEvent,
@@ -6039,20 +6040,9 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
           return data;
         }
         if (ct.includes("text/event-stream") && res.body) {
-          const reader = res.body.getReader();
-          const decoder = new TextDecoder();
-          let sseBuf = "";
           let capturedDone: unknown = undefined;
           let capturedError: string | null = null;
-          const handleFrame = (frame: string) => {
-            let evName = "message";
-            const dataLines: string[] = [];
-            for (const line of frame.split(/\r?\n/)) {
-              if (line.startsWith("event:")) evName = line.slice(6).trim();
-              else if (line.startsWith("data:")) dataLines.push(line.slice(5).trimStart());
-            }
-            if (dataLines.length === 0) return;
-            const rawData = dataLines.join("\n");
+          await consumeSseStream(res.body, ({ event: evName, data: rawData }) => {
             if (evName === "delta") {
               try {
                 const parsed = JSON.parse(rawData) as { text?: string };
@@ -6088,33 +6078,7 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
                 capturedError = "Turn failed";
               }
             }
-          };
-          const drainBuf = (flush = false) => {
-            let idx = sseBuf.search(/\r?\n\r?\n/);
-            while (idx !== -1) {
-              const frame = sseBuf.slice(0, idx);
-              const delim = sseBuf.slice(idx).match(/^\r?\n\r?\n/)?.[0].length ?? 2;
-              sseBuf = sseBuf.slice(idx + delim);
-              if (frame.trim()) handleFrame(frame);
-              idx = sseBuf.search(/\r?\n\r?\n/);
-            }
-            if (flush && sseBuf.trim()) {
-              handleFrame(sseBuf);
-              sseBuf = "";
-            }
-          };
-          try {
-            while (true) {
-              const { value, done } = await reader.read();
-              if (done) break;
-              sseBuf += decoder.decode(value, { stream: true });
-              drainBuf(false);
-            }
-            sseBuf += decoder.decode();
-            drainBuf(true);
-          } finally {
-            reader.releaseLock();
-          }
+          });
           if (capturedDone !== undefined) {
             if (workAc.signal.aborted) {
               store.failTurnRequest(attemptId, turnId);

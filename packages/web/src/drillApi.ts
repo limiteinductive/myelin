@@ -1,5 +1,5 @@
 // Typed client for Myelin v2 Drill (RWKV-Instant + ExerciseV2 Coach) and Progress APIs.
-import type { Depth, Grade } from "@myelin/core";
+import { consumeSseStream, type Depth, type Grade } from "@myelin/core";
 import type { InlineAnnotation } from "./annotate.js";
 import { SendError } from "./sync.js";
 
@@ -429,20 +429,8 @@ async function reqStream<T>(
         return (await r.json()) as T;
       }
 
-      const reader = r.body.getReader();
-      const decoder = new TextDecoder();
-      let buf = "";
       let donePayload: T | undefined;
-
-      const processFrame = (frame: string) => {
-        let eventName = "message";
-        const dataLines: string[] = [];
-        for (const rawLine of frame.split(/\r?\n/)) {
-          if (rawLine.startsWith("event:")) eventName = rawLine.slice(6).trim();
-          else if (rawLine.startsWith("data:")) dataLines.push(rawLine.slice(5).trimStart());
-        }
-        if (dataLines.length === 0) return;
-        const rawData = dataLines.join("\n");
+      await consumeSseStream(r.body, ({ event: eventName, data: rawData }) => {
         if (eventName === "delta") {
           try {
             const parsed = JSON.parse(rawData) as { text?: string };
@@ -474,27 +462,7 @@ async function reqStream<T>(
           // Server-emitted error is terminal (not a transport drop): use 500 so reconnect loop doesn't retry it.
           throw new SendError(msg, 500);
         }
-      };
-
-      try {
-        while (true) {
-          const { value, done } = await reader.read();
-          if (done) break;
-          buf += decoder.decode(value, { stream: true });
-          let splitIdx = buf.search(/\r?\n\r?\n/);
-          while (splitIdx !== -1) {
-            const frame = buf.slice(0, splitIdx);
-            const delim = buf.slice(splitIdx).match(/^\r?\n\r?\n/)?.[0].length ?? 2;
-            buf = buf.slice(splitIdx + delim);
-            if (frame.trim()) processFrame(frame);
-            splitIdx = buf.search(/\r?\n\r?\n/);
-          }
-        }
-        buf += decoder.decode();
-        if (buf.trim()) processFrame(buf);
-      } finally {
-        reader.releaseLock();
-      }
+      });
 
       if (donePayload === undefined) {
         throw new SendError("Stream ended before response completed.", 502);
