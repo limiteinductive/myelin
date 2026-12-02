@@ -104,6 +104,7 @@ export interface StoredTurnDto {
   kind?: "clarify" | "starter";
   question?: string;
   check?: ExploreCheck;
+  check_context?: string;
   checks?: ExploreCheck[];
   branches?: (string | ExploreBranch)[];
   failed?: boolean;
@@ -179,6 +180,7 @@ export interface SavedExploration {
     coach: string;
     question?: string;
     check?: ExploreCheck;
+    check_context?: string;
     checks?: ExploreCheck[];
     branches?: (string | ExploreBranch)[];
     added?: AddedUnit[];
@@ -194,6 +196,7 @@ export interface ExploreResponse {
   message: string;
   question?: string;
   check?: ExploreCheck;
+  check_context?: string;
   checks?: ExploreCheck[];
   branches?: (string | ExploreBranch)[];
   added_units: AddedUnit[];

@@ -403,7 +403,7 @@ function AddedUnitsList(props: {
               setFolded((v) => !v);
             }}
           >
-            <span class="v2-exp-fold-chev" aria-hidden="true">▸</span>
+            <FoldChevron />
             <span>{summaryLabel()}</span>
           </button>
         </Show>
@@ -437,11 +437,72 @@ function AddedUnitsList(props: {
   );
 }
 
-const CHECK_DIFFICULTY_LABEL: Record<ExploreCheckDifficulty, string> = {
-  easy: "Warm-up",
-  medium: "Core",
-  hard: "Stretch",
-};
+/** Sentinel `picked_id` for a check the learner settled with "I don't know" (no choice picked). */
+const CHECK_IDK_ID = "__idk__";
+const CHECK_IDK_TEXT = "I don't know";
+
+/** Thin-stroke disclosure chevron (points right; CSS rotates it for the open / collapse states). */
+function FoldChevron() {
+  return (
+    <svg
+      class="v2-exp-fold-chev"
+      width="12"
+      height="12"
+      viewBox="0 0 12 12"
+      fill="none"
+      stroke="currentColor"
+      stroke-width="1.5"
+      stroke-linecap="round"
+      stroke-linejoin="round"
+      aria-hidden="true"
+    >
+      <path d="M4.5 2.75 7.75 6 4.5 9.25" />
+    </svg>
+  );
+}
+
+function CheckGlyph() {
+  return (
+    <svg class="v2-exp-glyph" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+      <path d="M3.4 8.5l3 3 6.2-6.8" />
+    </svg>
+  );
+}
+
+function CrossGlyph() {
+  return (
+    <svg class="v2-exp-glyph" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+      <path d="M4.4 4.4l7.2 7.2M11.6 4.4l-7.2 7.2" />
+    </svg>
+  );
+}
+
+/**
+ * One step in the check switcher: its number while open, a check when right, a cross when missed.
+ * The active step is the solid one. `compact` is the smaller, numberless form in the folded bar.
+ */
+function CheckPip(props: { index: number; correct: boolean | undefined; active?: boolean; compact?: boolean }) {
+  return (
+    <span
+      class={{
+        "v2-exp-pip": true,
+        "is-active": Boolean(props.active),
+        "is-correct": props.correct === true,
+        "is-wrong": props.correct === false,
+      }}
+      aria-hidden="true"
+    >
+      <Switch fallback={<Show when={!props.compact}>{props.index + 1}</Show>}>
+        <Match when={props.correct === true}>
+          <CheckGlyph />
+        </Match>
+        <Match when={props.correct === false}>
+          <CrossGlyph />
+        </Match>
+      </Switch>
+    </span>
+  );
+}
 
 function normalizeBeatChecks(checks?: readonly ExploreCheck[], legacyCheck?: ExploreCheck): ExploreCheck[] {
   const raw = checks && checks.length > 0 ? checks : legacyCheck ? [legacyCheck] : [];
@@ -501,28 +562,42 @@ function markCapturedCheckResultsSent(beats: Beat[], captured: readonly Captured
   }
 }
 
-/**
- * Shared Exploration & Post-Rep turn affordances (Fable 5.2 spec):
- * 1. Switchable multi-MCQ micro-check deck (`checks[]`, easy -> medium -> hard) inside `.v2-exp-check`
- *    with tick switcher, difficulty-clustered bars, stacked grid panels (zero layout jump), and 0ms feedback.
- * 2. Full-width ruled branches list (`branches[]` with title + 1-line detail) on the latest settled beat.
- */
 const ASK_WHY_PAIR_RE = /^Why is "([\s\S]+)" right rather than "([\s\S]+)"\?$/;
+const ASK_WHY_RIGHT_RE = /^Why is "([\s\S]+)" right\?$/;
 const ASK_WHY_SINGLE_RE = /^Can you explain why "([\s\S]+)" wasn't right\?$/;
 
-function buildAskWhyPrompt(choice: ExploreCheckChoice, correctChoice: ExploreCheckChoice | null): string {
-  return correctChoice
-    ? `Why is "${correctChoice.text}" right rather than "${choice.text}"?`
-    : `Can you explain why "${choice.text}" wasn't right?`;
+/** `picked` is null when the learner chose "I don't know": the question is then only about the right answer. */
+function buildAskWhyPrompt(
+  picked: ExploreCheckChoice | null,
+  correctChoice: ExploreCheckChoice | null,
+): string | null {
+  if (picked && correctChoice) return `Why is "${correctChoice.text}" right rather than "${picked.text}"?`;
+  if (correctChoice) return `Why is "${correctChoice.text}" right?`;
+  if (picked) return `Can you explain why "${picked.text}" wasn't right?`;
+  return null;
 }
 
-function parseAskWhy(user: string): { right?: string; picked: string } | null {
+function parseAskWhy(user: string): { right?: string; picked?: string } | null {
   const trimmed = user.trim();
   const pair = ASK_WHY_PAIR_RE.exec(trimmed);
   if (pair && pair[1] && pair[2]) return { right: pair[1], picked: pair[2] };
+  const right = ASK_WHY_RIGHT_RE.exec(trimmed);
+  if (right && right[1]) return { right: right[1] };
   const single = ASK_WHY_SINGLE_RE.exec(trimmed);
   if (single && single[1]) return { picked: single[1] };
   return null;
+}
+
+/**
+ * The right choice's `why` is written as praise for picking it ("Correct — ..."). After "I don't know"
+ * nobody picked it, so the verdict word is dropped and only the reason is shown.
+ */
+const WHY_VERDICT_LEAD_RE = /^(?:correct|right|yes|exactly)(?:\s*[—–]\s*|\s+-\s+|[:,.!]+\s+|[.!]*$)/i;
+
+function neutralWhy(why: string): string {
+  const reason = why.trim().replace(WHY_VERDICT_LEAD_RE, "");
+  if (!reason) return "This is the right answer.";
+  return reason.charAt(0).toUpperCase() + reason.slice(1);
 }
 
 function LearnerSaid(props: { text: string; onDblClick?: (() => void) | undefined }) {
@@ -547,18 +622,36 @@ function LearnerSaid(props: { text: string; onDblClick?: (() => void) | undefine
               </div>
             )}
           </Show>
-          <div class="v2-beat-ask-row is-picked">
-            <span class="v2-beat-ask-mark" aria-hidden="true">×</span>
-            <span class="v2-beat-ask-text">{inline(parsed().picked)}</span>
-          </div>
+          <Show when={parsed().picked}>
+            {(pickedText) => (
+              <div class="v2-beat-ask-row is-picked">
+                <span class="v2-beat-ask-mark" aria-hidden="true">×</span>
+                <span class="v2-beat-ask-text">{inline(pickedText())}</span>
+              </div>
+            )}
+          </Show>
         </div>
       )}
     </Show>
   );
 }
 
+/**
+ * Shared Exploration & Post-Rep turn affordances:
+ * 1. The check deck (`checks[]`) inside `.v2-exp-check`: a flush-left stepper of pips switches between
+ *    checks, only the active check is rendered so the card hugs its content, and every check with
+ *    choices offers "I don't know" until it is settled.
+ * 2. Full-width ruled branches list (`branches[]` with title + 1-line detail) on the latest settled beat.
+ */
+const CHECK_DIFFICULTY_LABEL: Record<ExploreCheckDifficulty, string> = {
+  easy: "Easy",
+  medium: "Medium",
+  hard: "Hard",
+};
+
 function ExploreTurnAffordances(props: {
   check?: ExploreCheck | undefined;
+  checkContext?: string | undefined;
   checks?: readonly ExploreCheck[] | undefined;
   checkResult?: ExploreCheckResult | undefined;
   checkResults?: Record<string, ExploreCheckResult & { sent?: boolean }> | undefined;
@@ -567,6 +660,7 @@ function ExploreTurnAffordances(props: {
   isLatest: boolean;
   busy: boolean;
   onSelectChoice: (check: ExploreCheck, checkIdx: number, choice: ExploreCheckChoice) => void;
+  onDontKnow: (check: ExploreCheck, checkIdx: number) => void;
   onAskWhy: (promptText: string, hasMoreChecks: boolean) => void;
   onSelectBranch: (branchTitle: string) => void;
   onDeckInteract?: (() => void) | undefined;
@@ -633,8 +727,21 @@ function ExploreTurnAffordances(props: {
 
   let cardEl: HTMLDivElement | undefined;
   let foldBtnEl: HTMLButtonElement | undefined;
-  const tickRefs: (HTMLButtonElement | undefined)[] = [];
+  const tabRefs: (HTMLButtonElement | undefined)[] = [];
   const deckBodyId = `v2-deck-${uuidv7()}`;
+  const tabId = (idx: number) => `${deckBodyId}-tab-${idx}`;
+
+  /** Switches the shown check. Only this user-driven swap fades in; answering never re-animates the panel. */
+  const switchTo = (idx: number) => {
+    if (idx === safeActiveIdx()) return;
+    setActiveIdx(idx);
+    if (window.matchMedia?.("(prefers-reduced-motion: reduce)").matches) return;
+    requestAnimationFrame(() => {
+      cardEl
+        ?.querySelector<HTMLElement>(".v2-exp-deck-panel")
+        ?.animate?.([{ opacity: 0 }, { opacity: 1 }], { duration: 140, easing: "ease-out" });
+    });
+  };
 
   const toggleFold = (nextFolded: boolean) => {
     setUserToggledFold(true);
@@ -643,9 +750,9 @@ function ExploreTurnAffordances(props: {
       if (nextFolded) {
         foldBtnEl?.focus();
       } else {
-        const tick = tickRefs[safeActiveIdx()];
-        if (tick) {
-          tick.focus();
+        const tab = tabRefs[safeActiveIdx()];
+        if (tab?.isConnected) {
+          tab.focus();
         } else {
           cardEl?.querySelector<HTMLButtonElement>(".v2-exp-choice, .v2-exp-deck-collapse")?.focus();
         }
@@ -665,14 +772,21 @@ function ExploreTurnAffordances(props: {
     return null;
   };
 
+  /** After a keyboard answer, park focus on that check's tab so the arrow keys move on to the next one. */
   const focusAfterKeyboardAnswer = (answeredIdx: number) => {
     requestAnimationFrame(() => {
-      const nextBtn = cardEl?.querySelector<HTMLButtonElement>(`.v2-exp-deck-panel.is-active .v2-exp-check-next`);
-      if (nextBtn) {
-        nextBtn.focus();
-        return;
-      }
-      tickRefs[answeredIdx]?.focus();
+      const tab = tabRefs[answeredIdx];
+      if (tab?.isConnected) tab.focus();
+    });
+  };
+
+  /** "I don't know" leaves the card once used, so focus always moves somewhere that stays inside it. */
+  const settleDontKnow = (chk: ExploreCheck, idx: number) => {
+    props.onDontKnow(chk, idx);
+    requestAnimationFrame(() => {
+      const tab = tabRefs[idx];
+      if (tab?.isConnected) tab.focus();
+      else cardEl?.querySelector<HTMLButtonElement>(".v2-exp-choice.is-correct")?.focus();
     });
   };
 
@@ -682,11 +796,18 @@ function ExploreTurnAffordances(props: {
     const target = e.target as HTMLElement | null;
     if (target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.isContentEditable)) return;
     const digit = /^[1-4]$/.test(e.key) ? Number(e.key) : Number(/^Digit([1-4])$/.exec(e.code)?.[1] ?? 0);
-    if (digit <= 0) return;
+    const dontKnow = digit <= 0 && (e.key === "?" || e.key === "0" || e.code === "Digit0");
+    if (digit <= 0 && !dontKnow) return;
     const idx = safeActiveIdx();
     const chk = deck()[idx];
     if (!chk || !chk.choices || chk.choices.length < 2) return;
     if (resultFor(chk, idx)?.picked_id) return;
+    if (dontKnow) {
+      e.preventDefault();
+      e.stopPropagation();
+      settleDontKnow(chk, idx);
+      return;
+    }
     const choice = chk.choices[digit - 1];
     if (!choice) return;
     e.preventDefault();
@@ -706,8 +827,8 @@ function ExploreTurnAffordances(props: {
     if (next === null) return;
     e.preventDefault();
     e.stopPropagation();
-    setActiveIdx(next);
-    requestAnimationFrame(() => tickRefs[next]?.focus());
+    switchTo(next);
+    requestAnimationFrame(() => tabRefs[next]?.focus());
   };
 
   return (
@@ -715,8 +836,7 @@ function ExploreTurnAffordances(props: {
       <Show when={deck().length > 0}>
         {(() => {
           const isDeck = () => deck().length > 1;
-          const activeCheck = () => deck()[safeActiveIdx()];
-          const activeDifficulty = () => activeCheck()?.difficulty;
+          const activeDifficulty = () => deck()[safeActiveIdx()]?.difficulty;
           const showHead = () => isDeck() || !props.isLatest;
           const foldScoreText = () => {
             const list = deck();
@@ -725,8 +845,8 @@ function ExploreTurnAffordances(props: {
               if (!r?.picked_id) return "Open";
               return r.correct === true ? "Right" : "Missed";
             }
-            if (allAnswered()) return `${correctCount()} of ${list.length}`;
-            return `${answeredCount()} of ${list.length}`;
+            if (allAnswered()) return `${correctCount()} of ${list.length} right`;
+            return `${answeredCount()} of ${list.length} answered`;
           };
           return (
             <div
@@ -749,33 +869,11 @@ function ExploreTurnAffordances(props: {
                     aria-controls={deckBodyId}
                     onClick={() => toggleFold(false)}
                   >
-                    <span class="v2-exp-fold-chev" aria-hidden="true">▸</span>
-                    <span class="v2-exp-fold-label">{deck().length === 1 ? "Check" : `${deck().length} checks`}</span>
-                    <span class="v2-exp-deck-ticks" aria-hidden="true">
+                    <FoldChevron />
+                    <span class="v2-exp-fold-label">{deck().length === 1 ? "Check" : "Checks"}</span>
+                    <span class="v2-exp-pips" aria-hidden="true">
                       <For each={deck()}>
-                        {(chk, i) => {
-                          const res = () => resultFor(chk, i());
-                          const isRight = () => res()?.correct === true;
-                          const isWrong = () => res()?.correct === false;
-                          const isGroupStart = () => {
-                            const idx = i();
-                            if (idx <= 0) return false;
-                            const prev = deck()[idx - 1];
-                            return Boolean(chk.difficulty && prev?.difficulty && chk.difficulty !== prev.difficulty);
-                          };
-                          return (
-                            <span
-                              class={{
-                                "v2-exp-deck-tick": true,
-                                "is-correct": isRight(),
-                                "is-wrong": isWrong(),
-                                "is-group-start": isGroupStart(),
-                              }}
-                            >
-                              <span class="v2-exp-deck-bar" />
-                            </span>
-                          );
-                        }}
+                        {(chk, i) => <CheckPip index={i()} correct={resultFor(chk, i())?.correct} compact />}
                       </For>
                     </span>
                     <span class="v2-exp-fold-score">{foldScoreText()}</span>
@@ -785,200 +883,187 @@ function ExploreTurnAffordances(props: {
                 <Show when={showHead()}>
                   <div class="v2-exp-deck-head">
                     <Show when={isDeck()} fallback={<span class="v2-exp-deck-single-label">Check</span>}>
-                      <div class="v2-exp-deck-ticks" role="tablist" aria-label="Quick checks">
+                      <div class="v2-exp-deck-tabs" role="tablist" aria-label="Quick checks">
                         <For each={deck()}>
                           {(chk, i) => {
                             const res = () => resultFor(chk, i());
                             const isActive = () => safeActiveIdx() === i();
-                            const isRight = () => res()?.correct === true;
-                            const isWrong = () => res()?.correct === false;
-                            const isGroupStart = () => {
-                              const idx = i();
-                              if (idx <= 0) return false;
-                              const prev = deck()[idx - 1];
-                              return Boolean(chk.difficulty && prev?.difficulty && chk.difficulty !== prev.difficulty);
-                            };
                             const label = () => {
-                              const diff = chk.difficulty ? `, ${CHECK_DIFFICULTY_LABEL[chk.difficulty].toLowerCase()}` : "";
-                              const state = isRight()
-                                ? "answered correctly"
-                                : isWrong()
-                                  ? "answered incorrectly"
-                                  : "unanswered";
-                              return `Check ${i() + 1} of ${deck().length}${diff}, ${state}`;
+                              const state =
+                                res()?.correct === true
+                                  ? "answered correctly"
+                                  : res()?.correct === false
+                                    ? "missed"
+                                    : "unanswered";
+                              return `Check ${i() + 1} of ${deck().length}, ${state}`;
                             };
                             return (
                               <button
                                 ref={(el) => {
-                                  tickRefs[i()] = el;
+                                  tabRefs[i()] = el;
                                 }}
+                                id={tabId(i())}
                                 type="button"
                                 role="tab"
                                 aria-selected={isActive() ? "true" : "false"}
+                                aria-controls={deckBodyId}
                                 aria-label={label()}
-                                title={label()}
                                 tabindex={isActive() ? 0 : -1}
-                                class={{
-                                  "v2-exp-deck-tick": true,
-                                  "is-active": isActive(),
-                                  "is-correct": isRight(),
-                                  "is-wrong": isWrong(),
-                                  "is-group-start": isGroupStart(),
-                                }}
-                                onClick={() => setActiveIdx(i())}
+                                class="v2-exp-deck-tab"
+                                onClick={() => switchTo(i())}
                                 onKeyDown={(e) => handleTickKeyDown(e, i())}
                               >
-                                <span class="v2-exp-deck-bar" aria-hidden="true" />
+                                <CheckPip index={i()} correct={res()?.correct} active={isActive()} />
                               </button>
                             );
                           }}
                         </For>
                       </div>
                     </Show>
-                    <div class="v2-exp-deck-head-right">
-                      <Show when={isDeck() && activeDifficulty()}>
-                        {(diff) => <span class="v2-exp-deck-level">{CHECK_DIFFICULTY_LABEL[diff()]}</span>}
-                      </Show>
-                      <Show when={!props.isLatest}>
-                        <button
-                          type="button"
-                          class="v2-exp-deck-collapse"
-                          aria-expanded="true"
-                          aria-controls={deckBodyId}
-                          aria-label="Collapse checks"
-                          title="Collapse checks"
-                          onClick={() => toggleFold(true)}
-                        >
-                          <span class="v2-exp-fold-chev" aria-hidden="true">▸</span>
-                        </button>
-                      </Show>
-                    </div>
+                    <Show when={activeDifficulty()}>
+                      {(diff) => <span class="v2-exp-deck-level">{CHECK_DIFFICULTY_LABEL[diff()]}</span>}
+                    </Show>
+                    <Show when={!props.isLatest}>
+                      <button
+                        type="button"
+                        class="v2-exp-deck-collapse"
+                        aria-expanded="true"
+                        aria-controls={deckBodyId}
+                        aria-label="Collapse checks"
+                        data-tip="Collapse"
+                        onClick={() => toggleFold(true)}
+                      >
+                        <FoldChevron />
+                      </button>
+                    </Show>
                   </div>
                 </Show>
 
-                <div id={deckBodyId} class={{ "v2-exp-deck-panels": isDeck() }}>
-                <For each={deck()}>
-                  {(chk, i) => {
-                    const isActive = () => safeActiveIdx() === i();
-                    const choices = () => chk.choices ?? [];
-                    const hasChoices = () => choices().length >= 2;
-                    const res = () => resultFor(chk, i());
-                    const pickedId = () => res()?.picked_id ?? null;
-                    const settled = () => Boolean(pickedId());
-                    const selectedChoice = () => choices().find((c) => c.id === pickedId()) ?? null;
-                    const correctChoice = () => choices().find((c) => c.id === chk.answer_id) ?? null;
-                    const nextIdx = () => nextUnansweredIndex(i());
+                <Show when={props.checkContext}>
+                  {(ctx) => (
+                    <div class="v2-exp-check-context" data-citable="true">
+                      {inline(ctx())}
+                    </div>
+                  )}
+                </Show>
 
-                    return (
-                      <div
-                        class={{
-                          "v2-exp-deck-panel": true,
-                          "is-active": isActive(),
-                          "is-settled": settled(),
-                        }}
-                        role={isDeck() ? "tabpanel" : undefined}
-                        aria-hidden={isDeck() && !isActive() ? "true" : undefined}
-                        inert={isDeck() && !isActive()}
-                      >
-                        <div class="v2-exp-check-prompt" data-citable="true">
-                          {inline(chk.prompt)}
-                        </div>
-                        <Show when={hasChoices()}>
-                          <div class="v2-exp-choices" role="group" aria-label="Quick check choices">
-                            <For each={choices()}>
-                              {(ch, cIdx) => {
-                                const isPicked = () => pickedId() === ch.id;
-                                const isCorrect = () => chk.answer_id === ch.id;
-                                const isWrongPick = () => settled() && isPicked() && !isCorrect();
-                                const showCorrect = () => settled() && isCorrect();
-                                return (
-                                  <button
-                                    type="button"
-                                    class={{
-                                      "v2-exp-choice": true,
-                                      "is-selected": isPicked(),
-                                      "is-correct": showCorrect(),
-                                      "is-wrong": isWrongPick(),
-                                    }}
-                                    aria-disabled={settled() ? "true" : undefined}
-                                    onClick={(e) => {
-                                      if (settled()) return;
-                                      props.onSelectChoice(chk, i(), ch);
-                                      if (e.detail === 0) focusAfterKeyboardAnswer(i());
-                                    }}
-                                  >
-                                    <span class="v2-exp-choice-mark" aria-hidden="true">
-                                      <Show
-                                        when={showCorrect()}
-                                        fallback={
-                                          <Show when={isWrongPick()} fallback={<span class="v2-exp-choice-num">{cIdx() + 1}</span>}>
-                                            <span class="v2-exp-choice-x">×</span>
-                                          </Show>
-                                        }
+                <div id={deckBodyId} class="v2-exp-deck-body">
+                  <For each={deck()}>
+                    {(chk, i) => {
+                      const isActive = () => safeActiveIdx() === i();
+                      const choices = () => chk.choices ?? [];
+                      const hasChoices = () => choices().length >= 2;
+                      const res = () => resultFor(chk, i());
+                      const pickedId = () => res()?.picked_id ?? null;
+                      const settled = () => Boolean(pickedId());
+                      const selectedChoice = () => choices().find((c) => c.id === pickedId()) ?? null;
+                      const correctChoice = () => choices().find((c) => c.id === chk.answer_id) ?? null;
+                      const isRight = () => Boolean(selectedChoice()) && pickedId() === chk.answer_id;
+                      const whyText = () => {
+                        const picked = selectedChoice();
+                        if (picked) return picked.why;
+                        const right = correctChoice();
+                        return right ? neutralWhy(right.why) : "";
+                      };
+                      const askPrompt = () => (isRight() ? null : buildAskWhyPrompt(selectedChoice(), correctChoice()));
+                      const askedBeat = () => {
+                        const prompt = askPrompt();
+                        return prompt ? laterBeatForPrompt(prompt) : undefined;
+                      };
+                      const isAskingThis = () => Boolean(askedBeat()?.pending);
+                      const alreadyAnswered = () => Boolean(askedBeat() && !askedBeat()?.pending);
+                      const showAskBtn = () =>
+                        askPrompt() !== null && !alreadyAnswered() && (!props.busy || isAskingThis());
+
+                      return (
+                        <Show when={isActive()}>
+                          <div
+                            class={{ "v2-exp-deck-panel": true, "is-settled": settled() }}
+                            role={isDeck() ? "tabpanel" : undefined}
+                            aria-labelledby={isDeck() ? tabId(i()) : undefined}
+                          >
+                            <div class="v2-exp-check-prompt" data-citable="true">
+                              {inline(chk.prompt)}
+                            </div>
+                            <Show when={hasChoices()}>
+                              <div class="v2-exp-choices" role="group" aria-label="Quick check choices">
+                                <For each={choices()}>
+                                  {(ch, cIdx) => {
+                                    const isPicked = () => pickedId() === ch.id;
+                                    const isCorrect = () => chk.answer_id === ch.id;
+                                    const isWrongPick = () => settled() && isPicked() && !isCorrect();
+                                    const showCorrect = () => settled() && isCorrect();
+                                    return (
+                                      <button
+                                        type="button"
+                                        class={{
+                                          "v2-exp-choice": true,
+                                          "is-selected": isPicked(),
+                                          "is-correct": showCorrect(),
+                                          "is-wrong": isWrongPick(),
+                                        }}
+                                        aria-disabled={settled() ? "true" : undefined}
+                                        onClick={(e) => {
+                                          if (settled()) return;
+                                          props.onSelectChoice(chk, i(), ch);
+                                          if (e.detail === 0) focusAfterKeyboardAnswer(i());
+                                        }}
                                       >
-                                        <svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
-                                          <path d="M3.2 8.4l3.2 3.2 6.4-7" />
-                                        </svg>
-                                      </Show>
-                                    </span>
-                                    <span class="v2-exp-choice-text" data-citable="true">
-                                      {inline(ch.text)}
-                                    </span>
-                                  </button>
-                                );
-                              }}
-                            </For>
-                          </div>
-                          <Show when={settled() && selectedChoice()}>
-                            {(sel) => {
-                              const isRight = () => sel().id === chk.answer_id;
-                              const askPrompt = () => buildAskWhyPrompt(sel(), correctChoice());
-                              const askedBeat = () => (isRight() ? undefined : laterBeatForPrompt(askPrompt()));
-                              const isAskingThis = () => Boolean(askedBeat()?.pending);
-                              const alreadyAnswered = () => Boolean(askedBeat() && !askedBeat()?.pending);
-                              const showAskBtn = () => !isRight() && !alreadyAnswered() && (!props.busy || isAskingThis());
-                              return (
-                                <div class={{ "v2-exp-check-why": true, "is-right": isRight(), "is-wrong": !isRight() }} data-citable="true">
-                                  <span class="v2-exp-check-why-text">{inline(sel().why)}</span>
-                                  <Show when={showAskBtn() || nextIdx() !== null}>
-                                    <div class="v2-exp-check-actions">
-                                      <Show when={showAskBtn()}>
-                                        <button
-                                          type="button"
-                                          class="v2-exp-check-ask"
-                                          disabled={isAskingThis()}
-                                          onClick={() => {
-                                            if (props.busy) return;
-                                            props.onAskWhy(askPrompt(), nextIdx() !== null);
-                                          }}
-                                        >
-                                          {isAskingThis() ? "Asking…" : "Ask why"}
-                                        </button>
-                                      </Show>
-                                      <Show when={nextIdx() !== null}>
-                                        <button
-                                          type="button"
-                                          class="v2-exp-check-ask v2-exp-check-next"
-                                          onClick={() => {
-                                            const target = nextIdx();
-                                            if (target !== null) setActiveIdx(target);
-                                          }}
-                                        >
-                                          Next check →
-                                        </button>
-                                      </Show>
-                                    </div>
+                                        <span class="v2-exp-choice-mark" aria-hidden="true">
+                                          <Switch fallback={cIdx() + 1}>
+                                            <Match when={showCorrect()}>
+                                              <CheckGlyph />
+                                            </Match>
+                                            <Match when={isWrongPick()}>
+                                              <CrossGlyph />
+                                            </Match>
+                                          </Switch>
+                                        </span>
+                                        <span class="v2-exp-choice-text" data-citable="true">
+                                          {inline(ch.text)}
+                                        </span>
+                                      </button>
+                                    );
+                                  }}
+                                </For>
+                              </div>
+                              <Show when={!settled()}>
+                                <button type="button" class="v2-exp-idk" onClick={() => settleDontKnow(chk, i())}>
+                                  <span class="v2-exp-choice-mark" aria-hidden="true">?</span>
+                                  <span>{CHECK_IDK_TEXT}</span>
+                                </button>
+                              </Show>
+                              <Show when={settled() && (whyText() || showAskBtn())}>
+                                <div
+                                  class={{ "v2-exp-check-why": true, "is-right": isRight() }}
+                                  data-citable="true"
+                                >
+                                  <Show when={whyText()}>
+                                    <p class="v2-exp-check-why-text">{inline(whyText())}</p>
+                                  </Show>
+                                  <Show when={showAskBtn()}>
+                                    <button
+                                      type="button"
+                                      class="v2-exp-check-ask"
+                                      disabled={isAskingThis()}
+                                      onClick={() => {
+                                        const prompt = askPrompt();
+                                        if (props.busy || !prompt) return;
+                                        props.onAskWhy(prompt, nextUnansweredIndex(i()) !== null);
+                                      }}
+                                    >
+                                      {isAskingThis() ? "Asking…" : "Ask why"}
+                                    </button>
                                   </Show>
                                 </div>
-                              );
-                            }}
-                          </Show>
+                              </Show>
+                            </Show>
+                          </div>
                         </Show>
-                      </div>
-                    );
-                  }}
-                </For>
-              </div>
+                      );
+                    }}
+                  </For>
+                </div>
               </Show>
             </div>
           );
@@ -999,7 +1084,6 @@ function ExploreTurnAffordances(props: {
                     {(detail) => <span class="v2-exp-branch-detail">{inline(detail())}</span>}
                   </Show>
                 </span>
-                <span class="v2-exp-branch-arrow" aria-hidden="true">→</span>
               </button>
             )}
           </For>
@@ -2231,6 +2315,7 @@ export function DrillView() {
         message: string;
         question?: string;
         check?: ExploreCheck;
+        checkContext?: string;
         checks?: ExploreCheck[];
         branches?: (string | ExploreBranch)[];
         added: AddedUnit[];
@@ -2294,6 +2379,7 @@ export function DrillView() {
         message: res.message,
         ...(res.question ? { question: res.question } : {}),
         ...(res.check ? { check: res.check } : {}),
+        ...(res.check_context ? { checkContext: res.check_context } : {}),
         ...(res.checks && res.checks.length > 0 ? { checks: res.checks } : {}),
         ...(res.branches && res.branches.length > 0 ? { branches: res.branches } : {}),
         added: res.added_units,
@@ -2574,6 +2660,7 @@ export function DrillView() {
       const message = out.kind === "drill" ? out.res.message : out.message;
       const question = out.kind === "explore" ? out.question : undefined;
       const check = out.kind === "explore" ? out.check : undefined;
+      const checkContext = out.kind === "explore" ? out.checkContext : undefined;
       const checks = out.kind === "explore" ? out.checks : undefined;
       const branches = out.kind === "explore" ? out.branches : undefined;
       const annotations = out.kind === "drill" ? out.res.annotations : undefined;
@@ -2587,6 +2674,7 @@ export function DrillView() {
         coach: message,
         ...(question ? { question } : {}),
         ...(check ? { check } : {}),
+        ...(checkContext ? { checkContext } : {}),
         ...(checks && checks.length > 0 ? { checks } : {}),
         ...(branches && branches.length > 0 ? { branches } : {}),
         ...(annotations && annotations.length > 0 ? { annotations } : {}),
@@ -2784,6 +2872,7 @@ export function DrillView() {
       const message = out.kind === "drill" ? out.res.message : out.message;
       const question = out.kind === "explore" ? out.question : undefined;
       const check = out.kind === "explore" ? out.check : undefined;
+      const checkContext = out.kind === "explore" ? out.checkContext : undefined;
       const checks = out.kind === "explore" ? out.checks : undefined;
       const branches = out.kind === "explore" ? out.branches : undefined;
       const annotations = out.kind === "drill" ? out.res.annotations : undefined;
@@ -2800,6 +2889,7 @@ export function DrillView() {
             coach: message,
             ...(question ? { question } : {}),
             ...(check ? { check } : {}),
+            ...(checkContext ? { checkContext } : {}),
             ...(checks && checks.length > 0 ? { checks } : {}),
             ...(branches && branches.length > 0 ? { branches } : {}),
             ...(annotations && annotations.length > 0 ? { annotations } : {}),
@@ -3211,7 +3301,7 @@ export function DrillView() {
     beatIdx: number,
     chk: ExploreCheck,
     checkIdx: number,
-    choice: ExploreCheckChoice,
+    choice: ExploreCheckChoice | null, // null = "I don't know"
   ) => {
     const ownerKey = sessionKey();
     const checkId = chk.id ?? `c${checkIdx + 1}`;
@@ -3225,9 +3315,9 @@ export function DrillView() {
         check_id: checkId,
         ...(chk.difficulty ? { difficulty: chk.difficulty } : {}),
         prompt: chk.prompt,
-        picked_id: choice.id,
-        picked_text: choice.text,
-        ...(chk.answer_id ? { correct: choice.id === chk.answer_id } : {}),
+        picked_id: choice ? choice.id : CHECK_IDK_ID,
+        picked_text: choice ? choice.text : CHECK_IDK_TEXT,
+        ...(choice ? (chk.answer_id ? { correct: choice.id === chk.answer_id } : {}) : { correct: false }),
         ...(correctChoice ? { answer_text: correctChoice.text } : {}),
         sent: false,
       };
@@ -3387,6 +3477,7 @@ export function DrillView() {
         coach: coachMessage,
         ...(res.question ? { question: res.question } : {}),
         ...(res.check ? { check: res.check } : {}),
+        ...(res.check_context ? { checkContext: res.check_context } : {}),
         ...(res.checks && res.checks.length > 0 ? { checks: res.checks } : {}),
         ...(res.branches && res.branches.length > 0 ? { branches: res.branches } : {}),
         ...(res.added_units.length > 0 ? { added: res.added_units } : {}),
@@ -3535,6 +3626,7 @@ export function DrillView() {
               coach: t.coach,
               ...(t.question ? { question: t.question } : {}),
               ...(t.check ? { check: t.check } : {}),
+              ...(t.check_context ? { checkContext: t.check_context } : {}),
               ...(t.checks && t.checks.length > 0 ? { checks: t.checks } : {}),
               ...(t.branches && t.branches.length > 0 ? { branches: t.branches } : {}),
               ...(t.added && t.added.length > 0 ? { added: t.added } : {}),
@@ -4693,6 +4785,7 @@ export function DrillView() {
                         <Show when={isExploreMode() && !beat.pending && !failed()}>
                           <ExploreTurnAffordances
                             check={beat.check}
+                            checkContext={beat.checkContext}
                             checks={beat.checks}
                             checkResult={beat.checkResult}
                             checkResults={beat.checkResults}
@@ -4701,6 +4794,7 @@ export function DrillView() {
                             isLatest={idx() === beats().length - 1}
                             busy={busy()}
                             onSelectChoice={(chk, cIdx, choice) => selectBeatCheckChoice("beats", idx(), chk, cIdx, choice)}
+                            onDontKnow={(chk, cIdx) => selectBeatCheckChoice("beats", idx(), chk, cIdx, null)}
                             onAskWhy={(qText, hasMore) => void submitBeat(qText, { fromDeck: hasMore })}
                             onSelectBranch={(branchTitle) => void submitBeat(branchTitle)}
                             onDeckInteract={noteDeckInteract}
@@ -4828,6 +4922,7 @@ export function DrillView() {
                         <Show when={!beat.pending && !failed()}>
                           <ExploreTurnAffordances
                             check={beat.check}
+                            checkContext={beat.checkContext}
                             checks={beat.checks}
                             checkResult={beat.checkResult}
                             checkResults={beat.checkResults}
@@ -4836,6 +4931,7 @@ export function DrillView() {
                             isLatest={idx() === postBeats().length - 1}
                             busy={postBusy()}
                             onSelectChoice={(chk, cIdx, choice) => selectBeatCheckChoice("post", idx(), chk, cIdx, choice)}
+                            onDontKnow={(chk, cIdx) => selectBeatCheckChoice("post", idx(), chk, cIdx, null)}
                             onAskWhy={(qText, hasMore) => void sendPostFollowUp(undefined, qText, { fromDeck: hasMore })}
                             onSelectBranch={(branchTitle) => void sendPostFollowUp(undefined, branchTitle)}
                             onDeckInteract={noteDeckInteract}

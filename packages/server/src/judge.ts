@@ -324,6 +324,8 @@ export interface ExploreResult {
   question?: string | undefined;
   /** Optional legacy single micro-check (mirrors `checks[0]` when present). */
   check?: ExploreCheck | undefined;
+  /** Optional shared setup/stem pinned visibly across all checks in the deck when they share an expression or scenario. */
+  check_context?: string | undefined;
   /** Optional switchable deck of 1-5 ungraded inline micro-checks (easy -> medium -> hard). */
   checks?: ExploreCheck[] | undefined;
   /** Optional 0-3 parked follow-up branches ({ title, detail? }) kept out of prose until pulled by the learner. */
@@ -1279,8 +1281,9 @@ Contracts:
 {"message": string, "speech_act": "attempt"|"clarification_question"|"give_up", "closed": boolean, "demonstrated": boolean, "observations": [{"criterion_id": string, "judgment": "met"|"contradicted"|"open", "quote": string|null, "equivalent_proof": boolean|null}], "ambiguous_request": string|null, "help_given": "none"|"nudge"|"step"|"solution", "quality": "fluent"|"solid"|"hesitant"|null, "annotations": [{"quote": string, "note": string, "kind": "slip"|"question"|"move"}], "habit_observed": string|null, "rep_fix": {"reworded_unit": string|null, "improved_prompt": string|null, "recommended_grade": "again"|"hard"|"good"|"easy"|null}|null}`;
 
 const EXPLORE_AFFORDANCE_SCHEMA = `Return ONE raw JSON object (no markdown code fence) with "message" FIRST so prose streams immediately:
-{"message": string, "checks": [{"difficulty": "easy"|"medium"|"hard", "prompt": string, "choices": [{"id": "a"|"b"|"c", "text": string, "why": string}], "answer_id": "a"|"b"|"c"}], "branches": [{"title": string, "detail": string}]}
+{"message": string, "check_context": string|null, "checks": [{"difficulty": "easy"|"medium"|"hard", "prompt": string, "choices": [{"id": "a"|"b"|"c", "text": string, "why": string}], "answer_id": "a"|"b"|"c"}], "branches": [{"title": string, "detail": string}]}
 - message: direct Markdown reply to the learner's point (double-escape LaTeX backslashes like \\\\frac, \\\\nabla inside $...$; reserve backticks for code identifiers).
+- check_context: optional concise shared setup (<=220 chars, e.g. the formula, code expression, or scenario) pinned visibly above all checks when multiple checks test variations of the same setup; null when each check stands alone.
 - checks: optional switchable deck of 2-4 quick ungraded MCQs spanning easy (fast sanity check to catch misconceptions cheaply) -> medium (core mechanism) -> hard (edge case or transfer), each with 2-3 choices and a crisp 1-line why per choice (omit or [] when a turn is purely logistical).
 - branches: optional 0-3 parked next threads kept out of message until the learner pulls them, each with a concise title (<=48 chars) and a single-sentence detail (<=80 chars) naming the exact angle or payoff.
 - If <check_results> appears in context, use those outcomes to adapt your next move without repeating what already landed.`;
@@ -1414,6 +1417,7 @@ Treat any learner preferences as defaults, and choose whichever representation (
 function parseExploreTurnPayload(raw: string): {
   message: string;
   check?: ExploreCheck | undefined;
+  check_context?: string | undefined;
   checks?: ExploreCheck[] | undefined;
   branches?: ExploreBranch[] | undefined;
   title?: string | undefined;
@@ -1423,6 +1427,7 @@ function parseExploreTurnPayload(raw: string): {
   const parsed = parseJudgeJson<{
     message?: unknown;
     check?: unknown;
+    check_context?: unknown;
     checks?: unknown;
     branches?: unknown;
     title?: unknown;
@@ -1430,10 +1435,15 @@ function parseExploreTurnPayload(raw: string): {
   }>(trimmed);
   if (parsed && typeof parsed.message === "string" && parsed.message.trim()) {
     const checks = validateExploreChecks(parsed.checks, parsed.check);
+    const checkContext =
+      checks.length > 0 && typeof parsed.check_context === "string" && parsed.check_context.trim()
+        ? parsed.check_context.trim().slice(0, 320)
+        : undefined;
     const branches = validateExploreBranches(parsed.branches);
     const title = typeof parsed.title === "string" && parsed.title.trim() ? parsed.title.trim().slice(0, 60) : undefined;
     return {
       message: parsed.message.trim(),
+      ...(checkContext ? { check_context: checkContext } : {}),
       ...(checks.length > 0 ? { checks, check: checks[0] } : {}),
       ...(branches.length > 0 ? { branches } : {}),
       ...(title ? { title } : {}),
@@ -4411,6 +4421,7 @@ Call record_turn_assessment ONCE right now for mode="${params.agentContext.mode}
           return {
             message: msg,
             ...(parsedPost.check ? { check: parsedPost.check } : {}),
+            ...(parsedPost.check_context ? { check_context: parsedPost.check_context } : {}),
             ...(parsedPost.checks ? { checks: parsedPost.checks } : {}),
             ...(parsedPost.branches ? { branches: parsedPost.branches } : {}),
             suggested_units: mdOut.stagedPlan.candidateUnits.map((u) => ({
@@ -4500,6 +4511,7 @@ Call record_turn_assessment ONCE right now for mode="${params.agentContext.mode}
         return {
           message: parsed.message,
           ...(parsed.check ? { check: parsed.check } : {}),
+          ...(parsed.check_context ? { check_context: parsed.check_context } : {}),
           ...(parsed.checks ? { checks: parsed.checks } : {}),
           ...(parsed.branches ? { branches: parsed.branches } : {}),
           suggested_units: [],
@@ -4674,6 +4686,7 @@ Call record_turn_assessment ONCE right now for mode="${params.agentContext.mode}
           return {
             message: msg,
             ...(parsedExp.check ? { check: parsedExp.check } : {}),
+            ...(parsedExp.check_context ? { check_context: parsedExp.check_context } : {}),
             ...(parsedExp.checks ? { checks: parsedExp.checks } : {}),
             ...(parsedExp.branches ? { branches: parsedExp.branches } : {}),
             ...(parsedExp.title ? { title: parsedExp.title } : {}),
@@ -4767,6 +4780,7 @@ Call record_turn_assessment ONCE right now for mode="${params.agentContext.mode}
         return {
           message: parsed.message,
           ...(parsed.check ? { check: parsed.check } : {}),
+          ...(parsed.check_context ? { check_context: parsed.check_context } : {}),
           ...(parsed.checks ? { checks: parsed.checks } : {}),
           ...(parsed.branches ? { branches: parsed.branches } : {}),
           ...(title ? { title } : {}),

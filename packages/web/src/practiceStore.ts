@@ -47,6 +47,8 @@ export interface Beat {
   question?: string;
   /** Optional legacy single ungraded micro-check. */
   check?: ExploreCheck;
+  /** Optional shared setup/stem pinned visibly above all checks in the deck. */
+  checkContext?: string;
   /** Optional switchable deck of 1-5 ungraded inline micro-checks (easy -> medium -> hard). */
   checks?: ExploreCheck[];
   /** Legacy single client-side micro-check result. */
@@ -997,6 +999,7 @@ export function createPracticeStore(userId: string, opts: { autoLoad?: boolean }
           coach: b.coach,
           ...(b.question ? { question: b.question } : {}),
           ...(b.check ? { check: b.check } : {}),
+          ...(b.checkContext ? { check_context: b.checkContext } : {}),
           ...(b.checks && b.checks.length > 0 ? { checks: b.checks } : {}),
           ...(b.branches && b.branches.length > 0 ? { branches: b.branches } : {}),
           ...(b.added ? { added: b.added } : {}),
@@ -1692,6 +1695,7 @@ export function createPracticeStore(userId: string, opts: { autoLoad?: boolean }
               coach: coachText,
               ...(t.question ? { question: t.question } : {}),
               ...(t.check ? { check: t.check } : {}),
+              ...(t.check_context ? { checkContext: t.check_context } : {}),
               ...(t.checks && t.checks.length > 0 ? { checks: t.checks } : {}),
               ...(t.branches && t.branches.length > 0 ? { branches: t.branches } : {}),
               ...(prevLocal?.checkResult ? { checkResult: prevLocal.checkResult, checkResultSent: prevLocal.checkResultSent } : {}),
@@ -1716,6 +1720,7 @@ export function createPracticeStore(userId: string, opts: { autoLoad?: boolean }
                   if (cur && !cur.pending && cur.user === next.user && cur.coach === next.coach) {
                     if (next.question && !cur.question) cur.question = next.question;
                     if (next.check && !cur.check) cur.check = next.check;
+                    if (next.checkContext && !cur.checkContext) cur.checkContext = next.checkContext;
                     if (next.checks && next.checks.length > 0 && !(cur.checks && cur.checks.length > 0)) cur.checks = next.checks;
                     if (next.branches && next.branches.length > 0 && !(cur.branches && cur.branches.length > 0)) cur.branches = next.branches;
                     if (next.added && next.added.length > (cur.added?.length ?? 0)) cur.added = next.added;
@@ -1915,6 +1920,7 @@ export function createPracticeStore(userId: string, opts: { autoLoad?: boolean }
               coach: t.coach,
               ...(t.question ? { question: t.question } : {}),
               ...(t.check ? { check: t.check } : {}),
+              ...(t.check_context ? { checkContext: t.check_context } : {}),
               ...(t.checks && t.checks.length > 0 ? { checks: t.checks } : {}),
               ...(t.branches && t.branches.length > 0 ? { branches: t.branches } : {}),
               ...(t.added && t.added.length > 0 ? { added: t.added } : {}),
@@ -1941,6 +1947,10 @@ export function createPracticeStore(userId: string, opts: { autoLoad?: boolean }
                   localBeat.check = srvTurn.check;
                   stageChanged = true;
                 }
+                if (srvTurn.check_context && !localBeat.checkContext) {
+                  localBeat.checkContext = srvTurn.check_context;
+                  stageChanged = true;
+                }
                 if (srvTurn.checks && srvTurn.checks.length > 0 && !(localBeat.checks && localBeat.checks.length > 0)) {
                   localBeat.checks = srvTurn.checks;
                   stageChanged = true;
@@ -1957,6 +1967,7 @@ export function createPracticeStore(userId: string, opts: { autoLoad?: boolean }
                   coach: srvTurn.coach,
                   ...(srvTurn.question ? { question: srvTurn.question } : {}),
                   ...(srvTurn.check ? { check: srvTurn.check } : {}),
+                  ...(srvTurn.check_context ? { checkContext: srvTurn.check_context } : {}),
                   ...(srvTurn.checks && srvTurn.checks.length > 0 ? { checks: srvTurn.checks } : {}),
                   ...(srvTurn.branches && srvTurn.branches.length > 0 ? { branches: srvTurn.branches } : {}),
                   ...(srvTurn.added && srvTurn.added.length > 0 ? { added: srvTurn.added } : {}),

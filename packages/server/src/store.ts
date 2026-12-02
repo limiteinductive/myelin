@@ -85,6 +85,7 @@ export interface StoredAttemptTurn {
   added?: { unit_id: string; text: string; kind: string; observe_only: boolean }[];
   rep_fix_applied?: StoredRepFixApplied;
   check?: ExploreCheck;
+  check_context?: string;
   checks?: ExploreCheck[];
   branches?: (string | ExploreBranch)[];
 }
@@ -184,6 +185,7 @@ export interface StoredBriefingTurn {
   question?: string;
   added?: { unit_id: string; text: string; kind: string; observe_only: boolean }[];
   check?: ExploreCheck;
+  check_context?: string;
   checks?: ExploreCheck[];
   branches?: (string | ExploreBranch)[];
 }

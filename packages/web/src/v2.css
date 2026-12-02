@@ -4815,7 +4815,9 @@ button:hover .rp-node-status > .rp-jump {
   justify-content: space-between;
 }
 
-/* ── Exploration & Post-Rep switchable check deck + full-width ruled branches (Fable 5.2 spec) ── */
+/* ── Exploration & Post-Rep check deck + full-width ruled branches ──
+ * One left axis: the switcher, the prompt, the choices, the explanation and its action all start at the
+ * card gutter. Only the active check is in the DOM, so the card is exactly as tall as what it shows. */
 .v2-exp-check {
   margin: 4px calc(-1 * var(--v2-gutter)) 0;
   padding: 12px var(--v2-gutter) 14px;
@@ -4827,13 +4829,15 @@ button:hover .rp-node-status > .rp-jump {
 .v2-exp-check.is-collapsed {
   padding: 0;
 }
+
+/* Folded bar: disclosure chevron, label, one compact pip per check, score. */
 .v2-exp-fold {
   appearance: none;
   width: 100%;
   min-height: 36px;
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 8px;
   padding: 0 var(--v2-gutter);
   border: 0;
   border-radius: inherit;
@@ -4855,16 +4859,27 @@ button:hover .rp-node-status > .rp-jump {
   outline: 2px solid var(--v2-accent);
   outline-offset: -2px;
 }
+/* Thin-stroke chevron: right when closed, down when its section is open, up on the collapse button. */
 .v2-exp-fold-chev {
-  display: inline-block;
+  flex: none;
+  display: block;
   color: var(--v2-ink-3);
   transition: transform 160ms ease;
 }
 [aria-expanded="true"] > .v2-exp-fold-chev {
   transform: rotate(90deg);
 }
+.v2-exp-deck-collapse > .v2-exp-fold-chev {
+  color: inherit;
+  transform: rotate(-90deg);
+}
 .v2-exp-fold-label {
   white-space: nowrap;
+}
+.v2-exp-pips {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
 }
 .v2-exp-fold-score {
   margin-left: auto;
@@ -4872,18 +4887,15 @@ button:hover .rp-node-status > .rp-jump {
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
 }
-.v2-exp-fold .v2-exp-deck-tick {
-  min-width: 20px;
-  height: auto;
-  pointer-events: none;
-}
+
+/* Header: the switcher sits flush with the prompt below it; its pips are inset from the card's top
+ * and left edges by the same amount. */
 .v2-exp-deck-head {
   display: flex;
   align-items: center;
-  justify-content: space-between;
   gap: 12px;
   height: 24px;
-  margin: -4px 0 8px;
+  margin: 0 0 10px;
 }
 .v2-exp-deck-single-label {
   font: var(--v2-type-meta);
@@ -4891,19 +4903,34 @@ button:hover .rp-node-status > .rp-jump {
   color: var(--v2-ink-3);
   user-select: none;
 }
-.v2-exp-deck-head-right {
-  margin-left: auto;
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
+.v2-exp-deck-level {
+  font: var(--v2-type-meta);
+  letter-spacing: var(--v2-track-meta);
+  color: var(--v2-ink-3);
+  white-space: nowrap;
+  user-select: none;
+}
+.v2-exp-check-context {
+  font: var(--v2-type-body-sm);
+  color: var(--v2-ink-2);
+  line-height: 1.5;
+  padding-bottom: 10px;
+  margin-bottom: 10px;
+  border-bottom: 1px solid var(--v2-hairline-soft);
+  text-wrap: pretty;
+  overflow-wrap: anywhere;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: thin;
 }
 .v2-exp-deck-collapse {
   appearance: none;
+  flex: none;
   border: 0;
   background: transparent;
   width: 24px;
   height: 24px;
-  margin-right: -6px;
+  margin: 0 -6px 0 auto;
   padding: 0;
   border-radius: 6px;
   display: inline-flex;
@@ -4911,6 +4938,8 @@ button:hover .rp-node-status > .rp-jump {
   justify-content: center;
   color: var(--v2-ink-3);
   cursor: pointer;
+  touch-action: manipulation;
+  -webkit-tap-highlight-color: transparent;
   transition: background-color 140ms ease, color 140ms ease;
 }
 @media (hover: hover) {
@@ -4923,83 +4952,104 @@ button:hover .rp-node-status > .rp-jump {
   outline: 2px solid var(--v2-accent);
   outline-offset: -2px;
 }
-.v2-exp-deck-ticks {
+
+/* Switcher: evenly spaced steps. The tab is the hit area; its padding is pulled back by the list's
+ * negative margin so the first pip itself starts on the gutter. */
+.v2-exp-deck-tabs {
   display: inline-flex;
   align-items: center;
-  gap: 2px;
+  margin-left: -3px;
 }
-.v2-exp-deck-tick {
+.v2-exp-deck-tab {
   appearance: none;
   border: 0;
   background: transparent;
-  padding: 0;
-  min-width: 28px;
   height: 24px;
+  padding: 0 3px;
   display: inline-flex;
   align-items: center;
-  justify-content: center;
-  border-radius: 6px;
+  border-radius: 999px;
   cursor: pointer;
+  touch-action: manipulation;
+  -webkit-tap-highlight-color: transparent;
 }
-.v2-exp-deck-tick.is-group-start {
-  margin-left: 8px;
+.v2-exp-deck-tab:focus-visible {
+  outline: none;
 }
-.v2-exp-deck-tick:focus-visible {
+.v2-exp-deck-tab:focus-visible .v2-exp-pip {
   outline: 2px solid var(--v2-accent);
-  outline-offset: -2px;
+  outline-offset: 2px;
 }
-.v2-exp-deck-bar {
+/* A pip shows the check's number while open, a check when right, a cross when missed, so the outcome
+ * never rests on colour alone. The check being shown is the solid one. */
+.v2-exp-pip {
+  flex: none;
+  box-sizing: border-box;
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  display: inline-grid;
+  place-items: center;
+  font: var(--v2-type-meta);
+  font-variant-numeric: tabular-nums;
+  color: var(--v2-ink-3);
+  background: transparent;
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--v2-fg) 16%, transparent);
+  user-select: none;
+  transition: background-color 140ms ease, color 140ms ease, box-shadow 140ms ease;
+}
+.v2-exp-glyph {
   display: block;
-  width: 16px;
-  height: 2px;
-  border-radius: 1px;
-  background: color-mix(in srgb, var(--v2-fg) 15%, transparent);
-  transition: width 160ms ease, background-color 220ms ease;
+  width: 11px;
+  height: 11px;
+}
+.v2-exp-pip.is-correct {
+  color: var(--v2-success);
+  background: var(--v2-success-soft);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--v2-success) 30%, transparent);
+}
+.v2-exp-pip.is-wrong {
+  color: var(--v2-danger);
+  background: color-mix(in srgb, var(--v2-danger) 10%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--v2-danger) 30%, transparent);
 }
 @media (hover: hover) {
-  .v2-exp-deck-tick:hover .v2-exp-deck-bar {
-    background: color-mix(in srgb, var(--v2-fg) 32%, transparent);
+  .v2-exp-deck-tab:hover .v2-exp-pip:not(.is-active) {
+    color: var(--v2-ink-1);
+    box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--v2-fg) 38%, transparent);
+  }
+  .v2-exp-deck-tab:hover .v2-exp-pip.is-correct:not(.is-active) {
+    color: var(--v2-success);
+    box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--v2-success) 62%, transparent);
+  }
+  .v2-exp-deck-tab:hover .v2-exp-pip.is-wrong:not(.is-active) {
+    color: var(--v2-danger);
+    box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--v2-danger) 62%, transparent);
   }
 }
-.v2-exp-deck-tick.is-active .v2-exp-deck-bar {
-  width: 28px;
+.v2-exp-pip.is-active {
+  color: var(--v2-surface);
   background: var(--v2-ink-1);
+  box-shadow: none;
 }
-.v2-exp-deck-tick.is-correct .v2-exp-deck-bar {
-  background: color-mix(in srgb, var(--v2-success) 72%, var(--v2-bg));
+.v2-exp-pip.is-active.is-correct {
+  background: var(--v2-success);
 }
-.v2-exp-deck-tick.is-wrong .v2-exp-deck-bar {
-  /* Split bar (2px gap in the middle) so wrong outcome never relies on colour alone. */
-  background: linear-gradient(
-    90deg,
-    color-mix(in srgb, var(--v2-danger) 72%, var(--v2-bg)) 0 calc(50% - 1px),
-    transparent calc(50% - 1px) calc(50% + 1px),
-    color-mix(in srgb, var(--v2-danger) 72%, var(--v2-bg)) calc(50% + 1px) 100%
-  );
+.v2-exp-pip.is-active.is-wrong {
+  background: var(--v2-danger);
 }
-.v2-exp-deck-level {
-  font: var(--v2-type-meta);
-  letter-spacing: var(--v2-track-meta);
-  color: var(--v2-ink-3);
-  white-space: nowrap;
-  user-select: none;
+.v2-exp-pips .v2-exp-pip {
+  width: 16px;
+  height: 16px;
+}
+.v2-exp-pips .v2-exp-glyph {
+  width: 9px;
+  height: 9px;
 }
 
-.v2-exp-deck-panels {
-  display: grid;
-}
-.v2-exp-deck-panels > .v2-exp-deck-panel {
-  grid-area: 1 / 1;
+.v2-exp-deck-panel {
   min-width: 0;
-  opacity: 0;
-  visibility: hidden;
 }
-.v2-exp-deck-panels > .v2-exp-deck-panel.is-active {
-  opacity: 1;
-  visibility: visible;
-  transition: opacity 120ms ease;
-}
-
 .v2-exp-check-prompt {
   min-width: 0;
   font: var(--v2-type-body);
@@ -5071,8 +5121,10 @@ button:hover .rp-node-status > .rp-jump {
   align-items: center;
   justify-content: center;
   font: var(--v2-type-meta);
+  font-variant-numeric: tabular-nums;
   color: var(--v2-ink-3);
   border: 1px solid var(--v2-hairline-soft);
+  transition: color 140ms ease, border-color 140ms ease;
 }
 .v2-exp-choice.is-correct .v2-exp-choice-mark {
   border-color: transparent;
@@ -5081,8 +5133,6 @@ button:hover .rp-node-status > .rp-jump {
 .v2-exp-choice.is-wrong .v2-exp-choice-mark {
   border-color: transparent;
   color: var(--v2-danger);
-  font-size: 14px;
-  line-height: 1;
 }
 .v2-exp-choice-text {
   flex: 1;
@@ -5094,49 +5144,90 @@ button:hover .rp-node-status > .rp-jump {
   overflow-y: hidden;
   scrollbar-width: thin;
 }
-.v2-exp-check-why {
-  margin-top: 9px;
-  padding-top: 8px;
-  border-top: 1px solid var(--v2-hairline-soft);
+
+/* "I don't know": a quieter, unboxed row under the choices. Its key mark sits in the choices' mark
+ * column (1px border + 10px padding) and its label in their text column. Kin to .v2-mcq-reveal. */
+.v2-exp-idk {
+  appearance: none;
   display: flex;
-  align-items: baseline;
-  justify-content: space-between;
-  gap: 10px;
+  align-items: center;
+  gap: 9px;
+  width: fit-content;
+  margin: 4px 0 -5px;
+  padding: 5px 10px 5px 11px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
   font: var(--v2-type-label);
-  line-height: 1.45;
+  font-weight: 400;
+  color: var(--v2-ink-3);
+  white-space: nowrap;
+  cursor: pointer;
+  touch-action: manipulation;
+  -webkit-tap-highlight-color: transparent;
+  transition: color 140ms ease;
+}
+.v2-exp-idk .v2-exp-choice-mark {
+  margin-top: 0;
+  color: inherit;
+}
+@media (hover: hover) {
+  .v2-exp-idk:hover {
+    color: var(--v2-ink-1);
+  }
+  .v2-exp-idk:hover .v2-exp-choice-mark {
+    border-color: var(--v2-border-strong);
+  }
+}
+.v2-exp-idk:active {
+  color: var(--v2-fg);
+}
+.v2-exp-idk:focus-visible {
+  outline: 2px solid var(--v2-accent);
+  outline-offset: -2px;
+}
+
+/* Settled footer: the explanation takes the full width; "Ask why" sits under it on the same left axis. */
+.v2-exp-check-why {
+  margin-top: 10px;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+  font: var(--v2-type-body-sm);
   color: var(--v2-ink-2);
 }
 .v2-exp-check-why.is-right {
   color: var(--v2-success);
 }
 .v2-exp-check-why-text {
-  flex: 1;
+  margin: 0;
   min-width: 0;
+  max-width: 100%;
+  text-wrap: pretty;
   overflow-wrap: anywhere;
-}
-.v2-exp-check-actions {
-  flex: none;
-  display: inline-flex;
-  align-items: center;
-  gap: 2px;
 }
 .v2-exp-check-ask {
   appearance: none;
   flex: none;
+  height: 26px;
+  padding: 0 10px;
   border: 0;
-  background: transparent;
-  padding: 2px 7px;
-  border-radius: 6px;
+  border-radius: 7px;
+  background: var(--v2-quiet-fill);
   font: var(--v2-type-meta);
   letter-spacing: var(--v2-track-meta);
   color: var(--v2-ink-2);
-  cursor: pointer;
   white-space: nowrap;
+  cursor: pointer;
+  touch-action: manipulation;
+  -webkit-tap-highlight-color: transparent;
+  transition: background-color 140ms ease, color 140ms ease;
 }
 @media (hover: hover) {
   .v2-exp-check-ask:hover:not(:disabled) {
     color: var(--v2-ink-1);
-    background: var(--v2-quiet-fill);
+    background: color-mix(in srgb, var(--v2-fg) 11%, transparent);
   }
 }
 .v2-exp-check-ask:disabled {
@@ -5145,7 +5236,7 @@ button:hover .rp-node-status > .rp-jump {
 }
 .v2-exp-check-ask:focus-visible {
   outline: 2px solid var(--v2-accent);
-  outline-offset: -2px;
+  outline-offset: 1px;
 }
 
 /* Full-width ruled branches list (open rules, no outer box) */
@@ -5159,10 +5250,8 @@ button:hover .rp-node-status > .rp-jump {
 .v2-exp-branch {
   appearance: none;
   width: 100%;
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
-  align-items: center;
-  column-gap: 14px;
+  display: flex;
+  flex-direction: column;
   padding: 10px var(--v2-gutter);
   min-height: 40px;
   border: 0;
@@ -5200,22 +5289,12 @@ button:hover .rp-node-status > .rp-jump {
 .v2-exp-branch-detail .katex {
   color: inherit;
 }
-.v2-exp-branch-arrow {
-  color: var(--v2-ink-3);
-  opacity: 0.7;
-  transition: transform 140ms ease, color 140ms ease, opacity 140ms ease;
-}
 @media (hover: hover) {
   .v2-exp-branch:hover {
     background: var(--v2-quiet-fill);
   }
   .v2-exp-branch:hover .v2-exp-branch-detail {
     color: var(--v2-ink-2);
-  }
-  .v2-exp-branch:hover .v2-exp-branch-arrow {
-    color: var(--v2-ink-1);
-    opacity: 1;
-    transform: translateX(2px);
   }
 }
 .v2-exp-branch:active {
@@ -5238,27 +5317,34 @@ button:hover .rp-node-status > .rp-jump {
     min-height: 44px;
     padding: 10px 12px;
   }
-  .v2-exp-check-why {
-    flex-direction: column;
-    align-items: flex-start;
-    gap: 6px;
+  .v2-exp-idk {
+    min-height: 44px;
+    margin: 0 0 -12px;
+    padding: 0 12px 0 13px;
   }
   .v2-exp-check-ask {
-    min-height: 36px;
-    padding: 6px 10px;
+    height: 36px;
+    padding: 0 14px;
+    border-radius: 9px;
   }
 }
 @media (pointer: coarse) {
   .v2-exp-fold {
     min-height: 44px;
   }
-  .v2-exp-deck-tick {
-    min-width: 40px;
-    height: 36px;
+  /* 40px targets around the same 20px pips; the extra reach overlaps the card padding, not the layout. */
+  .v2-exp-deck-tabs {
+    margin-left: -10px;
   }
-  .v2-exp-fold .v2-exp-deck-tick {
-    min-width: 18px;
-    height: auto;
+  .v2-exp-deck-tab {
+    height: 40px;
+    margin-block: -8px;
+    padding: 0 10px;
+  }
+  .v2-exp-deck-collapse {
+    width: 40px;
+    height: 40px;
+    margin: -8px -14px -8px auto;
   }
   .v2-exp-branch {
     padding: 12px var(--v2-gutter);
@@ -5266,8 +5352,8 @@ button:hover .rp-node-status > .rp-jump {
   }
 }
 @media (prefers-reduced-motion: reduce) {
-  .v2-exp-deck-bar,
-  .v2-exp-deck-panels > .v2-exp-deck-panel.is-active,
+  .v2-exp-pip,
+  .v2-exp-choice-mark,
   .v2-exp-branch-arrow,
   .v2-exp-fold-chev {
     transition: none;
