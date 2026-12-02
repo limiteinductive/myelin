@@ -677,6 +677,7 @@ export function exploreDrill(
       probe_id?: string | null;
       grade: Grade;
     };
+    diagnostic_idk?: { attempt_id?: string | null; unit_id?: string | null };
     check_results?: ExploreCheckResult[];
   },
   signal?: AbortSignal,
@@ -740,7 +741,7 @@ export function saveExploration(payload: {
 
 export function promoteDrillAttempt(
   attemptId: string,
-  payload?: { title?: string },
+  payload?: { title?: string; diagnostic_idk?: boolean },
 ): Promise<{ exploration: SavedExploration; already_promoted: boolean; attempt_id: string; revision: number }> {
   return req<{ exploration: SavedExploration; already_promoted: boolean; attempt_id: string; revision: number }>(
     `/api/drill/attempts/${encodeURIComponent(attemptId)}/promote`,

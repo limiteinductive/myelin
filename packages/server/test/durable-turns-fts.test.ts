@@ -661,4 +661,149 @@ describe("PR 1A: durable post-rep turns, atomic transactions, learning_changes &
     expect(store.completeTurnRequest(attemptId, deadTurnId, { ok: false }, deadClaim.leaseToken, now + 2_000)).toBe(false);
     expect(store.completeTurnRequest(attemptId, deadTurnId, { ok: true }, reclaimed.leaseToken, now + 2_000)).toBe(true);
   });
+
+  it("promotes MCQ IDK into an unspoiled diagnostic Exploration with stepped easier MCQs", async () => {
+    let seenSystemPrompt = "";
+    let seenUserPrompt = "";
+    const mockFetch: typeof fetch = async (_input, init) => {
+      const parsed = JSON.parse(String(init?.body ?? "{}")) as {
+        messages?: { role: string; content: string }[];
+      };
+      seenSystemPrompt = parsed.messages?.find((m) => m.role === "system")?.content ?? "";
+      seenUserPrompt = parsed.messages?.find((m) => m.role === "user")?.content ?? "";
+      return new Response(
+        JSON.stringify({
+          choices: [
+            {
+              message: {
+                content: JSON.stringify({
+                  message: "Let's isolate which scaling step is missing using three quick checks.",
+                  check_context: "Step by step for a width-n hidden layer under muP:",
+                  checks: [
+                    {
+                      difficulty: "easy",
+                      prompt: "Under Adam with eps << |g_ij|, what is the typical magnitude of each entry Delta W_ij?",
+                      choices: [
+                        { id: "a", text: "Theta(eta)", why: "Adam normalizes each gradient coordinate to O(1) before scaling by eta." },
+                        { id: "b", text: "Theta(eta / n)", why: "Normalization cancels the 1/n gradient scale." },
+                      ],
+                      answer_id: "a",
+                    },
+                    {
+                      difficulty: "easy",
+                      prompt: "When n summands align in sign rather than cancelling independently, how does their sum scale?",
+                      choices: [
+                        { id: "a", text: "Theta(sqrt(n))", why: "That is independent zero-mean cancellation." },
+                        { id: "b", text: "Theta(n)", why: "Correlated terms add coherently across all n coordinates." },
+                      ],
+                      answer_id: "b",
+                    },
+                  ],
+                  branches: [{ title: "Walk through the step I missed", detail: "Break down the correlated sum carefully." }],
+                }),
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    };
+
+    const { link, app, store } = setup(mockFetch);
+    const loginRes = await app.request("/api/login", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ token: link }),
+    });
+    const cookie = loginRes.headers.get("set-cookie")!.split(";")[0]!;
+    const authed = (headers: Record<string, string> = {}) => ({ cookie, ...headers });
+
+    const prereqRes = await app.request("/api/units", {
+      method: "POST",
+      headers: authed({ "content-type": "application/json" }),
+      body: JSON.stringify({ text: "Adam normalizes each entry so |Delta W_ij| = Theta(eta)." }),
+    });
+    const { unit_id: prereqId } = (await prereqRes.json()) as { unit_id: string };
+
+    const unitRes = await app.request("/api/units", {
+      method: "POST",
+      headers: authed({ "content-type": "application/json" }),
+      body: JSON.stringify({
+        text: "Under muP, Adam requires eta = Theta(1/n) while SGD requires eta = Theta(1).",
+        rests_on: [prereqId],
+      }),
+    });
+    const { unit_id } = (await unitRes.json()) as { unit_id: string };
+
+    const now = Date.now();
+    const attemptId = uuidv7(now);
+    const secretExplanation = "SECRET_EXPLANATION_DO_NOT_LEAK_ON_DIAGNOSTIC_PROMOTE";
+    store.upsertAttempt({
+      attempt_id: attemptId,
+      unit_id,
+      depth: "recall",
+      prompt: "How must eta scale with n for Adam vs SGD under muP?",
+      first_attempt: "I don't know",
+      turns: [{ user: "I don't know", coach: secretExplanation }],
+      status: "passed",
+      assistance_count: 0,
+      active_ms: 4000,
+      probe_id: null,
+      grade: "again",
+      result: null,
+      mcq: {
+        item_id: "mup-1",
+        version: 1,
+        role: "standalone",
+        phase: "settled",
+        outcome: "idk",
+        selected_choice_id: null,
+        choices: [
+          { id: "c1", source_id: "c1", text: "Both Adam and SGD require eta = Theta(1)." },
+          { id: "c2", source_id: "c2", text: "Adam requires eta = Theta(1/n), while SGD requires eta = Theta(1)." },
+        ],
+        correct_id: "c2",
+        explanation: secretExplanation,
+        why_wrong: { c1: "Wrong for Adam." },
+      },
+      created_at: now,
+      updated_at: now,
+    });
+
+    // 1. Promote with diagnostic_idk: true MUST NOT leak the answer explanation.
+    const promoRes = await app.request(`/api/drill/attempts/${attemptId}/promote`, {
+      method: "POST",
+      headers: authed({ "content-type": "application/json" }),
+      body: JSON.stringify({ diagnostic_idk: true }),
+    });
+    expect(promoRes.status).toBe(200);
+    const promoBody = (await promoRes.json()) as { exploration: { id: string; turns: { user: string; coach: string }[] } };
+    expect(promoBody.exploration.turns.length).toBe(1);
+    expect(promoBody.exploration.turns[0]!.coach).toContain("How must eta scale with n");
+    expect(JSON.stringify(promoBody.exploration)).not.toContain(secretExplanation);
+
+    // 2. Diagnostic explore turn sends DIAGNOSTIC GAP-FINDING MODE + prereqs and saves easier MCQ checks.
+    const expRes = await app.request("/api/drill/explore", {
+      method: "POST",
+      headers: authed({ "content-type": "application/json" }),
+      body: JSON.stringify({
+        mode: "explore",
+        exploration_id: promoBody.exploration.id,
+        initial: "How must eta scale with n for Adam vs SGD under muP?",
+        turns: [{ role: "assistant", text: promoBody.exploration.turns[0]!.coach }],
+        reply: "I don't know — help me pinpoint the gap.",
+        diagnostic_idk: { attempt_id: attemptId, unit_id },
+      }),
+    });
+    expect(expRes.status).toBe(200);
+    const expBody = (await expRes.json()) as { checks?: { prompt: string }[] };
+    expect(expBody.checks?.length).toBe(2);
+    expect(seenSystemPrompt).toContain("DIAGNOSTIC GAP-FINDING MODE");
+    expect(seenUserPrompt).toContain("<diagnostic_target>");
+    expect(seenUserPrompt).toContain("Adam normalizes each entry");
+
+    const saved = store.getExploration(promoBody.exploration.id);
+    expect(saved?.turns.length).toBe(2);
+    expect(saved?.turns[1]?.checks?.length).toBe(2);
+  });
 });

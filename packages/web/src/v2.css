@@ -3891,48 +3891,25 @@ body,
   color: var(--v2-success);
 }
 
-/* Quiet "Show answer" escape hatch, right-aligned to match the derivation pad. */
-.v2-mcq-foot {
-  display: flex;
-  align-items: center;
-  justify-content: flex-end;
-  margin: 4px 0 0;
-  padding: 4px 6px 0;
+/* "I don't know" option inside the MCQ list: separated by a subtle hairline and calmer ink. */
+.v2-mcq-option.is-idk {
+  margin-top: 6px;
+  position: relative;
 }
-.v2-mcq-reveal {
-  appearance: none;
-  box-sizing: border-box;
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  height: 26px;
-  padding: 0 4px;
-  border: 0;
-  border-radius: 6px;
-  background: transparent;
-  color: var(--v2-ink-3);
-  font: var(--v2-type-meta);
-  font-weight: 400;
-  letter-spacing: var(--v2-track-meta);
-  white-space: nowrap;
-  cursor: pointer;
-  touch-action: manipulation;
-  -webkit-tap-highlight-color: transparent;
-  transition: color 140ms ease;
+.v2-mcq-option.is-idk::before {
+  content: "";
+  position: absolute;
+  left: 12px;
+  right: 12px;
+  top: -4px;
+  border-top: 1px solid var(--v2-hairline-soft);
+  pointer-events: none;
 }
-@media (hover: hover) {
-  .v2-mcq-reveal:hover:not(:disabled) {
-    color: var(--v2-ink-1);
-  }
+.v2-mcq-option.is-idk .v2-mcq-text {
+  color: var(--v2-ink-2);
 }
-.v2-mcq-reveal:not(:disabled):active {
-  color: var(--v2-fg);
-}
-.v2-mcq-reveal:disabled {
-  cursor: default;
-}
-.v2-mcq-reveal:disabled:not(.is-pending) {
-  opacity: 0.45;
+.v2-mcq-option.is-idk:hover:not(.is-locked) .v2-mcq-text {
+  color: var(--v2-ink-1);
 }
 .v2-mcq-reveal .v2-spinner {
   width: 10px;

@@ -2706,6 +2706,7 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
       origin_prompt?: string;
       prior_post_turns?: { user: string; coach: string; question?: string; added?: { unit_id: string; text: string; kind: string; observe_only: boolean }[] }[];
       rep_context?: { attempt_id?: string | null; unit_id?: string; depth?: Depth; prompt?: string; probe_id?: string | null; grade?: Grade } | null;
+      diagnostic_idk?: { attempt_id?: string | null; unit_id?: string | null } | null;
       check_results?: ExploreCheckResult[];
     } | null;
     const initial = (body?.initial ?? "").trim();
@@ -2867,6 +2868,30 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
           streamEvents,
         );
       } else {
+        let diagnosticMcq:
+          | { prompt: string; choices: string[]; unitText: string; prereqs: string[] }
+          | undefined;
+        if (body?.diagnostic_idk) {
+          const diagAttempt =
+            typeof body.diagnostic_idk.attempt_id === "string" && body.diagnostic_idk.attempt_id.trim()
+              ? store.getAttempt(body.diagnostic_idk.attempt_id.trim())
+              : null;
+          const diagUnitId =
+            (typeof body.diagnostic_idk.unit_id === "string" && body.diagnostic_idk.unit_id.trim()) ||
+            diagAttempt?.unit_id ||
+            "";
+          const diagUnit = diagUnitId ? resolveUnit(state, diagUnitId) : null;
+          const diagPrereqs = (diagUnit?.rests_on ?? [])
+            .map((pid) => state.units[pid])
+            .filter((p): p is Unit => Boolean(p && p.status === "active" && !p.observe_only))
+            .map((p) => p.text.trim());
+          diagnosticMcq = {
+            prompt: (diagAttempt?.prompt || initial).trim(),
+            choices: (diagAttempt?.mcq?.choices ?? []).map((ch) => ch.text.trim()).filter(Boolean),
+            unitText: diagUnit?.text?.trim() ?? "",
+            prereqs: diagPrereqs,
+          };
+        }
         res = await judge.explore(
           {
             sessionKey: standaloneExpId ? `explore:${scopeExpKey(user.id, standaloneExpId)}` : undefined,
@@ -2883,6 +2908,7 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
             activeHabits: activeHabits(state).map((h) => h.text),
             learnerMemory: learnerMemoryOf(store),
             ...(checkResults.length > 0 ? { checkResults } : {}),
+            ...(diagnosticMcq ? { diagnosticMcq } : {}),
             ...(repUnit
               ? {
                   repContext: {
@@ -5609,7 +5635,8 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
     const store = stores.get(user.id);
     store.catchUp();
     const id = c.req.param("id");
-    const body = (await c.req.json().catch(() => null)) as { title?: string } | null;
+    const body = (await c.req.json().catch(() => null)) as { title?: string; diagnostic_idk?: boolean } | null;
+    const isDiagnosticIdk = Boolean(body?.diagnostic_idk);
     const attempt = store.getAttempt(id);
     if (!attempt) return c.json({ error: "unknown attempt" }, 404);
 
@@ -5635,20 +5662,22 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
     const promotedTurns: ExplorationRecord["turns"] = [{ user: "", coach: originCoach }];
     for (const t of attempt.turns) {
       if (t.failed) continue;
+      // In diagnostic IDK mode, keep only prior clarifying exchanges — never leak the settled MCQ explanation.
+      if (isDiagnosticIdk && attempt.mcq && t.kind !== "clarify") continue;
       promotedTurns.push({
         user: t.user,
         coach: t.coach,
         ...(t.added && t.added.length > 0 ? { added: t.added } : {}),
       });
     }
-    if (attempt.mcq && attempt.status === "passed") {
+    if (!isDiagnosticIdk && attempt.mcq && attempt.status === "passed") {
       const pickedIdx = attempt.mcq.selected_choice_id
         ? attempt.mcq.choices.findIndex((ch) => ch.id === attempt.mcq!.selected_choice_id)
         : -1;
       const pickedText =
         pickedIdx >= 0
           ? `${pickedIdx + 1}. ${attempt.mcq.choices[pickedIdx]!.text}`
-          : "I'm not sure · Show answer";
+          : "I don't know";
       const whyWrong =
         attempt.mcq.selected_choice_id && attempt.mcq.outcome === "wrong"
           ? attempt.mcq.why_wrong[attempt.mcq.selected_choice_id] ?? ""

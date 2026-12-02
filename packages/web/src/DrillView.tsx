@@ -1276,7 +1276,13 @@ export function DrillView() {
   const onMcqOptionKey = (e: KeyboardEvent, index: number) => {
     if (!mcqOpen() || busy() || e.isComposing || e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) return;
     const list = mcqChoices();
+    const total = list.length + 1; // choices + "I don't know"
     if (e.key === "Enter" || e.key === " ") {
+      if (index === list.length) {
+        e.preventDefault();
+        void submitMcq("idk");
+        return;
+      }
       const cur = list[index];
       if (!cur) return;
       e.preventDefault();
@@ -1284,11 +1290,11 @@ export function DrillView() {
       return;
     }
     let next = -1;
-    if (e.key === "ArrowDown" || e.key === "ArrowRight") next = (index + 1) % list.length;
-    else if (e.key === "ArrowUp" || e.key === "ArrowLeft") next = (index - 1 + list.length) % list.length;
+    if (e.key === "ArrowDown" || e.key === "ArrowRight") next = (index + 1) % total;
+    else if (e.key === "ArrowUp" || e.key === "ArrowLeft") next = (index - 1 + total) % total;
     else if (e.key === "Home") next = 0;
-    else if (e.key === "End") next = list.length - 1;
-    if (next < 0 || !list[next]) return;
+    else if (e.key === "End") next = total - 1;
+    if (next < 0 || next >= total) return;
     e.preventDefault();
     mcqOptionEls[next]?.focus();
   };
@@ -1444,6 +1450,155 @@ export function DrillView() {
           gateHoldTimer = setTimeout(complete, 450);
         }
         return;
+      }
+
+      // "I don't know" on an MCQ: record the honest miss, then transition straight into Exploration
+      // mode without spoiling the answer and stream easier diagnostic MCQs to pinpoint the gap.
+      if (mode === "idk") {
+        practice.updateUnitSession(ownerKey, (d) => {
+          d.passedVerdict = res;
+          d.overridden = false;
+          d.mcqSelectedChoiceId = null;
+          d.draft = "";
+        });
+        setMcqError(null);
+        setBumpOpen(false);
+        setPreviewDelayMs(null);
+        practice.markUnitCompleted(ownerKey, res.credited_unit_ids);
+
+        try {
+          const promoted = await promoteDrillAttempt(attemptId, { diagnostic_idk: true });
+          if (disposed || ctrl.signal.aborted) return;
+          const exp = promoted.exploration;
+          const expKey = `explore:${exp.id}`;
+          const diagUserText = "I don't know — help me pinpoint the gap.";
+          const pendingId = uuidv7();
+          const priorTurnsForApi: { role: "user" | "assistant"; text: string }[] = [];
+          const seededBeats: Beat[] = [];
+          for (const t of exp.turns) {
+            if (t.user.trim()) priorTurnsForApi.push({ role: "user", text: t.user });
+            if (t.coach.trim()) priorTurnsForApi.push({ role: "assistant", text: t.coach });
+            seededBeats.push({
+              user: t.user,
+              coach: t.coach,
+              ...(t.question ? { question: t.question } : {}),
+              ...(t.check ? { check: t.check } : {}),
+              ...(t.check_context ? { checkContext: t.check_context } : {}),
+              ...(t.checks && t.checks.length > 0 ? { checks: t.checks } : {}),
+              ...(t.branches && t.branches.length > 0 ? { branches: t.branches } : {}),
+              ...(t.added && t.added.length > 0 ? { added: t.added } : {}),
+            });
+          }
+          seededBeats.push({
+            user: diagUserText,
+            coach: "",
+            pending: true,
+            pendingId,
+            statusLabel: "Narrowing down the gap…",
+          });
+
+          // Release the MCQ request handle before switching stages so resetTransient() never aborts our handoff.
+          if (activeAbort === ctrl) activeAbort = null;
+          setBusy(false);
+          setMcqSubmitting(null);
+          practice.promotePostFollowUpToExploration(ownerKey, { id: exp.id, title: exp.title }, seededBeats);
+
+          // Start streaming the diagnostic Exploration checks right after the stage transition settles.
+          queueMicrotask(() => {
+            if (disposed || practice.stageKey() !== expKey) return;
+            const diagCtrl = new AbortController();
+            const diagReqId = uuidv7();
+            activeAbort = diagCtrl;
+            activeExploreReqId = diagReqId;
+            setBusy(true);
+            setError(null);
+            void exploreDrill(
+              {
+                client_req_id: diagReqId,
+                mode: "explore",
+                exploration_id: exp.id,
+                initial: r.prompt,
+                turns: priorTurnsForApi,
+                reply: diagUserText,
+                diagnostic_idk: { attempt_id: attemptId, unit_id: r.unit_id },
+              },
+              diagCtrl.signal,
+              (partial) => {
+                if (disposed || diagCtrl.signal.aborted) return;
+                updateBeatsFor(expKey, (list) => {
+                  const p = list.find((b) => b.pending && b.pendingId === pendingId);
+                  if (p) {
+                    p.coach = partial;
+                    if (partial.trim()) p.statusLabel = undefined;
+                  }
+                });
+              },
+              (label) => {
+                if (disposed || diagCtrl.signal.aborted) return;
+                updateBeatsFor(expKey, (list) => {
+                  const p = list.find((b) => b.pending && b.pendingId === pendingId);
+                  if (p) p.statusLabel = label ?? undefined;
+                });
+              },
+            )
+              .then((diagRes) => {
+                if (disposed || diagCtrl.signal.aborted) return;
+                const settled: Beat = {
+                  user: diagUserText,
+                  coach: diagRes.message,
+                  ...(diagRes.question ? { question: diagRes.question } : {}),
+                  ...(diagRes.check ? { check: diagRes.check } : {}),
+                  ...(diagRes.check_context ? { checkContext: diagRes.check_context } : {}),
+                  ...(diagRes.checks && diagRes.checks.length > 0 ? { checks: diagRes.checks } : {}),
+                  ...(diagRes.branches && diagRes.branches.length > 0 ? { branches: diagRes.branches } : {}),
+                  ...(diagRes.added_units && diagRes.added_units.length > 0 ? { added: diagRes.added_units } : {}),
+                  ...(diagRes.failed ? { failed: true } : {}),
+                };
+                updateBeatsFor(expKey, (list) => {
+                  const idx = list.findIndex((b) => b.pending && b.pendingId === pendingId);
+                  if (idx >= 0) list[idx] = settled;
+                  else list.push(settled);
+                });
+                void practice.refreshExplorations();
+                requestAnimationFrame(() => {
+                  autoGrow();
+                  scrollPadIntoView();
+                });
+              })
+              .catch((err) => {
+                const aborted = diagCtrl.signal.aborted || (err instanceof DOMException && err.name === "AbortError");
+                if (aborted) {
+                  updateBeatsFor(expKey, (list) => {
+                    const idx = list.findIndex((b) => b.pending && b.pendingId === pendingId);
+                    if (idx >= 0) list.splice(idx, 1);
+                  });
+                  return;
+                }
+                if (disposed) return;
+                updateBeatsFor(expKey, (list) => {
+                  const idx = list.findIndex((b) => b.pending && b.pendingId === pendingId);
+                  const failedBeat: Beat = {
+                    user: diagUserText,
+                    coach: err instanceof Error ? err.message : "Could not generate diagnostic checks.",
+                    failed: true,
+                  };
+                  if (idx >= 0) list[idx] = failedBeat;
+                  else list.push(failedBeat);
+                });
+              })
+              .finally(() => {
+                if (activeExploreReqId === diagReqId) activeExploreReqId = null;
+                if (activeAbort === diagCtrl) {
+                  activeAbort = null;
+                  if (!disposed) setBusy(false);
+                }
+              });
+          });
+          return;
+        } catch {
+          // If promotion failed transiently, fall back to settling the MCQ card normally so the user is never stuck.
+          if (disposed || ctrl.signal.aborted) return;
+        }
       }
 
       settleMcq(ownerKey, res);
@@ -1649,8 +1804,14 @@ export function DrillView() {
     }
     if (editable || e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) return;
     // Match the physical digit row too, so layouts that need Shift for digits (AZERTY) still work unshifted.
-    const digit = /^[1-4]$/.test(e.key) ? Number(e.key) : Number(/^Digit([1-4])$/.exec(e.code)?.[1] ?? 0);
-    const choice = digit > 0 ? mcqChoices()[digit - 1] : undefined;
+    const digit = /^[1-9]$/.test(e.key) ? Number(e.key) : Number(/^Digit([1-9])$/.exec(e.code)?.[1] ?? 0);
+    const list = mcqChoices();
+    if (digit === list.length + 1) {
+      e.preventDefault();
+      void submitMcq("idk");
+      return;
+    }
+    const choice = digit > 0 ? list[digit - 1] : undefined;
     if (!choice) return;
     e.preventDefault();
     void submitMcq("choice", choice.id);
@@ -3673,29 +3834,57 @@ export function DrillView() {
                         );
                       }}
                     </For>
-                  </div>
-                  <Show when={mcqOpen()}>
-                    <Show when={mcqError()}>
-                      {(msg) => (
-                        <p class="v2-error-line v2-mcq-error" role="alert">
-                          {msg()}
-                        </p>
-                      )}
+                    <Show when={mcqOpen() || mcqResult()?.outcome === "idk"}>
+                      {(() => {
+                        const idkIdx = () => mcqChoices().length;
+                        const isPendingIdk = () => mcqSubmitting() === "__idk__";
+                        const isSelectedIdk = () => mcqResult()?.outcome === "idk";
+                        return (
+                          <div
+                            ref={(el) => {
+                              mcqOptionEls[idkIdx()] = el;
+                            }}
+                            class={{
+                              "v2-mcq-option": true,
+                              "is-idk": true,
+                              "is-selected": isSelectedIdk(),
+                              "is-pending": isPendingIdk(),
+                              "is-locked": !mcqOpen(),
+                            }}
+                            role="button"
+                            aria-keyshortcuts={String(idkIdx() + 1)}
+                            aria-disabled={!mcqOpen() || busy() ? "true" : undefined}
+                            data-tip="Explore with easier diagnostic checks to pinpoint the gap"
+                            tabindex={mcqOpen() && !busy() ? 0 : -1}
+                            onPointerDown={onMcqOptionPointerDown}
+                            onClick={() => {
+                              if (!mcqOpen() || busy()) return;
+                              void submitMcq("idk");
+                            }}
+                            onKeyDown={(e) => onMcqOptionKey(e, idkIdx())}
+                          >
+                            <span class="v2-mcq-mark" aria-hidden="true">
+                              <span class="v2-mcq-num">{idkIdx() + 1}</span>
+                              <Show when={isPendingIdk()}>
+                                <span class="v2-spinner v2-mcq-spin" />
+                              </Show>
+                            </span>
+                            <span class="v2-mcq-text">
+                              <Show when={isPendingIdk()} fallback="I don't know">
+                                Opening diagnostic exploration…
+                              </Show>
+                            </span>
+                          </div>
+                        );
+                      })()}
                     </Show>
-                    <div class="v2-mcq-foot">
-                      <button
-                        type="button"
-                        class={{ "v2-mcq-reveal": true, "is-pending": mcqSubmitting() === "__idk__" }}
-                        data-tip="I don't know — show the answer and bring this card back soon"
-                        disabled={busy()}
-                        onClick={() => void submitMcq("idk")}
-                      >
-                        <Show when={mcqSubmitting() === "__idk__"} fallback="Show answer">
-                          <span class="v2-spinner" aria-hidden="true" />
-                          <span>Showing answer</span>
-                        </Show>
-                      </button>
-                    </div>
+                  </div>
+                  <Show when={mcqOpen() && mcqError()}>
+                    {(msg) => (
+                      <p class="v2-error-line v2-mcq-error" role="alert">
+                        {msg()}
+                      </p>
+                    )}
                   </Show>
                 </div>
 

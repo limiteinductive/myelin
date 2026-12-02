@@ -4571,6 +4571,14 @@ Call record_turn_assessment ONCE right now for mode="${params.agentContext.mode}
       activeHabits: string[];
       learnerMemory?: string | null | undefined;
       repContext?: { unitText: string; depth: Depth; prompt: string; grade: Grade } | undefined;
+      diagnosticMcq?:
+        | {
+            prompt: string;
+            choices: string[];
+            unitText: string;
+            prereqs: string[];
+          }
+        | undefined;
       checkResults?: ExploreCheckResult[] | undefined;
     },
     onText?: (partialMessage: string) => void,
@@ -4597,7 +4605,17 @@ Call record_turn_assessment ONCE right now for mode="${params.agentContext.mode}
 - On normal conceptual follow-up questions, leave "rep_fix": null.`
       : "";
 
-    const sys = input.repContext ? `${EXPLORE_HOT_SYSTEM}${repMetaRule}` : EXPLORE_HOT_SYSTEM;
+    const diagnosticRule = input.diagnosticMcq
+      ? `\n\nDIAGNOSTIC GAP-FINDING MODE (the learner chose "I don't know" on a practice MCQ):
+- DO NOT reveal, name, or spoil the correct answer to the original MCQ in "message", "check_context", or any check stem.
+- Keep "message" very brief and calm (1–2 sentences): acknowledge the original question without lecturing, and invite the learner to locate the exact missing step using the easier diagnostic checks below.
+- REQUIRED: emit a "checks" array of 3 stepped, easier diagnostic multiple-choice checks (difficulty "easy", "easy", "medium") that decompose the underlying prerequisites and intermediate steps of the original question from the ground up, so the learner's answers pinpoint the exact gap.
+- Every diagnostic check must have 3–4 concise, mutually exclusive choices with a crisp 1-sentence "why" explaining that sub-step (never spoiling the final answer to the original MCQ).
+- Include a concise 1-line "check_context" tying the diagnostic checks to the original setup, and 2 short "branches" (e.g. "Walk through the step I missed" and "I see it now — let me solve the original question").`
+      : "";
+
+    const sys = `${EXPLORE_HOT_SYSTEM}${repMetaRule}${diagnosticRule}`;
+    const mdSys = `${EXPLORE_HOT_MD_SYSTEM}${diagnosticRule}`;
 
     const thread = input.turns
       .slice(-20)
@@ -4606,9 +4624,28 @@ Call record_turn_assessment ONCE right now for mode="${params.agentContext.mode}
 
     const mem = trimLearnerMemory(input.learnerMemory);
     const checkResultsBlock = formatCheckResultsXml(input.checkResults);
+    const diagnosticBlock = input.diagnosticMcq
+      ? [
+          "<diagnostic_target>",
+          `Original MCQ prompt: ${input.diagnosticMcq.prompt}`,
+          input.diagnosticMcq.choices.length > 0
+            ? `Original choices (DO NOT reveal which is correct):\n${input.diagnosticMcq.choices.map((c, i) => `${i + 1}. ${c}`).join("\n")}`
+            : "",
+          input.diagnosticMcq.unitText
+            ? `Underlying target concept (private — decompose into easier prerequisite checks without giving away the final answer): ${input.diagnosticMcq.unitText}`
+            : "",
+          input.diagnosticMcq.prereqs.length > 0
+            ? `Known prerequisites (rests_on):\n${input.diagnosticMcq.prereqs.slice(0, 5).map((p) => `- ${p}`).join("\n")}`
+            : "",
+          "</diagnostic_target>",
+        ]
+          .filter(Boolean)
+          .join("\n")
+      : "";
     const lines = [
       mem ? `Learner preferences & background (use as defaults, not rigid rules):\n${mem}` : "",
       input.activeHabits.length ? `Active thinking moves:\n- ${input.activeHabits.slice(0, 8).join("\n- ")}` : "",
+      diagnosticBlock,
       `Learner opening prompt/attempt:\n${input.initial.trim() || "(see attached sketch)"}`,
       thread ? `Exchange so far:\n${thread}` : "",
       checkResultsBlock,
@@ -4619,7 +4656,7 @@ Call record_turn_assessment ONCE right now for mode="${params.agentContext.mode}
     const rawDeltaReply = input.reply?.trim()
       ? `Learner latest reply:\n${input.reply.trim()}`
       : `Learner latest reply:\n${input.initial.trim() || "(see attached sketch)"}`;
-    const deltaUser = checkResultsBlock ? `${checkResultsBlock}\n\n${rawDeltaReply}` : rawDeltaReply;
+    const deltaUser = [diagnosticBlock, checkResultsBlock, rawDeltaReply].filter(Boolean).join("\n\n");
     const expectedPriorTurns = Math.ceil(input.turns.length / 2);
 
     const userContent: unknown = input.sketchDataUrl
@@ -4647,7 +4684,7 @@ Call record_turn_assessment ONCE right now for mode="${params.agentContext.mode}
             fallbackWorker: this.agyWorker,
             fallbackWorkerName: "agy",
             modelId: this.exploreSlug,
-            systemPrompt: EXPLORE_HOT_MD_SYSTEM,
+            systemPrompt: mdSys,
             userPrompt: fullUser,
             deltaPrompt: input.turns.length > 0 ? deltaUser : undefined,
             sessionKey: input.sessionKey,
@@ -4665,7 +4702,7 @@ Call record_turn_assessment ONCE right now for mode="${params.agentContext.mode}
             effort: this.llmEffort,
             temperature: 0.2,
             maxTokens: 1800,
-            systemPrompt: EXPLORE_HOT_MD_SYSTEM,
+            systemPrompt: mdSys,
             userContent,
             agentContext: ctxWithText,
             signal,
