@@ -260,12 +260,10 @@ function checkDeckSignature(turn: {
   check?: ExploreCheck | undefined;
 }): string {
   const list = turn.checks && turn.checks.length > 0 ? turn.checks : turn.check ? [turn.check] : [];
-  return list
-    .map(
-      (c) =>
-        `${c.id ?? ""}\x1f${c.prompt}\x1f${c.answer_id ?? ""}\x1f${(c.choices ?? []).map((ch) => `${ch.id}:${ch.text}`).join("\x1e")}`,
-    )
-    .join("\0");
+  if (list.length === 0) return "";
+  return JSON.stringify(
+    list.map((c) => [c.id ?? "", c.prompt, c.answer_id ?? "", (c.choices ?? []).map((ch) => [ch.id, ch.text])]),
+  );
 }
 
 function cleanBeats(beats: Beat[], dropSketches: boolean): Beat[] {
@@ -2072,9 +2070,10 @@ export function createPracticeStore(userId: string, opts: { autoLoad?: boolean }
                 }
               } else {
                 // Only preserve client-side check selections/citations when an unused prior beat matches
-                // user prose, coach prose, AND full check deck signature (never across different checks).
+                // serverTurnId (when present), user prose, coach prose, AND full structured check deck signature.
                 const matchIdx = prevLocalSnapshot.findIndex((b, bi) => {
                   if (usedLocalIndices.has(bi)) return false;
+                  if (srvId && b.serverTurnId && b.serverTurnId !== srvId) return false;
                   if (b.user !== srvTurn.user || b.coach !== srvTurn.coach) return false;
                   const bSig = checkDeckSignature(b);
                   return bSig === srvSig || (bSig === "" && !b.checkResult && !b.checkResults);
@@ -2082,6 +2081,7 @@ export function createPracticeStore(userId: string, opts: { autoLoad?: boolean }
                 const matchedLocal = matchIdx >= 0 ? prevLocalSnapshot[matchIdx] : undefined;
                 if (matchIdx >= 0) usedLocalIndices.add(matchIdx);
                 const nextBeat: Beat = {
+                  ...(srvId ? { serverTurnId: srvId } : {}),
                   ...(matchedLocal?.citations ? { citations: matchedLocal.citations } : {}),
                   ...(matchedLocal?.sketch ? { sketch: matchedLocal.sketch } : {}),
                   ...(matchedLocal?.checkResult

@@ -2596,6 +2596,7 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
     store.catchUp();
     const body = (await c.req.json().catch(() => null)) as {
       _turn_id?: string;
+      _lease_token?: string;
       expected_revision?: number;
       client_req_id?: string;
       exploration_id?: string | null;
@@ -2909,13 +2910,16 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
 
         const exploreAffordances = pickExploreAffordances(res);
         const canonicalTurnId = typeof body?._turn_id === "string" && body._turn_id.trim() ? body._turn_id.trim() : null;
+        const canonicalLeaseToken =
+          typeof body?._lease_token === "string" && body._lease_token.trim() ? body._lease_token.trim() : null;
         const expectedPostRevision =
           typeof body?.expected_revision === "number" && Number.isFinite(body.expected_revision)
             ? body.expected_revision
             : undefined;
 
         // Persist post-rep follow-up durably onto `drill_attempts.post_turns_json` (never touching practice turns or assistance_count).
-        // When invoked via a canonical idempotent turn (`_turn_id`), commit the turn, revision, and complete replayable receipt atomically.
+        // When invoked via a canonical idempotent turn (`_turn_id`), commit the turn, revision, and complete replayable receipt atomically,
+        // fenced by `canonicalLeaseToken` so a late worker whose lease expired rolls back cleanly.
         if (!isStandaloneExploration && postAttemptId && !res.failed && store.getAttempt(postAttemptId)) {
           const postTurnId = canonicalTurnId || uuidv7(now + 1);
           const updatedAttempt = store.appendAttemptPostTurn(
@@ -2934,6 +2938,7 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
               ...(canonicalTurnId
                 ? {
                     turnId: canonicalTurnId,
+                    leaseToken: canonicalLeaseToken,
                     receiptResponse: (nextRev, committedPostTurnId) => ({
                       message: res.message,
                       ...exploreAffordances,
@@ -3821,6 +3826,7 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
     const body = (await c.req.json().catch(() => null)) as {
       attempt_id?: string;
       _turn_id?: string;
+      _lease_token?: string;
       exercise_id?: string;
       expected_revision?: number;
       unit_id?: string;
@@ -4695,10 +4701,12 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
       };
 
       const reqTurnId = typeof body._turn_id === "string" && body._turn_id.trim() ? body._turn_id.trim() : null;
+      const reqLeaseToken =
+        typeof body._lease_token === "string" && body._lease_token.trim() ? body._lease_token.trim() : null;
       if (verdict.ok && !verdict.failed) {
-        store.setAttemptResult(attemptId, payload, { turnId: reqTurnId });
-      } else if (reqTurnId && !verdict.failed) {
-        store.completeTurnRequest(attemptId, reqTurnId, payload);
+        store.setAttemptResult(attemptId, payload, { turnId: reqTurnId, leaseToken: reqLeaseToken });
+      } else if (reqTurnId && reqLeaseToken && !verdict.failed) {
+        store.completeTurnRequest(attemptId, reqTurnId, payload, reqLeaseToken);
       }
 
       return payload;
@@ -4712,6 +4720,7 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
     const body = (await c.req.json().catch(() => null)) as {
       attempt_id?: string;
       _turn_id?: string;
+      _lease_token?: string;
       exercise_id?: string;
       expected_revision?: number;
       unit_id?: string;
@@ -5405,10 +5414,12 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
       };
 
       const reqTurnId = typeof body._turn_id === "string" && body._turn_id.trim() ? body._turn_id.trim() : null;
+      const reqLeaseToken =
+        typeof body._lease_token === "string" && body._lease_token.trim() ? body._lease_token.trim() : null;
       if (verdict.ok && !verdict.failed) {
-        store.setAttemptResult(attemptId, payload, { turnId: reqTurnId });
-      } else if (reqTurnId && !verdict.failed) {
-        store.completeTurnRequest(attemptId, reqTurnId, payload);
+        store.setAttemptResult(attemptId, payload, { turnId: reqTurnId, leaseToken: reqLeaseToken });
+      } else if (reqTurnId && reqLeaseToken && !verdict.failed) {
+        store.completeTurnRequest(attemptId, reqTurnId, payload, reqLeaseToken);
       }
 
       return payload;
@@ -5855,6 +5866,7 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
       targetBody = {
         attempt_id: attemptId,
         ...(turnId ? { _turn_id: turnId } : {}),
+        ...(claimedLeaseToken ? { _lease_token: claimedLeaseToken } : {}),
         unit_id: unitId,
         ...(body.choice_id ? { choice_id: body.choice_id } : {}),
         ...(body.idk ? { idk: true } : {}),
@@ -5868,6 +5880,7 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
       targetPath = `/api/drill/explore${streamQuery}`;
       targetBody = {
         ...(turnId ? { _turn_id: turnId } : {}),
+        ...(claimedLeaseToken ? { _lease_token: claimedLeaseToken } : {}),
         ...(expectedRevisionForward !== undefined ? { expected_revision: expectedRevisionForward } : {}),
         mode: "post_rep",
         initial: `Completed practice on: ${repPrompt} (Unit: ${unit?.text ?? unitId})`,
@@ -5889,6 +5902,7 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
       targetBody = {
         attempt_id: attemptId,
         ...(turnId ? { _turn_id: turnId } : {}),
+        ...(claimedLeaseToken ? { _lease_token: claimedLeaseToken } : {}),
         ...(forwardedExerciseId ? { exercise_id: forwardedExerciseId } : {}),
         ...(expectedRevisionForward !== undefined ? { expected_revision: expectedRevisionForward } : {}),
         unit_id: unitId,
@@ -5914,6 +5928,7 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
         targetBody = {
           attempt_id: attemptId,
           ...(turnId ? { _turn_id: turnId } : {}),
+          ...(claimedLeaseToken ? { _lease_token: claimedLeaseToken } : {}),
           ...(forwardedExerciseId ? { exercise_id: forwardedExerciseId } : {}),
           ...(expectedRevisionForward !== undefined ? { expected_revision: expectedRevisionForward } : {}),
           unit_id: unitId,
@@ -5937,6 +5952,7 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
         targetBody = {
           attempt_id: attemptId,
           ...(turnId ? { _turn_id: turnId } : {}),
+          ...(claimedLeaseToken ? { _lease_token: claimedLeaseToken } : {}),
           ...(forwardedExerciseId ? { exercise_id: forwardedExerciseId } : {}),
           ...(expectedRevisionForward !== undefined ? { expected_revision: expectedRevisionForward } : {}),
           unit_id: unitId,
@@ -5994,7 +6010,7 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
 
     const leaseRenew = setInterval(() => {
       if (!workAc.signal.aborted) {
-        store.renewTurnRequestLease(attemptId, turnId, 120_000, Date.now(), leaseToken);
+        store.renewTurnRequestLease(attemptId, turnId, leaseToken, 120_000, Date.now());
       }
     }, 30_000);
     if (typeof leaseRenew.unref === "function") leaseRenew.unref();
@@ -6010,12 +6026,12 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
         const res = await app.fetch(forwarded);
         const ct = (res.headers.get("content-type") ?? "").toLowerCase();
         if (workAc.signal.aborted) {
-          store.failTurnRequest(attemptId, turnId, Date.now(), leaseToken);
+          store.failTurnRequest(attemptId, turnId, leaseToken);
           throw new Error("Turn cancelled");
         }
         if (!res.ok) {
           const errBody = (await res.json().catch(() => ({ error: `HTTP ${res.status}` }))) as Record<string, unknown>;
-          store.failTurnRequest(attemptId, turnId, Date.now(), leaseToken);
+          store.failTurnRequest(attemptId, turnId, leaseToken);
           throw new TurnHttpError(res.status, errBody);
         }
         const isFailedTurnPayload = (val: unknown): boolean =>
@@ -6024,13 +6040,13 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
         if (ct.includes("application/json")) {
           const data = await res.json();
           if (workAc.signal.aborted) {
-            store.failTurnRequest(attemptId, turnId, Date.now(), leaseToken);
+            store.failTurnRequest(attemptId, turnId, leaseToken);
             throw new Error("Turn cancelled");
           }
           if (isFailedTurnPayload(data)) {
-            store.failTurnRequest(attemptId, turnId, Date.now(), leaseToken);
+            store.failTurnRequest(attemptId, turnId, leaseToken);
           } else {
-            store.completeTurnRequest(attemptId, turnId, data, Date.now(), leaseToken);
+            store.completeTurnRequest(attemptId, turnId, data, leaseToken);
           }
           return data;
         }
@@ -6076,23 +6092,23 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
           });
           if (capturedDone !== undefined) {
             if (workAc.signal.aborted) {
-              store.failTurnRequest(attemptId, turnId, Date.now(), leaseToken);
+              store.failTurnRequest(attemptId, turnId, leaseToken);
               throw new Error("Turn cancelled");
             }
             if (isFailedTurnPayload(capturedDone)) {
-              store.failTurnRequest(attemptId, turnId, Date.now(), leaseToken);
+              store.failTurnRequest(attemptId, turnId, leaseToken);
             } else {
-              store.completeTurnRequest(attemptId, turnId, capturedDone, Date.now(), leaseToken);
+              store.completeTurnRequest(attemptId, turnId, capturedDone, leaseToken);
             }
             return capturedDone;
           }
-          store.failTurnRequest(attemptId, turnId, Date.now(), leaseToken);
+          store.failTurnRequest(attemptId, turnId, leaseToken);
           throw new Error(capturedError ?? (workAc.signal.aborted ? "Turn cancelled" : "Stream ended before completion"));
         }
-        store.failTurnRequest(attemptId, turnId, Date.now(), leaseToken);
+        store.failTurnRequest(attemptId, turnId, leaseToken);
         throw new Error("Unexpected turn response content type");
       } catch (err) {
-        store.failTurnRequest(attemptId, turnId, Date.now(), leaseToken);
+        store.failTurnRequest(attemptId, turnId, leaseToken);
         throw err;
       } finally {
         clearInterval(leaseRenew);
@@ -6124,7 +6140,7 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
         live.ac.abort();
       }
       if (attemptId && turnId) {
-        store.failTurnRequest(attemptId, turnId, Date.now(), live.leaseToken);
+        store.failTurnRequest(attemptId, turnId, live.leaseToken);
       }
       return c.json({ ok: true, cancelled: true });
     }

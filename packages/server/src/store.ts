@@ -1110,6 +1110,7 @@ export class EventStore {
       updatedResult?: Record<string, unknown> | null;
       updatedGrade?: string | null;
       turnId?: string | null;
+      leaseToken?: string | null;
       receiptResponse?: (nextRevision: number, turnId: string) => Record<string, unknown>;
     },
   ): DrillAttemptRecord | null {
@@ -1152,7 +1153,19 @@ export class EventStore {
         changed_at: now,
       });
       if (opts?.turnId && opts.receiptResponse) {
-        this.completeTurnRequest(attemptId, opts.turnId, opts.receiptResponse(nextRevision, stamped.id!), now);
+        const completed =
+          typeof opts.leaseToken === "string" && opts.leaseToken.length > 0
+            ? this.completeTurnRequest(
+                attemptId,
+                opts.turnId,
+                opts.receiptResponse(nextRevision, stamped.id!),
+                opts.leaseToken,
+                now,
+              )
+            : false;
+        if (!completed) {
+          throw new StaleError(`turn ${opts.turnId} lease lost before commit`);
+        }
       }
       return this.getAttempt(attemptId);
     });
@@ -1260,15 +1273,15 @@ export class EventStore {
   setAttemptResult(
     attemptId: string,
     result: Record<string, unknown>,
-    opts?: { turnId?: string | null; now?: number },
+    opts?: { turnId?: string | null; leaseToken?: string | null; now?: number },
   ): void {
     const now = opts?.now ?? Date.now();
     this.runInTransaction(() => {
       this.db
         .prepare("UPDATE drill_attempts SET result_json = ?, updated_at = ? WHERE attempt_id = ?")
         .run(JSON.stringify(result), now, attemptId);
-      if (opts?.turnId) {
-        this.completeTurnRequest(attemptId, opts.turnId, result, now);
+      if (opts?.turnId && opts?.leaseToken) {
+        this.completeTurnRequest(attemptId, opts.turnId, result, opts.leaseToken, now);
       }
     });
   }
@@ -1287,73 +1300,46 @@ export class EventStore {
   renewTurnRequestLease(
     attemptId: string,
     turnId: string,
+    leaseToken: string,
     leaseMs = 120_000,
     now = Date.now(),
-    leaseToken?: string,
-  ): void {
-    if (leaseToken) {
-      this.db
-        .prepare(
-          `UPDATE attempt_turn_requests
-           SET lease_until = ?, updated_at = ?
-           WHERE attempt_id = ? AND turn_id = ? AND state = 'in_progress' AND lease_token = ?`,
-        )
-        .run(now + leaseMs, now, attemptId, turnId, leaseToken);
-      return;
-    }
-    this.db
+  ): boolean {
+    const res = this.db
       .prepare(
         `UPDATE attempt_turn_requests
          SET lease_until = ?, updated_at = ?
-         WHERE attempt_id = ? AND turn_id = ? AND state = 'in_progress'`,
+         WHERE attempt_id = ? AND turn_id = ? AND state = 'in_progress' AND lease_token = ?`,
       )
-      .run(now + leaseMs, now, attemptId, turnId);
+      .run(now + leaseMs, now, attemptId, turnId, leaseToken);
+    return Number(res.changes ?? 0) > 0;
   }
 
   completeTurnRequest(
     attemptId: string,
     turnId: string,
     response: unknown,
+    leaseToken: string,
     now = Date.now(),
-    leaseToken?: string,
-  ): void {
-    if (leaseToken) {
-      this.db
-        .prepare(
-          `UPDATE attempt_turn_requests
-           SET state = 'completed', lease_until = NULL, lease_token = NULL, response_json = ?, updated_at = ?
-           WHERE attempt_id = ? AND turn_id = ? AND lease_token = ?`,
-        )
-        .run(JSON.stringify(response), now, attemptId, turnId, leaseToken);
-      return;
-    }
-    this.db
+  ): boolean {
+    const res = this.db
       .prepare(
         `UPDATE attempt_turn_requests
          SET state = 'completed', lease_until = NULL, lease_token = NULL, response_json = ?, updated_at = ?
-         WHERE attempt_id = ? AND turn_id = ?`,
+         WHERE attempt_id = ? AND turn_id = ? AND state = 'in_progress' AND lease_token = ?`,
       )
-      .run(JSON.stringify(response), now, attemptId, turnId);
+      .run(JSON.stringify(response), now, attemptId, turnId, leaseToken);
+    return Number(res.changes ?? 0) > 0;
   }
 
-  failTurnRequest(attemptId: string, turnId: string, now = Date.now(), leaseToken?: string): void {
-    if (leaseToken) {
-      this.db
-        .prepare(
-          `UPDATE attempt_turn_requests
-           SET state = 'failed', lease_until = NULL, lease_token = NULL, updated_at = ?
-           WHERE attempt_id = ? AND turn_id = ? AND state != 'completed' AND lease_token = ?`,
-        )
-        .run(now, attemptId, turnId, leaseToken);
-      return;
-    }
-    this.db
+  failTurnRequest(attemptId: string, turnId: string, leaseToken: string, now = Date.now()): boolean {
+    const res = this.db
       .prepare(
         `UPDATE attempt_turn_requests
          SET state = 'failed', lease_until = NULL, lease_token = NULL, updated_at = ?
-         WHERE attempt_id = ? AND turn_id = ? AND state != 'completed'`,
+         WHERE attempt_id = ? AND turn_id = ? AND state != 'completed' AND lease_token = ?`,
       )
-      .run(now, attemptId, turnId);
+      .run(now, attemptId, turnId, leaseToken);
+    return Number(res.changes ?? 0) > 0;
   }
 
   /** Counts MCQs issued in a sitting, optionally filtered by role. */
