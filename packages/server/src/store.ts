@@ -51,8 +51,22 @@ export interface AttemptTurnRequestRecord {
   expected_revision: number;
   state: "in_progress" | "completed" | "failed";
   lease_until: number | null;
+  owner_pid: number | null;
   response_json: string | null;
   updated_at: number;
+}
+
+function isProcessAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  if (pid === process.pid) return true;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | undefined)?.code;
+    // ESRCH means the kernel confirmed the PID no longer exists; EPERM means it is alive under another user.
+    return code !== "ESRCH";
+  }
 }
 
 export class ConflictError extends Error {}
@@ -334,6 +348,7 @@ export class EventStore {
         state TEXT NOT NULL,
         lease_until INTEGER,
         lease_token TEXT,
+        owner_pid INTEGER,
         response_json TEXT,
         updated_at INTEGER NOT NULL,
         PRIMARY KEY(attempt_id, turn_id)
@@ -482,6 +497,9 @@ export class EventStore {
     const turnReqCols = this.db.prepare("PRAGMA table_info(attempt_turn_requests)").all() as unknown as { name?: string }[];
     if (!turnReqCols.some((c) => c.name === "lease_token")) {
       this.db.exec("ALTER TABLE attempt_turn_requests ADD COLUMN lease_token TEXT");
+    }
+    if (!turnReqCols.some((c) => c.name === "owner_pid")) {
+      this.db.exec("ALTER TABLE attempt_turn_requests ADD COLUMN owner_pid INTEGER");
     }
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS diagnostic_notes (
@@ -1210,6 +1228,7 @@ export class EventStore {
       expected_revision: Number(r.expected_revision ?? 0),
       state,
       lease_until: typeof r.lease_until === "number" ? r.lease_until : null,
+      owner_pid: typeof r.owner_pid === "number" ? r.owner_pid : null,
       response_json: typeof r.response_json === "string" ? r.response_json : null,
       updated_at: Number(r.updated_at ?? 0),
     };
@@ -1222,6 +1241,7 @@ export class EventStore {
     expectedRevision: number;
     enforceRevision?: boolean;
     leaseMs?: number;
+    ownerPid?: number;
     now?: number;
   }):
     | { status: "claimed"; leaseToken: string }
@@ -1233,6 +1253,7 @@ export class EventStore {
       const now = args.now ?? Date.now();
       const leaseUntil = now + (args.leaseMs ?? 120_000);
       const leaseToken = uuidv7(now);
+      const ownerPid = args.ownerPid ?? process.pid;
       const existing = this.getTurnRequest(args.attemptId, args.turnId);
       if (existing) {
         if (existing.payload_hash !== args.payloadHash) return { status: "conflict" };
@@ -1240,7 +1261,12 @@ export class EventStore {
           return { status: "completed", response: JSON.parse(existing.response_json) };
         }
         if (existing.state === "in_progress" && existing.lease_until && existing.lease_until > now) {
-          return { status: "in_progress" };
+          // If the lease owner PID is confirmed dead (ESRCH, e.g. after server restart/crash),
+          // reclaim immediately instead of locking out retries until lease expiry.
+          const ownerAlive = existing.owner_pid == null || isProcessAlive(existing.owner_pid);
+          if (ownerAlive) {
+            return { status: "in_progress" };
+          }
         }
       }
       if (args.enforceRevision) {
@@ -1253,18 +1279,18 @@ export class EventStore {
         this.db
           .prepare(
             `UPDATE attempt_turn_requests
-             SET state = 'in_progress', expected_revision = ?, lease_until = ?, lease_token = ?, updated_at = ?
+             SET state = 'in_progress', expected_revision = ?, lease_until = ?, lease_token = ?, owner_pid = ?, updated_at = ?
              WHERE attempt_id = ? AND turn_id = ?`,
           )
-          .run(args.expectedRevision, leaseUntil, leaseToken, now, args.attemptId, args.turnId);
+          .run(args.expectedRevision, leaseUntil, leaseToken, ownerPid, now, args.attemptId, args.turnId);
         return { status: "claimed", leaseToken };
       }
       this.db
         .prepare(
-          `INSERT INTO attempt_turn_requests (attempt_id, turn_id, payload_hash, expected_revision, state, lease_until, lease_token, response_json, updated_at)
-           VALUES (?, ?, ?, ?, 'in_progress', ?, ?, NULL, ?)`,
+          `INSERT INTO attempt_turn_requests (attempt_id, turn_id, payload_hash, expected_revision, state, lease_until, lease_token, owner_pid, response_json, updated_at)
+           VALUES (?, ?, ?, ?, 'in_progress', ?, ?, ?, NULL, ?)`,
         )
-        .run(args.attemptId, args.turnId, args.payloadHash, args.expectedRevision, leaseUntil, leaseToken, now);
+        .run(args.attemptId, args.turnId, args.payloadHash, args.expectedRevision, leaseUntil, leaseToken, ownerPid, now);
       return { status: "claimed", leaseToken };
     });
   }

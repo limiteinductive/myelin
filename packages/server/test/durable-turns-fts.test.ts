@@ -589,4 +589,76 @@ describe("PR 1A: durable post-rep turns, atomic transactions, learning_changes &
     expect(d2Body.skipped).toBe(true);
     expect(dreamCalls).toBe(1);
   });
+
+  it("reclaims in-progress leases owned by a dead PID while protecting live-PID leases", () => {
+    const { store } = setup(async () => new Response("{}", { status: 200 }));
+    const now = Date.now();
+    const attemptId = uuidv7(now);
+    const turnId = uuidv7(now + 1);
+
+    // Find a PID guaranteed not to exist (ESRCH)
+    let deadPid = 999_999;
+    while (deadPid > 100_000) {
+      try {
+        process.kill(deadPid, 0);
+        deadPid--;
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code === "ESRCH") break;
+        deadPid--;
+      }
+    }
+
+    // 1. Live PID lease cannot be stolen while unexpired
+    const liveClaim = store.claimTurnRequest({
+      attemptId,
+      turnId,
+      payloadHash: "hash-a",
+      expectedRevision: 0,
+      ownerPid: process.pid,
+      leaseMs: 120_000,
+      now,
+    });
+    expect(liveClaim.status).toBe("claimed");
+
+    const blocked = store.claimTurnRequest({
+      attemptId,
+      turnId,
+      payloadHash: "hash-a",
+      expectedRevision: 0,
+      leaseMs: 120_000,
+      now: now + 5_000,
+    });
+    expect(blocked.status).toBe("in_progress");
+
+    // 2. Dead PID lease (e.g. after server restart/crash) is reclaimed immediately
+    const deadTurnId = uuidv7(now + 2);
+    const deadClaim = store.claimTurnRequest({
+      attemptId,
+      turnId: deadTurnId,
+      payloadHash: "hash-b",
+      expectedRevision: 0,
+      ownerPid: deadPid,
+      leaseMs: 120_000,
+      now,
+    });
+    expect(deadClaim.status).toBe("claimed");
+    if (deadClaim.status !== "claimed") throw new Error("expected claimed");
+
+    const reclaimed = store.claimTurnRequest({
+      attemptId,
+      turnId: deadTurnId,
+      payloadHash: "hash-b",
+      expectedRevision: 0,
+      leaseMs: 120_000,
+      now: now + 1_000,
+    });
+    expect(reclaimed.status).toBe("claimed");
+    if (reclaimed.status !== "claimed") throw new Error("expected reclaimed");
+    expect(reclaimed.leaseToken).not.toBe(deadClaim.leaseToken);
+    expect(store.getTurnRequest(attemptId, deadTurnId)?.owner_pid).toBe(process.pid);
+
+    // Old dead lease token is fenced out
+    expect(store.completeTurnRequest(attemptId, deadTurnId, { ok: false }, deadClaim.leaseToken, now + 2_000)).toBe(false);
+    expect(store.completeTurnRequest(attemptId, deadTurnId, { ok: true }, reclaimed.leaseToken, now + 2_000)).toBe(true);
+  });
 });
