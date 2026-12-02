@@ -1650,6 +1650,27 @@ export function createPracticeStore(userId: string, opts: { autoLoad?: boolean }
             s.sessions[a.unit_id] = restored;
             if (a.prompt && !s.promptMap[a.unit_id]) s.promptMap[a.unit_id] = a.prompt;
             clearedStale = true;
+          } else {
+            const localSess = s.sessions[a.unit_id];
+            if (localSess && localSess.attemptId === a.attempt_id && !localSess.beats.some((b) => b.pending)) {
+              const settledLocalCount = localSess.beats.filter((b) => !b.pending && !b.failed).length;
+              const serverRev = typeof a.revision === "number" ? a.revision : 0;
+              const serverHasMore = a.turns.length > settledLocalCount;
+              const serverNewer = serverRev > (localSess.revision ?? 0) && a.turns.length >= settledLocalCount;
+              if (serverHasMore || serverNewer) {
+                localSess.beats = a.turns.map((t) => ({
+                  user: t.user,
+                  ...(t.kind ? { kind: t.kind } : {}),
+                  coach: t.coach,
+                  ...(t.failed ? { failed: true } : {}),
+                  ...(t.annotations && t.annotations.length > 0 ? { annotations: t.annotations } : {}),
+                  ...(t.added && t.added.length > 0 ? { added: t.added } : {}),
+                }));
+                if (typeof a.revision === "number") localSess.revision = a.revision;
+                if (typeof a.active_ms === "number" && a.active_ms > (localSess.activeMs ?? 0)) localSess.activeMs = a.active_ms;
+                clearedStale = true;
+              }
+            }
           }
         }
 
@@ -1711,7 +1732,19 @@ export function createPracticeStore(userId: string, opts: { autoLoad?: boolean }
               }
               localSess.revision = ra.revision;
               if (ra.promoted_exploration_id) localSess.promotedExplorationId = ra.promoted_exploration_id;
-              if (!localSess.passedVerdict && ra.result) localSess.passedVerdict = ra.result;
+              if (!localSess.passedVerdict && ra.result) {
+                if (!localSess.beats.some((b) => b.pending) && ra.turns.length > 0) {
+                  localSess.beats = ra.turns.map((t) => ({
+                    user: t.user,
+                    ...(t.kind ? { kind: t.kind } : {}),
+                    coach: t.coach,
+                    ...(t.failed ? { failed: true } : {}),
+                    ...(t.annotations && t.annotations.length > 0 ? { annotations: t.annotations } : {}),
+                    ...(t.added && t.added.length > 0 ? { added: t.added } : {}),
+                  }));
+                }
+                localSess.passedVerdict = ra.result;
+              }
               clearedStale = true;
             }
           } else if (
@@ -1917,8 +1950,9 @@ export function createPracticeStore(userId: string, opts: { autoLoad?: boolean }
                   stageChanged = true;
                 }
               } else {
+                const { failed: _dropFailed, pending: _dropPending, pendingId: _dropPid, ...keepLocal } = localBeat ?? {};
                 const nextBeat: Beat = {
-                  ...(localBeat ?? {}),
+                  ...keepLocal,
                   user: srvTurn.user,
                   coach: srvTurn.coach,
                   ...(srvTurn.question ? { question: srvTurn.question } : {}),
@@ -2021,15 +2055,20 @@ export function createPracticeStore(userId: string, opts: { autoLoad?: boolean }
       void refreshQueue({ selectInitial: true });
     }
 
-    const onVisible = () => {
-      if (typeof document !== "undefined" && document.visibilityState === "visible") {
-        void refreshQueue({ preserveOrder: true });
-      }
+    const onWake = () => {
+      if (typeof document !== "undefined" && document.visibilityState !== "visible") return;
+      void refreshQueue({ preserveOrder: true });
+      void refreshExplorations();
+    };
+    const onPageShow = (e: PageTransitionEvent) => {
+      if (e.persisted) onWake();
     };
     const onPageHide = () => flushPersist();
 
-    if (typeof document !== "undefined") document.addEventListener("visibilitychange", onVisible);
+    if (typeof document !== "undefined") document.addEventListener("visibilitychange", onWake);
     if (typeof window !== "undefined") {
+      window.addEventListener("pageshow", onPageShow);
+      window.addEventListener("online", onWake);
       window.addEventListener("pagehide", onPageHide);
       window.addEventListener("beforeunload", onPageHide);
     }
@@ -2042,8 +2081,10 @@ export function createPracticeStore(userId: string, opts: { autoLoad?: boolean }
       explorationAbort?.abort();
       if (warmTimer) clearTimeout(warmTimer);
       if (celebrateTimer) clearTimeout(celebrateTimer);
-      if (typeof document !== "undefined") document.removeEventListener("visibilitychange", onVisible);
+      if (typeof document !== "undefined") document.removeEventListener("visibilitychange", onWake);
       if (typeof window !== "undefined") {
+        window.removeEventListener("pageshow", onPageShow);
+        window.removeEventListener("online", onWake);
         window.removeEventListener("pagehide", onPageHide);
         window.removeEventListener("beforeunload", onPageHide);
       }

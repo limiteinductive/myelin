@@ -15,6 +15,7 @@ import { assembleFilledStarter, countStarterBlanks, parseStarterBlanks } from ".
 import { citationLabel, extractSelectionText, formatCitedMessage, type Citation } from "./cite.js";
 import {
   askDrillFollowUp,
+  cancelDrillTurn,
   checkDrill,
   createQuickUnit,
   exploreDrill,
@@ -1127,7 +1128,9 @@ export function DrillView() {
   let loadSeq = 0;
   let loadAbort: AbortController | null = null;
   let activeAbort: AbortController | null = null;
+  let activeTurnRef: { attemptId: string; turnId: string } | null = null;
   let postAbort: AbortController | null = null;
+  const autoResumedTurnKeys = new Set<string>();
   let deckInteractSeq = 0;
   const noteDeckInteract = () => {
     deckInteractSeq += 1;
@@ -1216,6 +1219,11 @@ export function DrillView() {
   };
 
   const cancelPending = () => {
+    // Explicitly cancel server-side canonical turn (passive phone lock/reload leaves it running to finish cleanly).
+    if (activeTurnRef) {
+      cancelDrillTurn(activeTurnRef.attemptId, activeTurnRef.turnId);
+      activeTurnRef = null;
+    }
     // Only abort — let `submitBeat`'s `finally` release `busy` cleanly when identity matches.
     activeAbort?.abort();
     if (!isMcq()) requestAnimationFrame(() => textarea?.focus());
@@ -1230,6 +1238,7 @@ export function DrillView() {
     loadAbort?.abort();
     loadAbort = null;
     loadSeq++;
+    activeTurnRef = null;
     activeAbort?.abort();
     postAbort?.abort();
     clearAdvanceTimer();
@@ -1628,12 +1637,23 @@ export function DrillView() {
         handleMcqKey(e);
       }
     };
+    const onWakeResume = () => {
+      if (typeof document !== "undefined" && document.visibilityState !== "visible") return;
+      // Allow a fresh re-attach attempt after a mobile background/network disconnect settles.
+      const last = snapshot(beats()).at(-1);
+      if (last?.failed && last.turnId) {
+        autoResumedTurnKeys.delete(`${sessionKey()}:${last.turnId}`);
+      }
+      setTimeout(() => maybeResumeInterruptedTurn(), 200);
+    };
     window.addEventListener("resize", onResize);
     window.addEventListener("scroll", onScroll, true);
     document.addEventListener("mouseup", onMouseUp);
     document.addEventListener("keyup", onKeyUp);
     document.addEventListener("selectionchange", onSelectionChange);
     document.addEventListener("mousedown", onMouseDown);
+    document.addEventListener("visibilitychange", onWakeResume);
+    window.addEventListener("online", onWakeResume);
     window.addEventListener("keydown", onKey);
     return () => {
       disposed = true;
@@ -1651,6 +1671,8 @@ export function DrillView() {
       document.removeEventListener("keyup", onKeyUp);
       document.removeEventListener("selectionchange", onSelectionChange);
       document.removeEventListener("mousedown", onMouseDown);
+      document.removeEventListener("visibilitychange", onWakeResume);
+      window.removeEventListener("online", onWakeResume);
       window.removeEventListener("keydown", onKey);
     };
   });
@@ -2155,6 +2177,7 @@ export function DrillView() {
     } finally {
       if (activeAbort === ctrl) {
         activeAbort = null;
+        activeTurnRef = null;
         if (!disposed) setBusy(false);
       }
     }
@@ -2444,6 +2467,7 @@ export function DrillView() {
 
     const pendingId = uuidv7();
     const turnId = !modeExplore && !frontier ? uuidv7() : undefined;
+    activeTurnRef = attemptId && turnId ? { attemptId, turnId } : null;
     const expectedRevision = !modeExplore && !frontier ? practice.state.sessions[ownerKey]?.revision : undefined;
     const pendingBeat: Beat = {
       user: text,
@@ -2642,6 +2666,7 @@ export function DrillView() {
     } finally {
       if (activeAbort === ctrl) {
         activeAbort = null;
+        activeTurnRef = null;
         if (!disposed) setBusy(false);
       }
     }
@@ -2677,6 +2702,7 @@ export function DrillView() {
         : undefined;
     const ctrl = new AbortController();
     activeAbort = ctrl;
+    activeTurnRef = attemptId && retryTurnId ? { attemptId, turnId: retryTurnId } : null;
     setBusy(true);
     setError(null);
 
@@ -2808,10 +2834,40 @@ export function DrillView() {
     } finally {
       if (activeAbort === ctrl) {
         activeAbort = null;
+        activeTurnRef = null;
         if (!disposed) setBusy(false);
       }
     }
   };
+
+  // Auto-resume a canonical drill turn that was interrupted by locking the phone or reloading the page:
+  // the server keeps running detached and either replays the completed receipt immediately or
+  // seamlessly re-attaches to the still-running turn stream.
+  const maybeResumeInterruptedTurn = () => {
+    if (disposed || busy() || isNonUnit() || passedVerdict()?.ok) return;
+    if (typeof document !== "undefined" && document.visibilityState !== "visible") return;
+    const list = snapshot(beats());
+    if (list.length === 0) return;
+    const lastIdx = list.length - 1;
+    const last = list[lastIdx];
+    if (!last || last.pending || !last.failed || !last.turnId) return;
+    const msg = last.coach || "";
+    if (!/interrupted|stream ended|failed to fetch|load failed|network|turn already in progress|timed out/i.test(msg)) {
+      return;
+    }
+    const resumeKey = `${sessionKey()}:${last.turnId}`;
+    if (autoResumedTurnKeys.has(resumeKey)) return;
+    autoResumedTurnKeys.add(resumeKey);
+    void retryBeat(lastIdx);
+  };
+
+  createEffect(
+    () => [practice.state.queueLoaded, sessionKey(), beats().length, busy()] as const,
+    ([loaded]) => {
+      if (!loaded) return;
+      maybeResumeInterruptedTurn();
+    },
+  );
 
   const autoGrowEdit = () => {
     if (!editTextarea) return;
@@ -3045,6 +3101,7 @@ export function DrillView() {
     } finally {
       if (activeAbort === ctrl) {
         activeAbort = null;
+        activeTurnRef = null;
         if (!disposed) setBusy(false);
       }
     }
@@ -3132,6 +3189,7 @@ export function DrillView() {
     } finally {
       if (activeAbort === ctrl) {
         activeAbort = null;
+        activeTurnRef = null;
         if (!disposed) setBusy(false);
       }
     }

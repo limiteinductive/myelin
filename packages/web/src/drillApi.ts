@@ -720,6 +720,15 @@ export function submitAttemptTurn(
   );
 }
 
+/** Explicitly cancels an in-flight canonical drill turn on the server (distinct from passive mobile lock/reload). */
+export function cancelDrillTurn(attemptId: string, turnId: string): void {
+  void fetch(`/api/drill/attempts/${encodeURIComponent(attemptId)}/turns/${encodeURIComponent(turnId)}/cancel`, {
+    method: "POST",
+    credentials: "same-origin",
+    keepalive: true,
+  }).catch(() => {});
+}
+
 export function submitMcqChoice(
   payload: {
     attempt_id: string;

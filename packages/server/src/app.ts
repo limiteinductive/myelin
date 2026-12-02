@@ -1527,15 +1527,18 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
       return merged;
     };
 
+    const honorRequestAbort = c.req.header("x-myelin-internal-abort") === "1";
+
     if (c.req.query("stream") !== "1") {
-      return work(undefined, capturePerf, c.req.raw.signal).then(
+      const workSignal = honorRequestAbort ? c.req.raw.signal : undefined;
+      return work(undefined, capturePerf, workSignal).then(
         (res) => {
           const rec = finalizePerf(true, false);
           if (rec) c.header("Server-Timing", formatServerTiming(rec));
           return c.json(res);
         },
         (err) => {
-          const aborted = Boolean(c.req.raw.signal?.aborted) || (err instanceof Error && err.name === "AbortError");
+          const aborted = Boolean(workSignal?.aborted) || (err instanceof Error && err.name === "AbortError");
           finalizePerf(false, aborted, err instanceof Error ? err.message : String(err));
           if (err instanceof StaleError) {
             return c.json({ error: err.message, stale: true }, 409);
@@ -1546,60 +1549,77 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
     }
     return streamSSE(c, async (stream) => {
       const ac = new AbortController();
+      let clientGone = false;
       const triggerAbort = () => {
         if (abortedAtMs === undefined) abortedAtMs = Math.max(0, Date.now() - reqStart);
         if (!ac.signal.aborted) ac.abort();
       };
-      stream.onAbort(triggerAbort);
-      if (c.req.raw.signal) {
+      // Only abort server-side LLM work on explicit internal cancellation (never on passive mobile lock/reload).
+      if (honorRequestAbort && c.req.raw.signal) {
         if (c.req.raw.signal.aborted) triggerAbort();
         else c.req.raw.signal.addEventListener("abort", triggerAbort, { once: true });
       }
+      stream.onAbort(() => {
+        clientGone = true;
+      });
+      if (!honorRequestAbort && c.req.raw.signal) {
+        if (c.req.raw.signal.aborted) clientGone = true;
+        else c.req.raw.signal.addEventListener("abort", () => { clientGone = true; }, { once: true });
+      }
       let lastSent = "";
       let sendChain: Promise<void> = Promise.resolve();
-      const onText = (partial: string) => {
-        if (stream.aborted || ac.signal.aborted || !partial || partial === lastSent) return;
-        lastSent = partial;
+      const safeWrite = (payload: { event: string; data: string }) => {
+        if (clientGone || stream.aborted || ac.signal.aborted) return;
         sendChain = sendChain.then(() =>
-          stream.aborted || ac.signal.aborted ? undefined : stream.writeSSE({ event: "delta", data: JSON.stringify({ text: partial }) }),
+          clientGone || stream.aborted || ac.signal.aborted
+            ? undefined
+            : stream.writeSSE(payload).catch(() => {
+                clientGone = true;
+              }),
         );
+      };
+      const onText = (partial: string) => {
+        if (clientGone || stream.aborted || ac.signal.aborted || !partial || partial === lastSent) return;
+        lastSent = partial;
+        safeWrite({ event: "delta", data: JSON.stringify({ text: partial }) });
       };
       const streamEvents: JudgeStreamCallbacks = {
         onStatus: (label) => {
-          if (stream.aborted || ac.signal.aborted) return;
-          sendChain = sendChain.then(() =>
-            stream.aborted || ac.signal.aborted
-              ? undefined
-              : stream.writeSSE({ event: "status", data: JSON.stringify({ text: label }) }),
-          );
+          safeWrite({ event: "status", data: JSON.stringify({ text: label }) });
         },
         onTextReset: () => {
-          if (stream.aborted || ac.signal.aborted) return;
           lastSent = "";
-          sendChain = sendChain.then(() =>
-            stream.aborted || ac.signal.aborted ? undefined : stream.writeSSE({ event: "text_reset", data: "{}" }),
-          );
+          safeWrite({ event: "text_reset", data: "{}" });
         },
       };
+      // Periodic keepalive prevents Cloudflare tunnels / mobile NATs from dropping idle connections during thinking.
+      const keepalive = setInterval(() => {
+        safeWrite({ event: "ping", data: "{}" });
+      }, 12_000);
+      if (typeof keepalive.unref === "function") keepalive.unref();
       try {
         const final = await work(onText, capturePerf, ac.signal, streamEvents);
         await sendChain;
-        const wasAborted = stream.aborted || ac.signal.aborted;
+        const wasAborted = ac.signal.aborted;
         finalizePerf(!wasAborted, wasAborted);
-        if (!wasAborted) {
-          await stream.writeSSE({ event: "done", data: JSON.stringify(final) });
+        if (!wasAborted && !clientGone && !stream.aborted) {
+          await stream.writeSSE({ event: "done", data: JSON.stringify(final) }).catch(() => {});
         }
       } catch (err) {
         await sendChain;
-        const wasAborted = stream.aborted || ac.signal.aborted || (err instanceof Error && err.name === "AbortError");
+        const wasAborted = ac.signal.aborted || (err instanceof Error && err.name === "AbortError");
         const msg = err instanceof Error ? err.message : "stream failed";
         finalizePerf(false, wasAborted, msg);
-        if (!wasAborted) {
-          await stream.writeSSE({
-            event: "error",
-            data: JSON.stringify({ error: msg }),
-          });
+        if (!wasAborted && !clientGone && !stream.aborted) {
+          await stream
+            .writeSSE({
+              event: "error",
+              data: JSON.stringify({ error: msg }),
+            })
+            .catch(() => {});
         }
+      } finally {
+        clearInterval(keepalive);
       }
     });
   }
@@ -5478,11 +5498,97 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
     });
   });
 
+  interface ActiveTurnRun {
+    ac: AbortController;
+    promise: Promise<unknown>;
+    listeners: Set<(ev: { event: string; data: string }) => void>;
+    lastDelta: string;
+    lastStatus: string | null;
+  }
+  class TurnHttpError extends Error {
+    constructor(
+      public readonly status: number,
+      public readonly body: Record<string, unknown>,
+    ) {
+      super(typeof body.error === "string" ? body.error : `HTTP ${status}`);
+    }
+  }
+  const activeTurnRuns = new Map<string, ActiveTurnRun>();
+
+  function attachToTurnRun(c: Context, live: ActiveTurnRun, wantStream: boolean) {
+    if (!wantStream) {
+      return live.promise.then(
+        (result) => c.json(result as Record<string, unknown>),
+        (err) => {
+          if (err instanceof TurnHttpError) {
+            return c.json(err.body, err.status as 400 | 404 | 409 | 500 | 502);
+          }
+          throw err;
+        },
+      );
+    }
+    return streamSSE(c, async (stream) => {
+      let closed = false;
+      let resolveClosed: (() => void) | null = null;
+      const closedPromise = new Promise<"closed">((resolve) => {
+        resolveClosed = () => resolve("closed");
+      });
+      const markClosed = () => {
+        if (closed) return;
+        closed = true;
+        resolveClosed?.();
+      };
+      stream.onAbort(markClosed);
+      if (c.req.raw.signal) {
+        if (c.req.raw.signal.aborted) markClosed();
+        else c.req.raw.signal.addEventListener("abort", markClosed, { once: true });
+      }
+      let sendChain: Promise<void> = Promise.resolve();
+      const send = (ev: { event: string; data: string }) => {
+        if (closed || stream.aborted) return;
+        sendChain = sendChain.then(() =>
+          closed || stream.aborted
+            ? undefined
+            : stream.writeSSE(ev).catch(() => {
+                markClosed();
+              }),
+        );
+      };
+      if (live.lastDelta) send({ event: "delta", data: JSON.stringify({ text: live.lastDelta }) });
+      if (live.lastStatus) send({ event: "status", data: JSON.stringify({ text: live.lastStatus }) });
+      live.listeners.add(send);
+      const keepalive = setInterval(() => {
+        send({ event: "ping", data: "{}" });
+      }, 12_000);
+      if (typeof keepalive.unref === "function") keepalive.unref();
+      try {
+        const outcome = await Promise.race([
+          live.promise.then(
+            (value) => ({ kind: "ok" as const, value }),
+            (err) => ({ kind: "err" as const, err }),
+          ),
+          closedPromise.then(() => ({ kind: "closed" as const })),
+        ]);
+        await sendChain;
+        if (closed || stream.aborted || outcome.kind === "closed") return;
+        if (outcome.kind === "ok") {
+          await stream.writeSSE({ event: "done", data: JSON.stringify(outcome.value) }).catch(() => {});
+        } else {
+          const msg = outcome.err instanceof Error ? outcome.err.message : "Turn failed";
+          await stream.writeSSE({ event: "error", data: JSON.stringify({ error: msg }) }).catch(() => {});
+        }
+      } finally {
+        live.listeners.delete(send);
+        clearInterval(keepalive);
+      }
+    });
+  }
+
   /**
-   * Canonical drill turn handler supporting optimistic concurrency (`expected_revision`)
-   * and idempotent turn receipts (`turn_id` -> `attempt_turn_requests`).
-   * Receipts are checked BEFORE revision enforcement so retries after a dropped response
-   * replay the committed result cleanly instead of returning a bogus 409.
+   * Canonical drill turn handler supporting optimistic concurrency (`expected_revision`),
+   * idempotent turn receipts (`turn_id` -> `attempt_turn_requests`), and disconnect-resilient
+   * detached execution so locking a phone or reloading the page never aborts an in-flight turn
+   * or leaves a stuck 409 lease.
    */
   async function handleCanonicalDrillTurn(c: Context, forcedAttemptId?: string) {
     const { user } = c.get("session");
@@ -5550,19 +5656,41 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
       )
       .digest("hex");
 
+    const wantStream = c.req.query("stream") === "1";
+    const runKey = turnId ? `${user.id}:${attemptId}:${turnId}` : null;
+
     // Receipt check FIRST (atomically checks receipt replay before enforcing expected_revision).
-    if (turnId) {
-      const claim = store.claimTurnRequest({
+    if (turnId && runKey) {
+      let claim = store.claimTurnRequest({
         attemptId,
         turnId,
         payloadHash,
         expectedRevision: hasExpectedRevision ? body.expected_revision! : currentRevision,
         enforceRevision: hasExpectedRevision,
       });
+      if (claim.status === "in_progress") {
+        const live = activeTurnRuns.get(runKey);
+        if (live) {
+          // Client reconnected / retried while the server is still finishing this exact turn:
+          // seamlessly attach to the live run instead of returning a 409.
+          return attachToTurnRun(c, live, wantStream);
+        }
+        // Orphaned in_progress lease (e.g. server restarted mid-turn): clear and re-claim immediately.
+        store.failTurnRequest(attemptId, turnId);
+        claim = store.claimTurnRequest({
+          attemptId,
+          turnId,
+          payloadHash,
+          expectedRevision: hasExpectedRevision ? body.expected_revision! : currentRevision,
+          enforceRevision: hasExpectedRevision,
+        });
+      }
       if (claim.status === "conflict") {
         return c.json({ error: "turn_id already used with different payload" }, 409);
       }
       if (claim.status === "in_progress") {
+        const live = activeTurnRuns.get(runKey);
+        if (live) return attachToTurnRun(c, live, wantStream);
         return c.json({ error: "turn already in progress" }, 409);
       }
       if (claim.status === "completed") {
@@ -5575,7 +5703,7 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
       return c.json({ error: "attempt revision mismatch", attempt_id: attemptId, revision: currentRevision }, 409);
     }
 
-    const streamQuery = c.req.query("stream") === "1" ? "?stream=1" : "";
+    const streamQuery = wantStream ? "?stream=1" : "";
     let targetPath: string;
     let targetBody: Record<string, unknown>;
 
@@ -5709,91 +5837,172 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
     const auth = c.req.header("authorization");
     if (auth) headers.set("authorization", auth);
 
-    try {
+    if (!turnId || !runKey) {
       const forwarded = new Request(url.toString(), {
         method: "POST",
         headers,
         body: JSON.stringify(targetBody),
-        signal: c.req.raw.signal,
       });
-      const res = await app.fetch(forwarded);
-      const ct = (res.headers.get("content-type") ?? "").toLowerCase();
-      if (turnId && res.ok && ct.includes("application/json")) {
-        const cloned = await res.clone().json().catch(() => null);
-        if (cloned) store.completeTurnRequest(attemptId, turnId, cloned);
-      } else if (turnId && !res.ok) {
-        store.failTurnRequest(attemptId, turnId);
-      } else if (turnId && ct.includes("text/event-stream") && res.body) {
-        // Tap the SSE stream to capture the final `event: done` payload for durable idempotency
-        // without delaying any chunk to the client.
-        const decoder = new TextDecoder();
-        let sseBuf = "";
-        let capturedDone: unknown = undefined;
-        const parseFrames = (chunkText: string, flush = false) => {
-          sseBuf += chunkText;
-          let idx = sseBuf.search(/\r?\n\r?\n/);
-          while (idx !== -1) {
-            const frame = sseBuf.slice(0, idx);
-            const delim = sseBuf.slice(idx).match(/^\r?\n\r?\n/)?.[0].length ?? 2;
-            sseBuf = sseBuf.slice(idx + delim);
+      return app.fetch(forwarded);
+    }
+
+    // Detached server-owned execution for canonical idempotent turns:
+    // Passive mobile disconnects/reloads detach the outer SSE listener while this pump keeps
+    // running to completion, commits to SQLite, and marks the turn receipt completed.
+    headers.set("x-myelin-internal-abort", "1");
+    const workAc = new AbortController();
+    const listeners = new Set<(ev: { event: string; data: string }) => void>();
+    const live: ActiveTurnRun = {
+      ac: workAc,
+      promise: Promise.resolve(),
+      listeners,
+      lastDelta: "",
+      lastStatus: null,
+    };
+
+    const emit = (ev: { event: string; data: string }) => {
+      for (const fn of listeners) fn(ev);
+    };
+
+    const runPromise = (async (): Promise<unknown> => {
+      try {
+        const forwarded = new Request(url.toString(), {
+          method: "POST",
+          headers,
+          body: JSON.stringify(targetBody),
+          signal: workAc.signal,
+        });
+        const res = await app.fetch(forwarded);
+        const ct = (res.headers.get("content-type") ?? "").toLowerCase();
+        if (!res.ok) {
+          const errBody = (await res.json().catch(() => ({ error: `HTTP ${res.status}` }))) as Record<string, unknown>;
+          store.failTurnRequest(attemptId, turnId);
+          throw new TurnHttpError(res.status, errBody);
+        }
+        if (ct.includes("application/json")) {
+          const data = await res.json();
+          store.completeTurnRequest(attemptId, turnId, data);
+          return data;
+        }
+        if (ct.includes("text/event-stream") && res.body) {
+          const reader = res.body.getReader();
+          const decoder = new TextDecoder();
+          let sseBuf = "";
+          let capturedDone: unknown = undefined;
+          let capturedError: string | null = null;
+          const handleFrame = (frame: string) => {
             let evName = "message";
             const dataLines: string[] = [];
             for (const line of frame.split(/\r?\n/)) {
               if (line.startsWith("event:")) evName = line.slice(6).trim();
               else if (line.startsWith("data:")) dataLines.push(line.slice(5).trimStart());
             }
-            if (evName === "done" && dataLines.length > 0) {
+            if (dataLines.length === 0) return;
+            const rawData = dataLines.join("\n");
+            if (evName === "delta") {
               try {
-                capturedDone = JSON.parse(dataLines.join("\n"));
-              } catch {
-                /* ignore malformed frame */
-              }
-            }
-            idx = sseBuf.search(/\r?\n\r?\n/);
-          }
-          if (flush && sseBuf.trim()) {
-            const frame = sseBuf;
-            sseBuf = "";
-            let evName = "message";
-            const dataLines: string[] = [];
-            for (const line of frame.split(/\r?\n/)) {
-              if (line.startsWith("event:")) evName = line.slice(6).trim();
-              else if (line.startsWith("data:")) dataLines.push(line.slice(5).trimStart());
-            }
-            if (evName === "done" && dataLines.length > 0) {
-              try {
-                capturedDone = JSON.parse(dataLines.join("\n"));
+                const parsed = JSON.parse(rawData) as { text?: string };
+                if (typeof parsed.text === "string") live.lastDelta = parsed.text;
               } catch {
                 /* ignore */
               }
+              emit({ event: "delta", data: rawData });
+            } else if (evName === "text_reset") {
+              live.lastDelta = "";
+              emit({ event: "text_reset", data: rawData });
+            } else if (evName === "status") {
+              try {
+                const parsed = JSON.parse(rawData) as { text?: string | null };
+                live.lastStatus = typeof parsed.text === "string" ? parsed.text : null;
+              } catch {
+                /* ignore */
+              }
+              emit({ event: "status", data: rawData });
+            } else if (evName === "done") {
+              live.lastStatus = null;
+              try {
+                capturedDone = JSON.parse(rawData);
+              } catch {
+                /* ignore */
+              }
+            } else if (evName === "error") {
+              live.lastStatus = null;
+              try {
+                const parsed = JSON.parse(rawData) as { error?: string };
+                capturedError = typeof parsed.error === "string" && parsed.error ? parsed.error : "Turn failed";
+              } catch {
+                capturedError = "Turn failed";
+              }
             }
+          };
+          const drainBuf = (flush = false) => {
+            let idx = sseBuf.search(/\r?\n\r?\n/);
+            while (idx !== -1) {
+              const frame = sseBuf.slice(0, idx);
+              const delim = sseBuf.slice(idx).match(/^\r?\n\r?\n/)?.[0].length ?? 2;
+              sseBuf = sseBuf.slice(idx + delim);
+              if (frame.trim()) handleFrame(frame);
+              idx = sseBuf.search(/\r?\n\r?\n/);
+            }
+            if (flush && sseBuf.trim()) {
+              handleFrame(sseBuf);
+              sseBuf = "";
+            }
+          };
+          try {
+            while (true) {
+              const { value, done } = await reader.read();
+              if (done) break;
+              sseBuf += decoder.decode(value, { stream: true });
+              drainBuf(false);
+            }
+            sseBuf += decoder.decode();
+            drainBuf(true);
+          } finally {
+            reader.releaseLock();
           }
-        };
-        const tap = new TransformStream<Uint8Array, Uint8Array>({
-          transform(chunk, controller) {
-            parseFrames(decoder.decode(chunk, { stream: true }));
-            controller.enqueue(chunk);
-          },
-          flush() {
-            parseFrames(decoder.decode(), true);
-            if (capturedDone !== undefined) {
-              store.completeTurnRequest(attemptId, turnId, capturedDone);
-            } else {
-              store.failTurnRequest(attemptId, turnId);
-            }
-          },
-        });
-        const outHeaders = new Headers(res.headers);
-        return new Response(res.body.pipeThrough(tap), { status: res.status, headers: outHeaders });
+          if (capturedDone !== undefined) {
+            store.completeTurnRequest(attemptId, turnId, capturedDone);
+            return capturedDone;
+          }
+          store.failTurnRequest(attemptId, turnId);
+          throw new Error(capturedError ?? (workAc.signal.aborted ? "Turn cancelled" : "Stream ended before completion"));
+        }
+        store.failTurnRequest(attemptId, turnId);
+        throw new Error("Unexpected turn response content type");
+      } catch (err) {
+        store.failTurnRequest(attemptId, turnId);
+        throw err;
+      } finally {
+        if (activeTurnRuns.get(runKey) === live) {
+          activeTurnRuns.delete(runKey);
+        }
       }
-      return res;
-    } catch (err) {
-      if (turnId) store.failTurnRequest(attemptId, turnId);
-      throw err;
-    }
+    })();
+
+    // Prevent unhandled rejection if the outer client disconnects before a detached run fails.
+    runPromise.catch(() => {});
+    live.promise = runPromise;
+    activeTurnRuns.set(runKey, live);
+    return attachToTurnRun(c, live, wantStream);
   }
 
   app.post("/api/drill/attempts/:id/turns", (c) => handleCanonicalDrillTurn(c, c.req.param("id")));
+  app.post("/api/drill/attempts/:id/turns/:turnId/cancel", (c) => {
+    const { user } = c.get("session");
+    const store = stores.get(user.id);
+    const attemptId = c.req.param("id").trim();
+    const turnId = c.req.param("turnId").trim();
+    const runKey = `${user.id}:${attemptId}:${turnId}`;
+    const live = activeTurnRuns.get(runKey);
+    if (live && !live.ac.signal.aborted) {
+      live.ac.abort();
+    }
+    if (attemptId && turnId) {
+      store.failTurnRequest(attemptId, turnId);
+    }
+    return c.json({ ok: true });
+  });
   app.post("/api/drill/turn", (c) => handleCanonicalDrillTurn(c));
 
   app.post("/api/drill/override", async (c) => {
