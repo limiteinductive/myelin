@@ -1,21 +1,10 @@
-// Right Rail: Two global instruments —
-// 1. The Memory Horizon (Carbon's global temporal view: stance, Now/Today/Week/7d+ distribution,
-//    honest effort / verdict caption, and durable Holding 7d+ progress linking to Overview).
-// 2. Active Reflexes (Fable Proposal 6: cross-topic habits & active diagnostic slips with
-//    dot-track graduation progress, spoiler-masked mid-card whenever linked to the active unit).
-import { createEffect, createMemo, createSignal, For, onSettled, Show, useContext } from "solid-js";
-import {
-  dismissDiagnosticNote,
-  fetchProgress,
-  type ProgressHorizon,
-  type ProgressReflex,
-  type ProgressResponse,
-} from "./drillApi.js";
+// Single-section Right Rail: The Memory Horizon —
+// Global temporal view: stance, Now/Today/Week/7d+ distribution, honest effort / verdict caption,
+// and durable Holding 7d+ progress linking to Overview.
+import { createEffect, createMemo, createSignal, onSettled, Show, useContext } from "solid-js";
+import { fetchProgress, type ProgressHorizon, type ProgressResponse } from "./drillApi.js";
 import { PracticeContext } from "./practiceStore.js";
 import { BALANCE_LABEL, caughtUpCaption, dueSplit, fmtMinutes } from "./progressCopy.js";
-import { inline } from "./text.js";
-
-const DEFAULT_VISIBLE_REFLEXES = 3;
 
 const CheckIcon = () => (
   <svg
@@ -127,10 +116,6 @@ export function ProgressRail(props: {
   const practice = useContext(PracticeContext)!;
   const [data, setData] = createSignal<ProgressResponse | null>(null);
   const [retryTick, setRetryTick] = createSignal(0);
-  const [expandedReflexId, setExpandedReflexId] = createSignal<string | null>(null);
-  const [showAllReflexes, setShowAllReflexes] = createSignal(false);
-  const [dismissedIds, setDismissedIds] = createSignal<Record<string, boolean>>({});
-  const [dismissingId, setDismissingId] = createSignal<string | null>(null);
   let railEl: HTMLElement | undefined;
 
   const tz = (() => {
@@ -228,28 +213,6 @@ export function ProgressRail(props: {
     return d.horizon ?? fallbackHorizon(d);
   });
 
-  const allReflexes = createMemo<ProgressReflex[]>(() => {
-    const dismissed = dismissedIds();
-    return (data()?.reflexes ?? []).filter((r) => !dismissed[r.id]);
-  });
-
-  // Spoiler guard: during an open mid-attempt drill card, mask any diagnostic reflex tied to this unit.
-  const maskedForCurrentUnit = createMemo<ProgressReflex[]>(() => {
-    const uid = activeUnitId();
-    if (!uid || verdictClosed()) return [];
-    return allReflexes().filter((r) => r.source === "diagnostic" && r.unit_ids.includes(uid));
-  });
-
-  const unmaskedReflexes = createMemo<ProgressReflex[]>(() => {
-    const maskedSet = new Set(maskedForCurrentUnit().map((r) => r.id));
-    return allReflexes().filter((r) => !maskedSet.has(r.id));
-  });
-
-  const visibleReflexes = createMemo<ProgressReflex[]>(() => {
-    const list = unmaskedReflexes();
-    return showAllReflexes() ? list : list.slice(0, DEFAULT_VISIBLE_REFLEXES);
-  });
-
   const handleOpenOverview = () => {
     props.onOpenOverview?.();
     if (props.overlay) props.onCloseOverlay();
@@ -265,45 +228,6 @@ export function ProgressRail(props: {
     if (props.overlay) props.onCloseOverlay();
   };
 
-  const handleJumpToUnit = (unitId: string) => {
-    practice.selectUnit(unitId);
-    if (props.overlay) props.onCloseOverlay();
-  };
-
-  const handleDismissReflex = async (reflex: ProgressReflex) => {
-    if (reflex.source !== "diagnostic" || dismissingId()) return;
-    setDismissingId(reflex.id);
-    try {
-      await dismissDiagnosticNote(reflex.id);
-      setDismissedIds((prev) => ({ ...prev, [reflex.id]: true }));
-      if (expandedReflexId() === reflex.id) setExpandedReflexId(null);
-      setRetryTick((n) => n + 1);
-    } catch {
-      /* ignore transient error */
-    } finally {
-      setDismissingId(null);
-    }
-  };
-
-  const renderReflexDots = (streak: number, target: number) => {
-    const count = Math.max(1, Math.min(5, target));
-    const filled = Math.max(0, Math.min(count, streak));
-    return (
-      <span class="rp-reflex-dots" aria-hidden="true">
-        <For each={Array.from({ length: count }, (_, i) => i)}>
-          {(i) => (
-            <i
-              class={{
-                "is-done": i < filled,
-                "is-next": i === filled && filled < count,
-              }}
-            />
-          )}
-        </For>
-      </span>
-    );
-  };
-
   return (
     <Show when={props.open && !props.overviewOpen}>
       <Show when={props.overlay}>
@@ -312,7 +236,7 @@ export function ProgressRail(props: {
       <aside
         ref={railEl}
         class={{ "v2-rail": true, "rp-rail": true, "is-overlay": props.overlay }}
-        aria-label="Progress and active reflexes"
+        aria-label="Memory horizon"
       >
         {/* 1. THE MEMORY HORIZON (Global · Temporal) */}
         <Show
@@ -519,127 +443,6 @@ export function ProgressRail(props: {
             );
           })()}
         </Show>
-
-        {/* 2. ACTIVE REFLEXES (Fable Proposal 6 — Global / Cross-topic Habits & Slips) */}
-        <section class="v2-rail-sec rp-reflex-sec">
-          <div class="v2-rail-head">
-            <span class="v2-rail-label">Active reflexes</span>
-            <Show when={allReflexes().length > 0}>
-              <span class="rp-count">{allReflexes().length}</span>
-            </Show>
-          </div>
-
-          <Show when={maskedForCurrentUnit().length > 0}>
-            <div class="rp-reflex-masked">
-              {maskedForCurrentUnit().length === 1
-                ? "1 reflex on this unit · reveals after check"
-                : `${maskedForCurrentUnit().length} reflexes on this unit · reveal after check`}
-            </div>
-          </Show>
-
-          <Show
-            when={visibleReflexes().length > 0}
-            fallback={
-              <Show when={maskedForCurrentUnit().length === 0}>
-                <div class="rp-empty-note">
-                  No active slips or reflexes right now. Recurring patterns caught across sittings appear here.
-                </div>
-              </Show>
-            }
-          >
-            <div class="rp-reflex-list">
-              <For each={visibleReflexes()}>
-                {(r) => {
-                  const isExpanded = () => expandedReflexId() === r.id;
-                  const matchesActivePostVerdict = () => {
-                    const uid = activeUnitId();
-                    return Boolean(uid && verdictClosed() && r.unit_ids.includes(uid));
-                  };
-                  const jumpUnitId = () => r.unit_ids.find((id) => id !== activeUnitId()) ?? null;
-                  return (
-                    <div
-                      class={{
-                        "rp-reflex-item": true,
-                        "is-open": isExpanded(),
-                        "is-hit-pass": matchesActivePostVerdict() && !verdictIsAgain(),
-                        "is-hit-again": matchesActivePostVerdict() && verdictIsAgain(),
-                      }}
-                    >
-                      <button
-                        type="button"
-                        class="rp-reflex-trigger"
-                        aria-expanded={isExpanded() ? "true" : "false"}
-                        onClick={() => setExpandedReflexId((cur) => (cur === r.id ? null : r.id))}
-                      >
-                        <div class={{ "rp-reflex-text": true, "is-clamped": !isExpanded() }}>
-                          {inline(isExpanded() ? r.full_text : r.text)}
-                        </div>
-                        <div class="rp-reflex-track">
-                          {renderReflexDots(r.streak, r.target)}
-                          <span class="rp-reflex-ratio">
-                            <Show when={matchesActivePostVerdict()}>
-                              <span class="rp-reflex-tag">
-                                {verdictIsAgain() ? "reset" : r.streak > 0 ? "clean" : "checked"}
-                              </span>
-                            </Show>
-                            {r.streak} / {r.target}
-                          </span>
-                        </div>
-                      </button>
-
-                      <Show when={isExpanded()}>
-                        <div class="rp-reflex-actions">
-                          <Show when={jumpUnitId()}>
-                            {(uid) => (
-                              <button
-                                type="button"
-                                class="rp-quiet-btn"
-                                onClick={() => handleJumpToUnit(uid()!)}
-                              >
-                                Practice unit
-                              </button>
-                            )}
-                          </Show>
-                          <Show when={r.source === "diagnostic"}>
-                            <button
-                              type="button"
-                              class="rp-quiet-btn"
-                              disabled={dismissingId() === r.id}
-                              onClick={() => void handleDismissReflex(r)}
-                            >
-                              {dismissingId() === r.id ? "Clearing…" : "Clear"}
-                            </button>
-                          </Show>
-                        </div>
-                      </Show>
-                    </div>
-                  );
-                }}
-              </For>
-            </div>
-          </Show>
-
-          <Show when={allReflexes().length > 0}>
-            <div class="rp-foot rp-reflex-foot">
-              <span class="rp-reflex-rule">
-                {allReflexes().every((r) => r.target === 2)
-                  ? "Graduates at 2/2 clean"
-                  : allReflexes().every((r) => r.target === 5)
-                    ? "Graduates at 5/5"
-                    : "Auto-graduates on clean reps"}
-              </span>
-              <Show when={unmaskedReflexes().length > DEFAULT_VISIBLE_REFLEXES}>
-                <button
-                  type="button"
-                  class="rp-quiet-btn rp-reflex-more"
-                  onClick={() => setShowAllReflexes((v) => !v)}
-                >
-                  {showAllReflexes() ? "Show fewer" : `All ${unmaskedReflexes().length}`}
-                </button>
-              </Show>
-            </div>
-          </Show>
-        </section>
       </aside>
     </Show>
   );

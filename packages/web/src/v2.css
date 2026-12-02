@@ -4249,16 +4249,12 @@ body,
 }
 
 /* One meta voice for every caption, key, count and footnote in the rail. */
-.rp-count,
 .rp-empty-note,
 .rp-hz-meta,
 .rp-hz-k,
 .rp-hz-cap,
 .rp-hz-foot-k,
-.rp-hz-foot-v,
-.rp-reflex-masked,
-.rp-reflex-ratio,
-.rp-reflex-rule {
+.rp-hz-foot-v {
   font: var(--v2-type-meta);
   font-weight: 400;
   letter-spacing: var(--v2-track-meta);
@@ -4295,13 +4291,11 @@ body,
   cursor: default;
 }
 .rp-quiet-btn:focus,
-.rp-hz-foot:focus,
-.rp-reflex-trigger:focus {
+.rp-hz-foot:focus {
   outline: none;
 }
 .rp-quiet-btn:focus-visible,
-.rp-hz-foot:focus-visible,
-.rp-reflex-trigger:focus-visible {
+.rp-hz-foot:focus-visible {
   outline: 1px solid var(--v2-border-strong);
   outline-offset: -1px;
 }
@@ -4526,150 +4520,6 @@ body,
 }
 .rp-hz-delta {
   color: color-mix(in srgb, var(--v2-success) 75%, var(--v2-ink-2));
-}
-
-/* 2. Active Reflexes */
-.rp-reflex-masked {
-  margin-top: 12px;
-  text-wrap: pretty;
-}
-/* The list bleeds by --rp-inset; each reflex is one whole surface with 12px of padding on every
-   side, and the trigger fills it, so the hover fill and the click target are the same shape. */
-.rp-reflex-list {
-  display: flex;
-  flex-direction: column;
-  margin: 4px calc(-1 * var(--rp-inset)) 0;
-}
-.rp-reflex-item {
-  position: relative;
-  border-radius: var(--rp-surface-radius);
-  transition: background-color 140ms ease;
-}
-/* Divider between reflexes: a hairline on the text axis, centred in the 9px between two
-   surfaces. It fades whenever a neighbouring surface is filled, so a line never meets a fill. */
-.rp-reflex-item + .rp-reflex-item {
-  margin-top: 9px;
-}
-.rp-reflex-item + .rp-reflex-item::before {
-  content: "";
-  position: absolute;
-  top: -5px;
-  left: var(--rp-inset);
-  right: var(--rp-inset);
-  height: 1px;
-  background: var(--v2-hairline-soft);
-  pointer-events: none;
-  transition: opacity 140ms ease;
-}
-.rp-reflex-item:is(:hover, .is-open, .is-hit-pass, .is-hit-again)::before,
-.rp-reflex-item:is(:hover, .is-open, .is-hit-pass, .is-hit-again) + .rp-reflex-item::before {
-  opacity: 0;
-}
-.rp-reflex-item:hover,
-.rp-reflex-item.is-open {
-  background: color-mix(in srgb, var(--v2-quiet-fill) 70%, transparent);
-}
-.rp-reflex-item.is-hit-pass {
-  background: color-mix(in srgb, var(--v2-success-soft) 55%, transparent);
-}
-.rp-reflex-item.is-hit-again {
-  background: color-mix(in srgb, var(--v2-warn) 10%, transparent);
-}
-.rp-reflex-trigger {
-  appearance: none;
-  box-sizing: border-box;
-  display: block;
-  width: 100%;
-  padding: 12px var(--rp-inset);
-  border: 0;
-  border-radius: inherit;
-  background: transparent;
-  text-align: left;
-  cursor: pointer;
-}
-.rp-reflex-text {
-  font: var(--v2-type-label);
-  font-weight: 400;
-  line-height: 20px;
-  color: var(--v2-ink-1);
-  overflow-wrap: anywhere;
-  text-wrap: pretty;
-}
-.rp-reflex-text.is-clamped {
-  display: -webkit-box;
-  -webkit-line-clamp: 2;
-  -webkit-box-orient: vertical;
-  overflow: hidden;
-}
-.rp-reflex-track {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  min-height: 16px;
-  margin-top: 12px;
-}
-.rp-reflex-dots {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-}
-.rp-reflex-dots i {
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  box-sizing: border-box;
-  background: color-mix(in srgb, var(--v2-ink-3) 34%, transparent);
-  transition: background-color 180ms ease, border-color 180ms ease;
-}
-.rp-reflex-dots i.is-done {
-  background: var(--v2-ink-1);
-}
-.rp-reflex-dots i.is-next {
-  background: transparent;
-  border: 1.5px solid var(--v2-ink-2);
-}
-.rp-reflex-ratio {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  white-space: nowrap;
-}
-.rp-reflex-tag {
-  color: color-mix(in srgb, var(--v2-success) 78%, var(--v2-ink-2));
-}
-.rp-reflex-item.is-hit-again .rp-reflex-tag {
-  color: var(--v2-warn-ink);
-}
-/* Action line inside an open reflex: labels on the text axis, 12px under the dot track and
-   12px above the surface edge (the 24px hit boxes take 4px of each). */
-.rp-reflex-actions {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-  margin-top: -4px;
-  padding: 0 calc(var(--rp-inset) - 8px) 8px;
-}
-/* Footer line: text 16px under the hairline and 24px above the section edge. The list ends with
-   12px of surface padding, so 4px more puts the hairline 16px under the last dot track. */
-.rp-reflex-foot {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  min-height: 24px;
-  padding-top: 12px;
-  margin-bottom: -4px;
-}
-.rp-reflex-list + .rp-reflex-foot {
-  margin-top: 4px;
-}
-.rp-reflex-list:has(> .rp-reflex-item:last-child:is(:hover, .is-open, .is-hit-pass, .is-hit-again))
-  + .rp-reflex-foot {
-  border-top-color: transparent;
-}
-.rp-reflex-more {
-  margin-right: -8px;
 }
 @media (prefers-reduced-motion: reduce) {
   .rp-chev,
