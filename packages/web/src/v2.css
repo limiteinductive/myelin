@@ -847,18 +847,19 @@ body,
 }
 /* Reserve the floating right Progress rail width so the main drill column stays centered between both side panels. */
 .v2-main.has-rail:not(.rail-overlay) .v2-body {
-  padding-right: 308px;
+  padding-right: 316px;
 }
 
 /* ---------- Floating Right-Hand Progress Rail ----------
-   One anchor per section, and only one display figure in the whole rail (the session clock).
-   Four tiers: clock (display) > anchors (label, medium, ink-1) > key/value rows (label, ink-3 key)
-   > captions and section labels (meta, ink-3). Everything sits on a 4px grid with 32px rows.
-   Sections, top to bottom: Session, the balance read, Due now, Mastery, then the card or thread
-   in focus. While the full Progress view is open only Session renders. */
+   Two sections, top to bottom: the Memory Horizon and Active Reflexes (see the .rp-* block).
+   Three type tiers: anchors (label, medium, ink-1) > reflex text (label, regular, ink-1)
+   > captions, keys and section labels (meta, regular, ink-3). Everything sits on a 4px grid.
+   --v2-rail-pad is the single text axis: all rail text starts and ends on it. The rail is
+   8px wider than its old 296px so the wider gutter does not narrow the 254px text measure;
+   .v2-body reserves the rail width plus its 12px offset. */
 .v2-rail {
-  --v2-rail-w: 296px;
-  --v2-rail-pad: 20px;
+  --v2-rail-w: 304px;
+  --v2-rail-pad: 24px;
   position: absolute;
   top: calc(52px + env(safe-area-inset-top, 0px));
   right: calc(12px + env(safe-area-inset-right, 0px));
@@ -889,8 +890,10 @@ body,
   z-index: 14;
 }
 
+/* A section's first line is a 24px head holding 16px text, so 20px of top padding puts that text
+   24px under the section edge, matching the 24px under the last line. */
 .v2-rail-sec {
-  padding: 16px var(--v2-rail-pad) 20px;
+  padding: 20px var(--v2-rail-pad) 24px;
 }
 .v2-rail-sec + .v2-rail-sec {
   border-top: 1px solid var(--v2-hairline-soft);
@@ -4246,10 +4249,20 @@ body,
   }
 }
 
-/* ---------- Global Right Rail: Memory Horizon + Active Reflexes ---------- */
+/* ---------- Global Right Rail: Memory Horizon + Active Reflexes ----------
+   Spacing is a strict 4px scale (4 / 8 / 12 / 16 / 24) and nothing else.
+   - One text axis: every glyph starts and ends on --v2-rail-pad.
+   - Interactive rows are inset hover surfaces. Each bleeds --rp-inset past the text axis on both
+     sides and pads its content back by the same amount, so a fill is always a whole rounded
+     rectangle with equal padding top/bottom and left/right, and its text never leaves the axis.
+   - Dividers are structure and never belong to a hover surface: full-bleed between sections
+     (.v2-rail-sec), inset on the text axis within a section (.rp-foot, between reflexes).
+   - Vertical cadence, measured text to text: 24 to a section edge, 16 between blocks,
+     12 inside a block, 4 from a key to its value. */
 .rp-rail {
-  --rp-rail-bg: color-mix(in srgb, var(--v2-surface) 50%, var(--v2-bg));
   --rp-ease: cubic-bezier(0.22, 1, 0.36, 1);
+  --rp-inset: 12px;
+  --rp-surface-radius: 8px;
 }
 .rp-rail .katex {
   font-size: 1.02em;
@@ -4257,19 +4270,34 @@ body,
 .rp-rail .myl-math {
   color: var(--v2-ink-1);
 }
-.rp-count {
+
+/* One meta voice for every caption, key, count and footnote in the rail. */
+.rp-count,
+.rp-empty-note,
+.rp-hz-meta,
+.rp-hz-k,
+.rp-hz-cap,
+.rp-hz-foot-k,
+.rp-hz-foot-v,
+.rp-reflex-masked,
+.rp-reflex-ratio,
+.rp-reflex-rule {
   font: var(--v2-type-meta);
   font-weight: 400;
+  letter-spacing: var(--v2-track-meta);
   font-variant-numeric: tabular-nums;
   color: var(--v2-ink-3);
 }
+
+/* Quiet text button: a 24px hit box whose label sits 8px in. Where one ends a row or starts an
+   action line it is pulled out by that 8px so the label, not the hit box, lands on the text axis. */
 .rp-quiet-btn {
   appearance: none;
   border: 0;
   background: transparent;
   height: 24px;
   padding: 0 8px;
-  border-radius: 999px;
+  border-radius: var(--rp-surface-radius);
   display: inline-flex;
   align-items: center;
   gap: 4px;
@@ -4285,6 +4313,10 @@ body,
   background: var(--v2-quiet-fill);
   color: var(--v2-ink-1);
 }
+.rp-quiet-btn:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
 .rp-quiet-btn:focus,
 .rp-hz-foot:focus,
 .rp-reflex-trigger:focus {
@@ -4297,14 +4329,22 @@ body,
   outline-offset: -1px;
 }
 .rp-chev {
+  flex: none;
   color: var(--v2-ink-3);
   transition: transform 180ms var(--rp-ease), color 120ms ease;
 }
 .rp-empty-note {
-  font: var(--v2-type-meta);
-  line-height: 19px;
-  color: var(--v2-ink-3);
   margin-top: 8px;
+  line-height: 20px;
+  text-wrap: pretty;
+}
+
+/* Section footer: an inset hairline on the text axis, 16px clear of the block above, with the
+   footer line's text 16px below it. The hairline belongs to this wrapper, never to a button. */
+.rp-foot {
+  margin-top: 16px;
+  border-top: 1px solid var(--v2-hairline-soft);
+  transition: border-color 140ms ease;
 }
 
 /* 1. The Memory Horizon */
@@ -4322,21 +4362,20 @@ body,
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  gap: 12px;
   min-height: 24px;
 }
 .rp-hz-stance {
   display: inline-flex;
   align-items: center;
-  gap: 7px;
+  gap: 8px;
   font: var(--v2-type-label);
   font-weight: 500;
   color: var(--v2-ink-1);
-  letter-spacing: -0.005em;
 }
 .rp-hz-dot {
-  width: 7px;
-  height: 7px;
+  width: 6px;
+  height: 6px;
   border-radius: 50%;
   flex: none;
   background: var(--v2-ink-3);
@@ -4351,9 +4390,6 @@ body,
   background: var(--v2-success);
 }
 .rp-hz-meta {
-  font: var(--v2-type-meta);
-  font-variant-numeric: tabular-nums;
-  letter-spacing: var(--v2-track-meta);
   color: var(--v2-ink-2);
   white-space: nowrap;
 }
@@ -4369,14 +4405,14 @@ body,
   align-items: stretch;
   gap: 2px;
   height: 6px;
-  margin-top: 12px;
+  margin-top: 16px;
   border-radius: 999px;
   overflow: hidden;
   background: var(--v2-hairline-soft);
 }
 .rp-hz-seg {
   display: flex;
-  min-width: 3px;
+  min-width: 4px;
   height: 100%;
   border-radius: 2px;
   overflow: hidden;
@@ -4408,29 +4444,24 @@ body,
 .rp-hz-seg.is-long {
   background: color-mix(in srgb, var(--v2-success) 82%, var(--v2-ink-2));
 }
+/* Four equal columns; the first key and value start on the text axis. */
 .rp-hz-buckets {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 6px;
-  margin-top: 10px;
+  column-gap: 8px;
+  margin-top: 12px;
 }
 .rp-hz-col {
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  gap: 4px;
   min-width: 0;
-}
-.rp-hz-k {
-  font: var(--v2-type-meta);
-  letter-spacing: var(--v2-track-meta);
-  color: var(--v2-ink-3);
 }
 .rp-hz-v {
   font: var(--v2-type-label);
   font-weight: 500;
   font-variant-numeric: tabular-nums;
   color: var(--v2-ink-1);
-  line-height: 18px;
 }
 .rp-hz-v.is-warn {
   color: var(--v2-warn-ink);
@@ -4442,16 +4473,14 @@ body,
   font-weight: 400;
   color: var(--v2-ink-3);
 }
+/* One 16px line; the verdict check is exactly that tall, so swapping it in shifts nothing. */
 .rp-hz-cap {
   display: flex;
-  align-items: center;
-  gap: 6px;
-  min-height: 19px;
-  margin-top: 11px;
-  font: var(--v2-type-meta);
-  line-height: 18px;
-  font-variant-numeric: tabular-nums;
-  color: var(--v2-ink-3);
+  align-items: flex-start;
+  gap: 8px;
+  min-height: 16px;
+  margin-top: 16px;
+  text-wrap: pretty;
 }
 .rp-hz-cap.is-verdict-pass {
   color: color-mix(in srgb, var(--v2-success) 80%, var(--v2-ink-1));
@@ -4463,48 +4492,56 @@ body,
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 15px;
-  height: 15px;
+  width: 16px;
+  height: 16px;
   border-radius: 50%;
   flex: none;
   background: var(--v2-success-soft);
   color: var(--v2-success);
 }
+/* Durable progress link: a 32px inset surface, 8px under the footer hairline, padded 8px above
+   and below its one 16px line and --rp-inset left and right. The -8px bottom margin gives the
+   padding back so the line still ends 24px above the section edge. */
 .rp-hz-foot {
   appearance: none;
-  width: calc(100% + 16px);
-  margin: 12px -8px -6px;
-  padding: 9px 8px 6px;
+  box-sizing: border-box;
+  width: calc(100% + 2 * var(--rp-inset));
+  min-height: 32px;
+  margin: 8px calc(-1 * var(--rp-inset)) -8px;
+  padding: 8px var(--rp-inset);
   border: 0;
-  border-top: 1px solid var(--v2-hairline-soft);
-  border-radius: 7px;
+  border-radius: var(--rp-surface-radius);
   background: transparent;
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  gap: 12px;
+  text-align: left;
   cursor: pointer;
-  transition: background-color 120ms ease;
+  transition: background-color 140ms ease;
 }
 .rp-hz-foot:hover {
   background: var(--v2-quiet-fill);
 }
-.rp-hz-foot:hover .rp-chev {
-  color: var(--v2-ink-1);
-  transform: translateX(1px);
-}
 .rp-hz-foot-k {
-  font: var(--v2-type-meta);
-  letter-spacing: var(--v2-track-meta);
-  color: var(--v2-ink-3);
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  transition: color 120ms ease;
+}
+.rp-hz-foot:hover .rp-hz-foot-k {
+  color: var(--v2-ink-2);
+}
+.rp-hz-foot:hover .rp-chev {
+  color: var(--v2-ink-2);
+  transform: translateX(2px);
 }
 .rp-hz-foot-v {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  font: var(--v2-type-meta);
-  font-variant-numeric: tabular-nums;
+  gap: 8px;
   color: var(--v2-ink-2);
+  white-space: nowrap;
 }
 .rp-hz-foot-v b {
   font-weight: 500;
@@ -4514,32 +4551,42 @@ body,
   color: color-mix(in srgb, var(--v2-success) 75%, var(--v2-ink-2));
 }
 
-/* 2. Active Reflexes (Proposal 6) */
+/* 2. Active Reflexes */
 .rp-reflex-masked {
-  margin-top: 10px;
-  padding: 7px 10px;
-  border-radius: 7px;
-  border: 1px dashed var(--v2-hairline);
-  font: var(--v2-type-meta);
-  line-height: 18px;
-  color: var(--v2-ink-3);
+  margin-top: 12px;
+  text-wrap: pretty;
 }
+/* The list bleeds by --rp-inset; each reflex is one whole surface with 12px of padding on every
+   side, and the trigger fills it, so the hover fill and the click target are the same shape. */
 .rp-reflex-list {
   display: flex;
   flex-direction: column;
-  gap: 2px;
-  margin-top: 8px;
+  margin: 4px calc(-1 * var(--rp-inset)) 0;
 }
 .rp-reflex-item {
-  margin: 0 -8px;
-  padding: 8px 8px 9px;
-  border-radius: 8px;
+  position: relative;
+  border-radius: var(--rp-surface-radius);
   transition: background-color 140ms ease;
 }
+/* Divider between reflexes: a hairline on the text axis, centred in the 9px between two
+   surfaces. It fades whenever a neighbouring surface is filled, so a line never meets a fill. */
 .rp-reflex-item + .rp-reflex-item {
-  border-top: 1px solid var(--v2-hairline-soft);
-  border-top-left-radius: 0;
-  border-top-right-radius: 0;
+  margin-top: 9px;
+}
+.rp-reflex-item + .rp-reflex-item::before {
+  content: "";
+  position: absolute;
+  top: -5px;
+  left: var(--rp-inset);
+  right: var(--rp-inset);
+  height: 1px;
+  background: var(--v2-hairline-soft);
+  pointer-events: none;
+  transition: opacity 140ms ease;
+}
+.rp-reflex-item:is(:hover, .is-open, .is-hit-pass, .is-hit-again)::before,
+.rp-reflex-item:is(:hover, .is-open, .is-hit-pass, .is-hit-again) + .rp-reflex-item::before {
+  opacity: 0;
 }
 .rp-reflex-item:hover,
 .rp-reflex-item.is-open {
@@ -4553,10 +4600,13 @@ body,
 }
 .rp-reflex-trigger {
   appearance: none;
-  border: 0;
-  background: transparent;
-  padding: 0;
+  box-sizing: border-box;
+  display: block;
   width: 100%;
+  padding: 12px var(--rp-inset);
+  border: 0;
+  border-radius: inherit;
+  background: transparent;
   text-align: left;
   cursor: pointer;
 }
@@ -4578,8 +4628,9 @@ body,
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
-  margin-top: 8px;
+  gap: 12px;
+  min-height: 16px;
+  margin-top: 12px;
 }
 .rp-reflex-dots {
   display: inline-flex;
@@ -4604,10 +4655,8 @@ body,
 .rp-reflex-ratio {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  font: var(--v2-type-meta);
-  font-variant-numeric: tabular-nums;
-  color: var(--v2-ink-3);
+  gap: 8px;
+  white-space: nowrap;
 }
 .rp-reflex-tag {
   color: color-mix(in srgb, var(--v2-success) 78%, var(--v2-ink-2));
@@ -4615,28 +4664,41 @@ body,
 .rp-reflex-item.is-hit-again .rp-reflex-tag {
   color: var(--v2-warn-ink);
 }
+/* Action line inside an open reflex: labels on the text axis, 12px under the dot track and
+   12px above the surface edge (the 24px hit boxes take 4px of each). */
 .rp-reflex-actions {
   display: flex;
   align-items: center;
   gap: 4px;
-  margin: 8px 0 -2px -8px;
+  margin-top: -4px;
+  padding: 0 calc(var(--rp-inset) - 8px) 8px;
 }
+/* Footer line: text 16px under the hairline and 24px above the section edge. The list ends with
+   12px of surface padding, so 4px more puts the hairline 16px under the last dot track. */
 .rp-reflex-foot {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
-  margin-top: 10px;
-  padding-top: 10px;
-  border-top: 1px solid var(--v2-hairline-soft);
+  gap: 12px;
+  min-height: 24px;
+  padding-top: 12px;
+  margin-bottom: -4px;
 }
-.rp-reflex-rule {
-  font: var(--v2-type-meta);
-  letter-spacing: var(--v2-track-meta);
-  color: var(--v2-ink-3);
+.rp-reflex-list + .rp-reflex-foot {
+  margin-top: 4px;
+}
+.rp-reflex-list:has(> .rp-reflex-item:last-child:is(:hover, .is-open, .is-hit-pass, .is-hit-again))
+  + .rp-reflex-foot {
+  border-top-color: transparent;
 }
 .rp-reflex-more {
   margin-right: -8px;
+}
+@media (prefers-reduced-motion: reduce) {
+  .rp-chev,
+  .rp-hz-seg {
+    transition: none;
+  }
 }
 .v2-sb-foot {
   margin-top: auto;

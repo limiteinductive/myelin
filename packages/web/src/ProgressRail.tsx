@@ -488,24 +488,32 @@ export function ProgressRail(props: {
                 </div>
 
                 {/* Durable progress footer -> opens full ProgressView Overview */}
+                {/* The hairline lives on the wrapper so the button stays a whole rounded hover surface.
+                    The chevron trails the label (as on the sidebar's Done row), not the right edge,
+                    and the tip opens downward so it never covers the caption above. */}
                 <Show when={!isEmpty()}>
-                  <button
-                    type="button"
-                    class="rp-hz-foot"
-                    onClick={handleOpenOverview}
-                    data-tip="Open full progress overview"
-                  >
-                    <span class="rp-hz-foot-k">{durableLabel()}</span>
-                    <span class="rp-hz-foot-v">
-                      <b>
-                        {durableCount()}/{h().total}
-                      </b>
-                      <Show when={durableDelta()}>
-                        <span class="rp-hz-delta">{durableDelta()}</span>
-                      </Show>
-                      <ChevronIcon />
-                    </span>
-                  </button>
+                  <div class="rp-foot">
+                    <button
+                      type="button"
+                      class="rp-hz-foot"
+                      onClick={handleOpenOverview}
+                      data-tip="Open full progress overview"
+                      data-tip-side="bottom"
+                    >
+                      <span class="rp-hz-foot-k">
+                        {durableLabel()}
+                        <ChevronIcon />
+                      </span>
+                      <span class="rp-hz-foot-v">
+                        <b>
+                          {durableCount()}/{h().total}
+                        </b>
+                        <Show when={durableDelta()}>
+                          <span class="rp-hz-delta">{durableDelta()}</span>
+                        </Show>
+                      </span>
+                    </button>
+                  </div>
                 </Show>
               </section>
             );
@@ -612,7 +620,7 @@ export function ProgressRail(props: {
           </Show>
 
           <Show when={allReflexes().length > 0}>
-            <div class="rp-reflex-foot">
+            <div class="rp-foot rp-reflex-foot">
               <span class="rp-reflex-rule">
                 {allReflexes().every((r) => r.target === 2)
                   ? "Graduates at 2/2 clean"
