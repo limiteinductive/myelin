@@ -5329,6 +5329,76 @@ body,
   outline-offset: 1px;
 }
 
+/* Next-question row: once a check is settled, the card's bottom edge previews the next unanswered
+ * check and the whole row moves there. It bleeds to the card's sides and bottom like the choice rows,
+ * so it reads as part of the ledger rather than a second button beside "Ask why". */
+.v2-exp-next {
+  appearance: none;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  width: calc(100% + 2 * var(--exp-pad));
+  margin: 18px calc(-1 * var(--exp-pad)) -18px;
+  padding: 12px var(--exp-pad) 14px;
+  border: 0;
+  border-top: 1px solid var(--v2-hairline-soft);
+  border-radius: 0 0 var(--v2-radius) var(--v2-radius);
+  background: transparent;
+  color: var(--v2-ink-2);
+  text-align: left;
+  cursor: pointer;
+  touch-action: manipulation;
+  -webkit-tap-highlight-color: transparent;
+  transition: background-color 140ms ease, color 140ms ease;
+}
+@media (hover: hover) {
+  .v2-exp-next:hover {
+    background: var(--v2-quiet-fill);
+    color: var(--v2-ink-1);
+  }
+}
+.v2-exp-next:active {
+  background: color-mix(in srgb, var(--v2-fg) 9%, transparent);
+}
+.v2-exp-next:focus-visible {
+  outline: 2px solid var(--v2-accent);
+  outline-offset: -2px;
+}
+.v2-exp-next-meta {
+  font: var(--v2-type-meta);
+  letter-spacing: var(--v2-track-meta);
+  color: var(--v2-ink-3);
+  user-select: none;
+}
+/* One line, cut with an ellipsis; inline math stays typeset and is clipped as a whole. */
+.v2-exp-next-prompt {
+  display: block;
+  min-width: 0;
+  max-width: 100%;
+  font: var(--v2-type-body-sm);
+  font-weight: 500;
+  color: inherit;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.v2-exp-next-prompt .katex,
+[data-theme="dark"] .v2-exp-next-prompt .katex {
+  color: inherit;
+}
+
+/* Finished deck: a quiet, non-interactive line on the same hairline the next row used. */
+.v2-exp-deck-done {
+  margin: 18px calc(-1 * var(--exp-pad)) 0;
+  padding: 12px var(--exp-pad) 0;
+  border-top: 1px solid var(--v2-hairline-soft);
+  font: var(--v2-type-meta);
+  letter-spacing: var(--v2-track-meta);
+  color: var(--v2-ink-3);
+  font-variant-numeric: tabular-nums;
+  user-select: none;
+}
+
 /* Full-width ruled branches list (open rules, no outer box) */
 .v2-exp-branches {
   margin: 0 calc(-1 * var(--v2-gutter));
@@ -5419,6 +5489,10 @@ body,
     height: 36px;
     padding: 0 14px;
     border-radius: 9px;
+  }
+  .v2-exp-next {
+    min-height: 56px;
+    padding: 12px var(--exp-pad) 16px;
   }
 }
 @media (pointer: coarse) {

@@ -278,6 +278,34 @@ export function WorkedSolutionCard(props: { steps?: readonly string[] | undefine
   );
 }
 
+/** The first unanswered check after `fromIdx`, wrapping around the deck; null for a single check or a finished deck. */
+export function nextUnansweredCheck(answered: readonly boolean[], fromIdx: number): number | null {
+  const n = answered.length;
+  if (n <= 1) return null;
+  for (let offset = 1; offset < n; offset++) {
+    const idx = (fromIdx + offset) % n;
+    if (!answered[idx]) return idx;
+  }
+  return null;
+}
+
+/**
+ * A check prompt flattened to one line for the next-question row: display math becomes inline math and
+ * line breaks become spaces, so the row can truncate with an ellipsis and still render its math.
+ */
+export function checkPreviewText(prompt: string): string {
+  return prompt
+    .replace(/\$\$([\s\S]+?)\$\$/g, (_m, tex: string) => "$" + tex.trim() + "$")
+    .replace(/\s*\n+\s*/g, " ")
+    .trim();
+}
+
+/** The settled footer of a finished deck. A single check has no footer; its verdict already says it all. */
+export function deckDoneLabel(total: number, right: number): string | null {
+  if (total <= 1) return null;
+  return `All ${total} answered · ${right} right`;
+}
+
 const CHECK_DIFFICULTY_LABEL: Record<ExploreCheckDifficulty, string> = {
   easy: "Easy",
   medium: "Medium",
@@ -411,34 +439,41 @@ export function ExploreTurnAffordances(props: {
     });
   };
 
-  const nextUnansweredIndex = (fromIdx: number): number | null => {
-    const list = deck();
-    const n = list.length;
-    if (n <= 1) return null;
-    for (let offset = 1; offset < n; offset++) {
-      const idx = (fromIdx + offset) % n;
-      const c = list[idx]!;
-      if (!resultFor(c, idx)?.picked_id) return idx;
-    }
-    return null;
+  const nextUnansweredIndex = (fromIdx: number): number | null =>
+    nextUnansweredCheck(
+      deck().map((c, i) => Boolean(resultFor(c, i)?.picked_id)),
+      fromIdx,
+    );
+
+  /** Moves from a settled check to the next unanswered one. From the keyboard, focus follows to its tab. */
+  const advanceFrom = (fromIdx: number, viaKeyboard: boolean) => {
+    const next = nextUnansweredIndex(fromIdx);
+    if (next === null) return;
+    switchTo(next);
+    if (viaKeyboard) requestAnimationFrame(() => tabRefs[next]?.focus());
   };
 
-  /** After a keyboard answer, park focus on that check's tab so the arrow keys move on to the next one. */
+  /**
+   * After a keyboard answer, park focus on the next-question row so Enter moves on; on the last check,
+   * on that check's tab so the arrow keys still move around the deck.
+   */
   const focusAfterKeyboardAnswer = (answeredIdx: number) => {
     requestAnimationFrame(() => {
+      const nextRow = cardEl?.querySelector<HTMLButtonElement>(".v2-exp-next");
+      if (nextRow) {
+        nextRow.focus();
+        return;
+      }
       const tab = tabRefs[answeredIdx];
       if (tab?.isConnected) tab.focus();
+      else cardEl?.querySelector<HTMLButtonElement>(".v2-exp-choice.is-correct")?.focus();
     });
   };
 
   /** "I don't know" leaves the card once used, so focus always moves somewhere that stays inside it. */
   const settleDontKnow = (chk: ExploreCheck, idx: number) => {
     props.onDontKnow(chk, idx);
-    requestAnimationFrame(() => {
-      const tab = tabRefs[idx];
-      if (tab?.isConnected) tab.focus();
-      else cardEl?.querySelector<HTMLButtonElement>(".v2-exp-choice.is-correct")?.focus();
-    });
+    focusAfterKeyboardAnswer(idx);
   };
 
   const handleCardKeyDown = (e: KeyboardEvent) => {
@@ -446,6 +481,19 @@ export function ExploreTurnAffordances(props: {
     if (e.metaKey || e.ctrlKey || e.altKey || e.isComposing || e.repeat) return;
     const target = e.target as HTMLElement | null;
     if (target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.isContentEditable)) return;
+    if (e.key === "Enter" && !e.shiftKey) {
+      // A live button (a tab, "Ask why", the next row itself) keeps its own Enter. Anywhere else in a
+      // settled check, including the answered choices, Enter moves on to the next unanswered check.
+      if (target?.closest('button:not([aria-disabled="true"]):not(:disabled)')) return;
+      const idx = safeActiveIdx();
+      const chk = deck()[idx];
+      if (!chk || !resultFor(chk, idx)?.picked_id) return;
+      if (nextUnansweredIndex(idx) === null) return;
+      e.preventDefault();
+      e.stopPropagation();
+      advanceFrom(idx, true);
+      return;
+    }
     const digit = /^[1-4]$/.test(e.key) ? Number(e.key) : Number(/^Digit([1-4])$/.exec(e.code)?.[1] ?? 0);
     const dontKnow = digit <= 0 && (e.key === "?" || e.key === "0" || e.code === "Digit0");
     if (digit <= 0 && !dontKnow) return;
@@ -626,6 +674,11 @@ export function ExploreTurnAffordances(props: {
                       const alreadyAnswered = () => Boolean(askedBeat() && !askedBeat()?.pending);
                       const showAskBtn = () =>
                         askPrompt() !== null && !alreadyAnswered() && (!props.busy || isAskingThis());
+                      const nextCheck = () => {
+                        const idx = nextUnansweredIndex(i());
+                        const check = idx === null ? undefined : deck()[idx];
+                        return idx === null || !check ? null : { idx, check };
+                      };
 
                       return (
                         <Show when={isActive()}>
@@ -716,6 +769,28 @@ export function ExploreTurnAffordances(props: {
                                     </button>
                                   </Show>
                                 </div>
+                              </Show>
+                              <Show when={settled() && nextCheck()}>
+                                {(next) => (
+                                  <button
+                                    type="button"
+                                    class="v2-exp-next"
+                                    aria-controls={deckBodyId}
+                                    onClick={(e) => advanceFrom(i(), e.detail === 0)}
+                                  >
+                                    <span class="v2-exp-next-meta">
+                                      {next().check.difficulty
+                                        ? `Next · ${CHECK_DIFFICULTY_LABEL[next().check.difficulty!]}`
+                                        : `Next · Check ${next().idx + 1}`}
+                                    </span>
+                                    <span class="v2-exp-next-prompt">
+                                      {inline(checkPreviewText(next().check.prompt))}
+                                    </span>
+                                  </button>
+                                )}
+                              </Show>
+                              <Show when={settled() && allAnswered() && deckDoneLabel(deck().length, correctCount())}>
+                                {(label) => <div class="v2-exp-deck-done">{label()}</div>}
                               </Show>
                             </Show>
                           </div>

@@ -1,6 +1,7 @@
 // Immutable Exercise Contract (ExerciseV2), durable per-criterion AttemptState,
 // server-owned turn decision function (`decideAttemptTurn`), and canonical low-noise
 // turn packet builder shared across CHECK, CLARIFY, HINT, REVEAL, and POST_REP.
+import { randomInt } from "node:crypto";
 import { uuidv7, type Depth, type Grade } from "@myelin/core";
 import type { RepModality } from "../judge.js";
 
@@ -1624,9 +1625,32 @@ export function validateExploreCheck(raw: unknown): ExploreCheck | undefined {
 }
 
 /**
+ * Unbiased Fisher–Yates shuffle of an Exploration check's MCQ choices, eliminating LLM
+ * position-1 bias at the server boundary and remapping choice IDs cleanly to "a".."d".
+ */
+export function shuffleExploreCheckChoices(
+  check: ExploreCheck,
+  randInt: (max: number) => number = randomInt,
+): ExploreCheck {
+  if (!check.choices || check.choices.length < 2 || !check.answer_id) return check;
+  const shuffled = check.choices.map((c) => ({ ...c }));
+  for (let i = shuffled.length - 1; i > 0; i--) {
+    const j = randInt(i + 1);
+    [shuffled[i], shuffled[j]] = [shuffled[j]!, shuffled[i]!];
+  }
+  let newAnswerId = check.answer_id;
+  const remapped = shuffled.map((c, idx) => {
+    const nextId = String.fromCharCode(97 + idx);
+    if (c.id === check.answer_id) newAnswerId = nextId;
+    return { ...c, id: nextId };
+  });
+  return { ...check, choices: remapped, answer_id: newAnswerId };
+}
+
+/**
  * Validates a switchable deck of 1-5 Exploration / Post-Rep micro-checks (accepting `checks` or legacy `check`).
  * - Open-ended checks (without choices) are kept only as a sole check; dropped from multi-check decks so every tick can settle.
- * - Stable-sorts by difficulty (`easy` -> `medium` -> `hard`) and assigns unique IDs `c1`..`c5`.
+ * - Stable-sorts by difficulty (`easy` -> `medium` -> `hard`), assigns unique IDs `c1`..`c5`, and shuffles each check's choices.
  */
 export function validateExploreChecks(rawChecks: unknown, legacyRawCheck?: unknown): ExploreCheck[] {
   const candidates: unknown[] = Array.isArray(rawChecks)
@@ -1676,7 +1700,7 @@ export function validateExploreChecks(rawChecks: unknown, legacyRawCheck?: unkno
       id = `c${nextFallback++}`;
       usedIds.add(id);
     }
-    return { ...chk, id };
+    return shuffleExploreCheckChoices({ ...chk, id });
   });
 }
 

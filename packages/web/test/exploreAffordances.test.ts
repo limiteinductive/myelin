@@ -2,9 +2,12 @@ import { describe, expect, it } from "vitest";
 import {
   beatCheckResultFor,
   buildAskWhyPrompt,
+  checkPreviewText,
   collectUnsentCheckResults,
+  deckDoneLabel,
   markCapturedCheckResultsSent,
   neutralWhy,
+  nextUnansweredCheck,
   normalizeBeatChecks,
   normalizeExploreBranch,
   parseAskWhy,
@@ -88,5 +91,24 @@ describe("ExploreAffordances helpers", () => {
       beatCheckResultFor(undefined, { prompt: "Q", picked_text: "A" }, "c1", 0)?.picked_text,
     ).toBe("A");
     expect(beatCheckResultFor(undefined, { prompt: "Q", picked_text: "A" }, "c2", 1)).toBeUndefined();
+  });
+
+  it("finds the next unanswered check after the current one, wrapping around", () => {
+    expect(nextUnansweredCheck([true, false, false], 0)).toBe(1);
+    expect(nextUnansweredCheck([false, true, true], 1)).toBe(0);
+    expect(nextUnansweredCheck([false, true, false], 2)).toBe(0);
+    expect(nextUnansweredCheck([true, true, true], 0)).toBeNull();
+    expect(nextUnansweredCheck([true], 0)).toBeNull();
+    expect(nextUnansweredCheck([false], 0)).toBeNull();
+  });
+
+  it("flattens a check prompt to one line for the next-question preview", () => {
+    expect(checkPreviewText("Solve\n$$x^2 = 4$$\nfor x.")).toBe("Solve $x^2 = 4$ for x.");
+    expect(checkPreviewText("  Plain prompt  ")).toBe("Plain prompt");
+  });
+
+  it("labels a finished deck only when there is more than one check", () => {
+    expect(deckDoneLabel(1, 1)).toBeNull();
+    expect(deckDoneLabel(3, 2)).toBe("All 3 answered · 2 right");
   });
 });

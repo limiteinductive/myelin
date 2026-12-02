@@ -2649,4 +2649,35 @@ describe("ExerciseV2 contract & server-owned turn decision engine (Slices 1-3)",
     const eightXml = formatCheckResultsXml(eightClean);
     expect((eightXml.match(/<check /g) ?? []).length).toBe(8);
   });
+
+  it("randomizes Exploration check-deck MCQ choice order and keeps answer_id paired with the correct choice", () => {
+    const raw = [
+      {
+        difficulty: "easy",
+        prompt: "Why does Muon divide by Frobenius norm before Newton–Schulz?",
+        choices: [
+          { id: "a", text: "So singular values start in [0, 1]", why: "Keeps the polynomial stable." },
+          { id: "b", text: "To make U and V orthogonal", why: "They are already orthogonal." },
+          { id: "c", text: "To equalize all singular values immediately", why: "Scaling preserves ratios." },
+        ],
+        answer_id: "a",
+      },
+    ];
+    const counts = [0, 0, 0];
+    for (let run = 0; run < 300; run++) {
+      const [chk] = validateExploreChecks(raw);
+      expect(chk?.choices).toHaveLength(3);
+      expect(chk?.choices?.map((c) => c.id)).toEqual(["a", "b", "c"]);
+      const idx = chk!.choices!.findIndex((c) => c.id === chk!.answer_id);
+      expect(idx).toBeGreaterThanOrEqual(0);
+      expect(chk!.choices![idx]!.text).toBe("So singular values start in [0, 1]");
+      expect(chk!.choices![idx]!.why).toBe("Keeps the polynomial stable.");
+      counts[idx]! += 1;
+    }
+    // Uniform across 3 positions (~100 each): eliminates LLM position-1 bias.
+    for (const c of counts) {
+      expect(c).toBeGreaterThan(55);
+      expect(c).toBeLessThan(145);
+    }
+  });
 });
