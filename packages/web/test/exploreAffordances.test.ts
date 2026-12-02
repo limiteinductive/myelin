@@ -5,12 +5,15 @@ import {
   checkPreviewText,
   collectUnsentCheckResults,
   deckDoneLabel,
+  learnerOwnWords,
   markCapturedCheckResultsSent,
   neutralWhy,
   nextUnansweredCheck,
   normalizeBeatChecks,
   normalizeExploreBranch,
+  openingSentence,
   parseAskWhy,
+  splitLearnerQuotes,
 } from "../src/ExploreAffordances.js";
 import type { Beat } from "../src/practiceStore.js";
 
@@ -110,5 +113,48 @@ describe("ExploreAffordances helpers", () => {
   it("labels a finished deck only when there is more than one check", () => {
     expect(deckDoneLabel(1, 1)).toBeNull();
     expect(deckDoneLabel(3, 2)).toBe("All 3 answered · 2 right");
+  });
+});
+
+describe("beat fold helpers", () => {
+  const cited =
+    "> The SVD writes **any** matrix as $U\\Sigma V^T$.\n> Each factor is a rotation or a scale.\n\nso why is $\\Sigma$ diagonal?";
+
+  it("splits leading quote lines from the learner's own words", () => {
+    expect(splitLearnerQuotes(cited)).toEqual([
+      {
+        kind: "quote",
+        text: "The SVD writes **any** matrix as $U\\Sigma V^T$.\nEach factor is a rotation or a scale.",
+      },
+      { kind: "text", text: "so why is $\\Sigma$ diagonal?" },
+    ]);
+    expect(splitLearnerQuotes("plain question")).toEqual([
+      { kind: "text", text: "plain question" },
+    ]);
+    expect(splitLearnerQuotes("a > b is fine")).toEqual([
+      { kind: "text", text: "a > b is fine" },
+    ]);
+  });
+
+  it("uses the learner's own words for the fold row, falling back to the quote", () => {
+    expect(learnerOwnWords(cited)).toBe("so why is $\\Sigma$ diagonal?");
+    expect(learnerOwnWords("> only a quote\n> two lines")).toBe(
+      "only a quote two lines",
+    );
+    expect(learnerOwnWords("  spaced\n  out  ")).toBe("spaced out");
+  });
+
+  it("takes the first sentence of an opening without splitting bold or math", () => {
+    expect(
+      openingSentence(
+        "## Start\n\nLet's look at the SVD. It factors any matrix.",
+      ),
+    ).toBe("Let's look at the SVD.");
+    expect(openingSentence("**Take $x = 1.5$. Then** we go on. More.")).toBe(
+      "**Take $x = 1.5$. Then** we go on.",
+    );
+    expect(
+      openingSentence("```py\nx = 1\n```\n\nShort. Then a longer sentence."),
+    ).toBe("Short. Then a longer sentence.");
   });
 });

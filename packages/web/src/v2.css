@@ -1759,51 +1759,6 @@ body,
   gap: 12px;
 }
 
-/* Auto-folded older long Exploration / post-rep turns */
-.v2-turn-fold {
-  appearance: none;
-  box-sizing: border-box;
-  width: 100%;
-  min-width: 0;
-  min-height: 36px;
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 6px var(--v2-gutter);
-  border: 1px solid var(--v2-hairline-soft);
-  border-radius: var(--v2-radius);
-  background: var(--v2-surface);
-  text-align: left;
-  cursor: pointer;
-  color: var(--v2-ink-2);
-  transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
-}
-.v2-turn-fold > .v2-exp-fold-chev {
-  color: inherit;
-}
-@media (hover: hover) {
-  .v2-turn-fold:hover {
-    background: var(--v2-surface-2);
-    border-color: var(--v2-border-strong);
-    color: var(--v2-ink-1);
-  }
-}
-.v2-turn-fold:focus-visible {
-  outline: 2px solid var(--v2-accent);
-  outline-offset: 2px;
-}
-.v2-turn-fold:active {
-  background: var(--v2-cell);
-  border-color: var(--v2-unit-line-focus);
-}
-.v2-turn-fold-text {
-  flex: 1;
-  min-width: 0;
-  font: var(--v2-type-label);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
 .v2-verdict-body.is-collapsible {
   padding: 6px 10px;
   margin: -6px -10px;
@@ -2242,6 +2197,104 @@ body,
 .v2-beat-user.can-edit {
   padding-right: 60px;
 }
+/* Older settled Exploration / post-rep turns fold from their top card.
+ * Open: the question card carries a down chevron and toggles on a plain click (text stays selectable).
+ * Folded: the whole turn is one full-width row (chevron, the learner's own words, check pips);
+ * consecutive folded rows stack 8px apart so the history reads as an outline of questions. */
+.v2-beat-user.is-fold-head {
+  padding-left: 34px;
+  cursor: pointer;
+  transition: background-color 140ms ease;
+}
+.v2-beat-user.is-fold-head > .v2-exp-fold-chev {
+  position: absolute;
+  left: 13px;
+  top: 15px;
+  opacity: 0.6;
+  transition: transform 160ms ease, opacity 140ms ease, color 140ms ease;
+}
+.v2-beat-user.is-fold-head.is-work > .v2-exp-fold-chev {
+  top: 19px;
+}
+@media (hover: hover) {
+  .v2-beat-user.is-fold-head:hover {
+    background: color-mix(in srgb, var(--v2-fg) 9%, var(--v2-bg));
+  }
+  .v2-beat-user.is-fold-head:hover > .v2-exp-fold-chev {
+    opacity: 1;
+    color: var(--v2-ink-1);
+  }
+}
+.v2-beat-user.is-fold-head:focus {
+  outline: none;
+}
+.v2-beat-user.is-fold-head:focus-visible {
+  box-shadow: 0 0 0 2px var(--v2-accent);
+}
+.v2-beat-user.v2-beat-row {
+  align-self: stretch;
+  width: auto;
+  flex-direction: row;
+  align-items: center;
+  gap: 12px;
+  padding-top: 7px;
+  padding-bottom: 7px;
+  background: color-mix(in srgb, var(--v2-fg) 4%, var(--v2-bg));
+  user-select: none;
+}
+.v2-beat-user.v2-beat-row > .v2-exp-fold-chev {
+  top: 13px;
+  opacity: 0.8;
+}
+.v2-beat-row .v2-exp-pips {
+  flex: none;
+}
+.v2-beat-row-text {
+  flex: 1;
+  min-width: 0;
+  font: var(--v2-type-body-sm);
+  line-height: 24px;
+  color: var(--v2-ink-2);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.v2-beat-row-text :is(strong, em, .app-code) {
+  color: inherit;
+}
+.v2-beat-row-text .myl-math,
+.v2-beat-row-text .app-math-display {
+  display: inline;
+  margin: 0;
+  padding: 0;
+  white-space: nowrap;
+}
+.v2-beat-row-lead {
+  color: var(--v2-ink-3);
+}
+.v2-beat.is-folded + .v2-beat.is-folded {
+  margin-top: calc(8px - var(--v2-turn-gap));
+}
+/* Opening turn (no learner message) while open: a quiet header line, no cell fill. */
+.v2-beat-user.v2-beat-opening {
+  align-self: stretch;
+  width: auto;
+  padding-top: 4px;
+  padding-bottom: 4px;
+  background: transparent;
+  font: var(--v2-type-meta);
+  letter-spacing: var(--v2-track-meta);
+  color: var(--v2-ink-3);
+  user-select: none;
+}
+.v2-beat-user.v2-beat-opening > .v2-exp-fold-chev {
+  top: 6px;
+}
+@media (hover: hover) {
+  .v2-beat-user.v2-beat-opening:hover {
+    background: var(--v2-quiet-fill);
+  }
+}
 .v2-beat-edit-btn {
   position: absolute;
   top: 6px;
@@ -2578,6 +2631,32 @@ body,
 .v2-beat-said .myl-math {
   white-space: normal;
   color: var(--v2-fg);
+}
+/* A learner message that quotes tutor text (`> ` lines): the quote in a quiet cited voice, then their words. */
+.v2-beat-said-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+.v2-beat-said-quote {
+  padding-left: 10px;
+  border-left: 2px solid var(--v2-border-strong);
+  font: var(--v2-type-body-sm);
+  line-height: 26px;
+  white-space: pre-wrap;
+  word-break: break-word;
+  text-wrap: pretty;
+  max-width: var(--v2-measure);
+  color: var(--v2-ink-3);
+}
+.v2-beat-said-quote .myl-math {
+  white-space: normal;
+}
+.v2-beat-said-quote .katex,
+[data-theme="dark"] .v2-beat-said-quote .katex {
+  color: inherit;
+  font-size: 1em;
 }
 .v2-beat-ask {
   display: flex;
@@ -5496,7 +5575,9 @@ body,
   }
 }
 @media (pointer: coarse) {
-  .v2-turn-fold,
+  .v2-beat-row {
+    min-height: 44px;
+  }
   .v2-exp-fold {
     min-height: 44px;
   }
@@ -5520,7 +5601,8 @@ body,
   }
 }
 @media (prefers-reduced-motion: reduce) {
-  .v2-turn-fold,
+  .v2-beat-user.is-fold-head,
+  .v2-beat-user.is-fold-head > .v2-exp-fold-chev,
   .v2-exp-pip,
   .v2-exp-choice-mark,
   .v2-exp-fold-chev {

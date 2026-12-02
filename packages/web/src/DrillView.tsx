@@ -41,12 +41,15 @@ import {
   CHECK_IDK_ID,
   CHECK_IDK_TEXT,
   collectUnsentCheckResults,
+  BeatCheckPips,
   ExploreTurnAffordances,
   FoldChevron,
   isFailedBeat,
   LearnerSaid,
+  learnerOwnWords,
   markCapturedCheckResultsSent,
   normalizeBeatChecks,
+  openingSentence,
   WorkedSolutionCard,
   type CapturedCheckResult,
 } from "./ExploreAffordances.js";
@@ -54,7 +57,7 @@ import { PracticeContext, sessionHasWork, type Beat, type SittingSlot, type Sitt
 import { handlePadIndentKey } from "./padKeys.js";
 import { formatStructuredPrompt } from "./promptFormat.js";
 import { SendError } from "./sync.js";
-import { blocks, Body, inline, mathOnly } from "./text.js";
+import { Body, inline, learnerInline, mathOnly } from "./text.js";
 
 function PromptDisplay(props: {
   prompt: string;
@@ -450,104 +453,155 @@ function AddedUnitsList(props: {
   );
 }
 
-function renderTurnFoldPreview(text: string) {
-  const first = blocks(text).find((block) => block.kind !== "hr");
-  if (!first) return "Coach reply";
+/** Clicks that land on these never fold or unfold a beat. */
+const FOLD_SKIP =
+  "a, button, input, textarea, select, summary, [role='button'], [role='tab'], .v2-msg-sec-head, .v2-exp-check";
 
-  switch (first.kind) {
-    case "code":
-      return <code>{first.text.trim().split("\n", 1)[0]}</code>;
-    case "math":
-      return mathOnly(`$${first.tex.replace(/\s+/g, " ")}$`);
-    case "table":
-      return inline(first.headers.join(" · "));
-    case "ul":
-    case "ol":
-      return inline(first.items[0]!.replace(/\n/g, " "));
-    default:
-      return inline(first.text.replace(/\n/g, " "));
-  }
+function hasTextSelection(): boolean {
+  const sel = window.getSelection();
+  return Boolean(sel && !sel.isCollapsed && sel.toString().trim().length > 0);
 }
 
 /**
- * Renders a settled coach reply with click-to-collapse headings (open by default) and, for older
- * long turns in an Exploration thread, auto-folds to a calm clickable 1-line summary bar.
+ * Pointer and key handlers that turn a plain click on a card or reply into a fold toggle while leaving
+ * text selection (drags, existing selections) and interactive children alone.
  */
-function CollapsibleCoachBody(props: { text: string; autoFold: boolean }) {
-  const eligible = () => props.autoFold && props.text.trim().length > 420;
-  const [folded, setFolded] = createSignal(eligible());
-  const [userToggled, setUserToggled] = createSignal(false);
-  let wasEligible = eligible();
-  let pointerDownAt: { x: number; y: number; hadSelection: boolean } | null = null;
+function createFoldGuard(onToggle: (host: HTMLElement) => void) {
+  let down: { x: number; y: number; hadSelection: boolean } | null = null;
+  return {
+    onPointerDown: (e: PointerEvent) => {
+      down = { x: e.clientX, y: e.clientY, hadSelection: hasTextSelection() };
+    },
+    onClick: (e: MouseEvent) => {
+      const host = e.currentTarget as HTMLElement;
+      const start = down;
+      down = null;
+      if (e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+      const hit = (e.target as HTMLElement | null)?.closest(FOLD_SKIP);
+      if (hit && hit !== host && host.contains(hit)) return;
+      if (start && (start.hadSelection || Math.hypot(e.clientX - start.x, e.clientY - start.y) > 4)) return;
+      if (hasTextSelection()) return;
+      onToggle(host);
+    },
+    onKeyDown: (e: KeyboardEvent) => {
+      if (e.target !== e.currentTarget || (e.key !== "Enter" && e.key !== " ")) return;
+      e.preventDefault();
+      onToggle(e.currentTarget as HTMLElement);
+    },
+  };
+}
 
+type FoldGuard = ReturnType<typeof createFoldGuard>;
+
+/**
+ * Fold state for one older settled turn. A beat folds once it becomes eligible (a newer turn arrives),
+ * unless the learner already toggled it; it is always open while ineligible.
+ */
+function createBeatFold(eligible: () => boolean) {
+  const [folded, setFolded] = createSignal(eligible());
+  let userToggled = false;
+  let wasEligible = eligible();
   createEffect(
     () => eligible(),
-    (nowEligible) => {
-      if (nowEligible && !wasEligible && !userToggled()) {
-        setFolded(true);
-      } else if (!nowEligible) {
-        setFolded(false);
-      }
-      wasEligible = nowEligible;
+    (now) => {
+      if (now && !wasEligible && !userToggled) setFolded(true);
+      else if (!now) setFolded(false);
+      wasEligible = now;
     },
   );
-
   const isFolded = () => eligible() && folded();
-
-  const handleExpandedPointerDown = (e: PointerEvent) => {
-    if (!eligible()) return;
-    const sel = window.getSelection();
-    pointerDownAt = {
-      x: e.clientX,
-      y: e.clientY,
-      hadSelection: Boolean(sel && !sel.isCollapsed && sel.toString().trim().length > 0),
-    };
-  };
-
-  const handleExpandedClick = (e: MouseEvent) => {
-    if (!eligible()) return;
-    if (e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
-    const target = e.target as HTMLElement | null;
-    if (target?.closest("a, button, input, textarea, select, summary, [role='button']")) return;
-    const down = pointerDownAt;
-    pointerDownAt = null;
-    if (down) {
-      if (down.hadSelection) return;
-      if (Math.hypot(e.clientX - down.x, e.clientY - down.y) > 4) return;
+  const setAndKeepInView = (next: boolean, host: HTMLElement) => {
+    userToggled = true;
+    const beatEl = host.closest(".v2-beat");
+    setFolded(next);
+    // Folding a long open reply from below can leave the row above the viewport; bring it back.
+    if (next && beatEl) {
+      requestAnimationFrame(() => {
+        if (beatEl.getBoundingClientRect().top < 0) beatEl.scrollIntoView({ block: "start" });
+      });
     }
-    const sel = window.getSelection();
-    if (sel && !sel.isCollapsed && sel.toString().trim().length > 0) return;
-    setUserToggled(true);
-    setFolded(true);
   };
+  return {
+    isFolded,
+    /** Top card and folded row: toggles. */
+    head: createFoldGuard((host) => setAndKeepInView(!folded(), host)),
+    /** Open reply: only folds. */
+    body: createFoldGuard((host) => setAndKeepInView(true, host)),
+  };
+}
 
+/**
+ * A folded older turn: one full-width row with the learner's own words (or, for an opening turn with no
+ * learner message, "Opening" and the reply's first sentence) and the turn's check pips.
+ */
+function BeatFoldRow(props: { beat: Beat; guard: FoldGuard }) {
+  const words = () => {
+    const own = learnerOwnWords(props.beat.user);
+    if (own) return own;
+    const cite = props.beat.citations?.find((c) => c.comment.trim() || c.text.trim());
+    return cite ? (cite.comment.trim() || cite.text).replace(/\s+/g, " ").trim() : "";
+  };
   return (
-    <Show
-      when={!isFolded()}
-      fallback={
-        <button
-          type="button"
-          class="v2-turn-fold"
-          aria-expanded="false"
-          onClick={() => {
-            setUserToggled(true);
-            setFolded(false);
-          }}
-        >
-          <FoldChevron />
-          <span class="v2-turn-fold-text">{renderTurnFoldPreview(props.text)}</span>
-        </button>
-      }
+    <div
+      class="v2-beat-user v2-beat-row is-fold-head"
+      role="button"
+      tabindex={0}
+      aria-expanded="false"
+      onPointerDown={props.guard.onPointerDown}
+      onClick={props.guard.onClick}
+      onKeyDown={props.guard.onKeyDown}
     >
-      <div
-        class={{ "v2-verdict-body": true, "is-collapsible": eligible() }}
-        data-citable="true"
-        onPointerDown={handleExpandedPointerDown}
-        onClick={handleExpandedClick}
-      >
-        <Body text={props.text} collapsibleHeadings />
-      </div>
-    </Show>
+      <FoldChevron />
+      <span class="v2-beat-row-text">
+        <Show
+          when={words()}
+          fallback={
+            <Show when={!props.beat.sketch} fallback={<span class="v2-beat-row-lead">Sketch</span>}>
+              <span class="v2-beat-row-lead">Opening · </span>
+              {inline(openingSentence(props.beat.coach))}
+            </Show>
+          }
+        >
+          {(w) => learnerInline(w())}
+        </Show>
+      </span>
+      <BeatCheckPips beat={props.beat} />
+    </div>
+  );
+}
+
+/** The quiet header an open opening turn (no learner message) gets, so it still folds from the top. */
+function BeatOpeningHead(props: { guard: FoldGuard }) {
+  return (
+    <div
+      class="v2-beat-user v2-beat-opening is-fold-head"
+      role="button"
+      tabindex={0}
+      aria-expanded="true"
+      onPointerDown={props.guard.onPointerDown}
+      onClick={props.guard.onClick}
+      onKeyDown={props.guard.onKeyDown}
+    >
+      <FoldChevron />
+      <span>Opening</span>
+    </div>
+  );
+}
+
+/**
+ * A settled coach reply with click-to-collapse headings. On an open older turn, a plain click anywhere
+ * in the prose folds the turn back.
+ */
+function CoachBody(props: { text: string; fold?: FoldGuard | undefined }) {
+  return (
+    <div
+      class={{ "v2-verdict-body": true, "is-collapsible": Boolean(props.fold) }}
+      data-citable="true"
+      onPointerDown={(e) => props.fold?.onPointerDown(e)}
+      onClick={(e) => props.fold?.onClick(e)}
+    >
+      <Body text={props.text} collapsibleHeadings />
+    </div>
   );
 }
 
@@ -4120,9 +4174,21 @@ export function DrillView() {
                   annoSummary().matchedCount > 0 &&
                   (!beat.added || beat.added.length === 0) &&
                   isCoachMessageRedundant(beat.coach, beat.annotations ?? []);
+                // Older settled Exploration turns fold to one question row; work beats never do.
+                const foldEligible = () =>
+                  isExploreMode() &&
+                  idx() < beats().length - 1 &&
+                  !beat.pending &&
+                  !failed() &&
+                  !isEditing() &&
+                  !isFinalPass() &&
+                  !canEdit() &&
+                  annoSummary().matchedCount === 0;
+                const fold = createBeatFold(foldEligible);
 
                 return (
-                  <div class={{ "v2-beat": true, "is-passed": isFinalPass() }}>
+                  <div class={{ "v2-beat": true, "is-passed": isFinalPass(), "is-folded": fold.isFolded() }}>
+                    <Show when={!fold.isFolded()} fallback={<BeatFoldRow beat={beat} guard={fold.head} />}>
                     <Show
                       when={!isEditing()}
                       fallback={
@@ -4262,9 +4328,25 @@ export function DrillView() {
                                 "v2-beat-user": true,
                                 "is-work": isWorkBeat(),
                                 "can-edit": canEdit(),
+                                "is-fold-head": foldEligible(),
                               }}
                               data-citable="true"
+                              role={foldEligible() ? "button" : undefined}
+                              tabindex={foldEligible() ? 0 : undefined}
+                              aria-expanded={foldEligible() ? "true" : undefined}
+                              onPointerDown={(e) => {
+                                if (foldEligible()) fold.head.onPointerDown(e);
+                              }}
+                              onClick={(e) => {
+                                if (foldEligible()) fold.head.onClick(e);
+                              }}
+                              onKeyDown={(e) => {
+                                if (foldEligible()) fold.head.onKeyDown(e);
+                              }}
                             >
+                              <Show when={foldEligible()}>
+                                <FoldChevron />
+                              </Show>
                               <Show when={canEdit()}>
                                 <button
                                   type="button"
@@ -4318,6 +4400,9 @@ export function DrillView() {
                         })()}
                       </Show>
                     </Show>
+                    <Show when={foldEligible() && !(beat.user || beat.sketch || (beat.citations && beat.citations.length > 0))}>
+                      <BeatOpeningHead guard={fold.head} />
+                    </Show>
 
                     <Show when={!isEditing() && !hideRedundantCoach()}>
                       <div
@@ -4331,10 +4416,7 @@ export function DrillView() {
                       >
                         <Switch
                           fallback={
-                            <CollapsibleCoachBody
-                              text={beat.coach}
-                              autoFold={isExploreMode() && idx() < beats().length - 1}
-                            />
+                            <CoachBody text={beat.coach} fold={foldEligible() ? fold.body : undefined} />
                           }
                         >
                           <Match when={beat.pending}>
@@ -4419,6 +4501,7 @@ export function DrillView() {
                         </Show>
                       </div>
                     </Show>
+                    </Show>
                   </div>
                 );
               }}
@@ -4471,14 +4554,38 @@ export function DrillView() {
               <For each={postBeats()}>
                 {(beat, idx) => {
                   const failed = () => isFailedBeat(beat);
+                  const foldEligible = () => idx() < postBeats().length - 1 && !beat.pending && !failed();
+                  const fold = createBeatFold(foldEligible);
+                  const hasHead = () => Boolean(beat.user || (beat.citations && beat.citations.length > 0));
                   return (
-                    <div class="v2-beat">
-                      <div class="v2-beat-user" data-citable="true">
-                        <BeatCitations items={beat.citations} />
-                        <Show when={beat.user}>
-                          <LearnerSaid text={beat.user} />
-                        </Show>
-                      </div>
+                    <div class={{ "v2-beat": true, "is-folded": fold.isFolded() }}>
+                      <Show when={!fold.isFolded()} fallback={<BeatFoldRow beat={beat} guard={fold.head} />}>
+                      <Show when={hasHead() || !foldEligible()} fallback={<BeatOpeningHead guard={fold.head} />}>
+                        <div
+                          class={{ "v2-beat-user": true, "is-fold-head": foldEligible() }}
+                          data-citable="true"
+                          role={foldEligible() ? "button" : undefined}
+                          tabindex={foldEligible() ? 0 : undefined}
+                          aria-expanded={foldEligible() ? "true" : undefined}
+                          onPointerDown={(e) => {
+                            if (foldEligible()) fold.head.onPointerDown(e);
+                          }}
+                          onClick={(e) => {
+                            if (foldEligible()) fold.head.onClick(e);
+                          }}
+                          onKeyDown={(e) => {
+                            if (foldEligible()) fold.head.onKeyDown(e);
+                          }}
+                        >
+                          <Show when={foldEligible()}>
+                            <FoldChevron />
+                          </Show>
+                          <BeatCitations items={beat.citations} />
+                          <Show when={beat.user}>
+                            <LearnerSaid text={beat.user} />
+                          </Show>
+                        </div>
+                      </Show>
                       <div
                         class={{
                           "v2-beat-coach": true,
@@ -4488,10 +4595,7 @@ export function DrillView() {
                       >
                         <Switch
                           fallback={
-                            <CollapsibleCoachBody
-                              text={beat.coach}
-                              autoFold={idx() < postBeats().length - 1}
-                            />
+                            <CoachBody text={beat.coach} fold={foldEligible() ? fold.body : undefined} />
                           }
                         >
                           <Match when={beat.pending}>
@@ -4554,6 +4658,7 @@ export function DrillView() {
                           />
                         </Show>
                       </div>
+                      </Show>
                     </div>
                   );
                 }}

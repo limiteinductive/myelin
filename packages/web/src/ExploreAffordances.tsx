@@ -203,15 +203,135 @@ function CheckPip(props: { index: number; correct: boolean | undefined; active?:
   );
 }
 
+export interface LearnerSegment {
+  kind: "quote" | "text";
+  text: string;
+}
+
+const QUOTE_LINE_RE = /^>(?: (.*)|\s*)$/;
+
+/**
+ * Splits a learner message into runs of `> ` quoted lines (cited tutor text, see `formatCitedMessage`)
+ * and the learner's own words, in order. Blank edges of each run are trimmed and empty runs dropped.
+ */
+export function splitLearnerQuotes(text: string): LearnerSegment[] {
+  const runs: LearnerSegment[] = [];
+  for (const raw of text.split("\n")) {
+    const m = QUOTE_LINE_RE.exec(raw);
+    const kind = m ? "quote" : "text";
+    const line = m ? (m[1] ?? "") : raw;
+    const last = runs[runs.length - 1];
+    if (last && last.kind === kind) last.text += `\n${line}`;
+    else runs.push({ kind, text: line });
+  }
+  return runs
+    .map((r) => ({
+      kind: r.kind,
+      text: r.text.replace(/^\s*\n/, "").trimEnd(),
+    }))
+    .filter((r) => r.text.trim().length > 0);
+}
+
+/**
+ * One line of the learner's own words for a folded beat row: quoted lines are dropped when the
+ * learner wrote anything after them, and whitespace is collapsed. Empty when there are no words.
+ */
+export function learnerOwnWords(text: string): string {
+  const segs = splitLearnerQuotes(text);
+  const own = segs.filter((s) => s.kind === "text");
+  const picked = own.length > 0 ? own : segs;
+  return picked
+    .map((s) => s.text)
+    .join(" ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function balanced(s: string): boolean {
+  const count = (re: RegExp) => (s.match(re) ?? []).length;
+  return count(/(?<!\\)\$/g) % 2 === 0 && count(/\*\*/g) % 2 === 0 && count(/`/g) % 2 === 0;
+}
+
+/**
+ * The opening sentence of a tutor reply, for an opening turn's folded row. Cuts at the first sentence
+ * end only where no `$`, `**` or backtick span is left open, so the row never shows raw markers.
+ */
+export function openingSentence(coach: string): string {
+  const paras = coach
+    .split(/\n\s*\n/)
+    .map((p) => p.trim())
+    .filter((p) => p && !p.startsWith("```") && !p.startsWith("$$") && !p.startsWith("|"));
+  // Prefer prose over a bare section heading; fall back to the heading text.
+  const prose = paras.map((p) => p.replace(/^#{1,6}\s+.*(?:\n|$)/gm, "").trim()).find(Boolean);
+  const para = prose ?? (paras[0] ?? "").replace(/^#{1,6}\s+/, "");
+  const flat = para
+    .replace(/^(?:[-*+]|\d+[.)])\s+/, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  const ends = /[.?!](?=\s)/g;
+  for (let m = ends.exec(flat); m; m = ends.exec(flat)) {
+    const head = flat.slice(0, m.index + 1);
+    if (head.length >= 12 && balanced(head)) return head;
+  }
+  return flat;
+}
+
+/** Compact ringed pips summarising a beat's checks (a check when right, a cross when missed). */
+export function BeatCheckPips(props: { beat: Beat }) {
+  const deck = () => normalizeBeatChecks(props.beat.checks, props.beat.check);
+  return (
+    <Show when={deck().length > 0}>
+      <span class="v2-exp-pips" aria-hidden="true">
+        <For each={deck()}>
+          {(chk, i) => (
+            <CheckPip
+              index={i()}
+              correct={
+                beatCheckResultFor(props.beat.checkResults, props.beat.checkResult, chk.id ?? `c${i() + 1}`, i())
+                  ?.correct
+              }
+              compact
+            />
+          )}
+        </For>
+      </span>
+    </Show>
+  );
+}
+
+function LearnerQuoted(props: { segments: LearnerSegment[]; onDblClick?: (() => void) | undefined }) {
+  return (
+    <div class="v2-beat-said-stack" onDblClick={props.onDblClick}>
+      <For each={props.segments}>
+        {(seg) =>
+          seg.kind === "quote" ? (
+            <div class="v2-beat-said-quote">{inline(seg.text)}</div>
+          ) : (
+            <div class="v2-beat-said">{learnerInline(seg.text)}</div>
+          )
+        }
+      </For>
+    </div>
+  );
+}
+
 export function LearnerSaid(props: { text: string; onDblClick?: (() => void) | undefined }) {
   const ask = createMemo(() => parseAskWhy(props.text));
+  const segments = createMemo(() => splitLearnerQuotes(props.text));
   return (
     <Show
       when={ask()}
       fallback={
-        <div class="v2-beat-said" onDblClick={props.onDblClick}>
-          {learnerInline(props.text)}
-        </div>
+        <Show
+          when={segments().some((s) => s.kind === "quote")}
+          fallback={
+            <div class="v2-beat-said" onDblClick={props.onDblClick}>
+              {learnerInline(props.text)}
+            </div>
+          }
+        >
+          <LearnerQuoted segments={segments()} onDblClick={props.onDblClick} />
+        </Show>
       }
     >
       {(parsed) => (
