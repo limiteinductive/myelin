@@ -2,7 +2,7 @@
 // Always ONE single active pad at the bottom. Reads and writes directly into the account-scoped
 // PracticeStore (zero duplicated session signals, zero module-level globals, zero flush races).
 import { uuidv7, type Depth } from "@myelin/core";
-import { createEffect, createMemo, createSignal, For, Match, onSettled, Show, snapshot, Switch, useContext } from "solid-js";
+import { createEffect, createMemo, createSignal, For, Match, onCleanup, onSettled, Show, snapshot, Switch, useContext } from "solid-js";
 import {
   buildAnnotatedLines,
   buildEditHighlightSegments,
@@ -11,7 +11,7 @@ import {
   locateAnnotation,
   type InlineAnnotation,
 } from "./annotate.js";
-import { assembleFilledStarter, countStarterBlanks, parseStarterBlanks } from "./blanks.js";
+import { assembleFilledStarter, countStarterBlanks, extractHoleEntries, isMathFillExpression, parseStarterBlanks } from "./blanks.js";
 import { citationLabel, extractSelectionText, formatCitedMessage, type Citation } from "./cite.js";
 import {
   askDrillFollowUp,
@@ -34,6 +34,7 @@ import {
   type ExploreCheck,
   type ExploreCheckChoice,
   type ExploreCheckResult,
+  type FlawResult,
   type Frontier,
   type McqOutcome,
 } from "./drillApi.js";
@@ -57,6 +58,7 @@ import { COMPACT_VIEWPORT_QUERY, PracticeContext, sessionHasWork, type Beat, typ
 import { handlePadIndentKey } from "./padKeys.js";
 import { formatStructuredPrompt } from "./promptFormat.js";
 import { SendError } from "./sync.js";
+import { tryMathHtml } from "./math.js";
 import { Body, inline, learnerInline, mathOnly } from "./text.js";
 
 function PromptDisplay(props: {
@@ -99,6 +101,18 @@ type CitePillState = { text: string; top: number; left: number };
 type CiteEditorState =
   | { mode: "new"; text: string; top: number; left: number }
   | { mode: "edit"; id: string; text: string; top: number; left: number };
+
+/** Estimates visible characters of an MCQ option (ignoring LaTeX syntax overhead) to decide 2x2/3-up chip layout. */
+function visibleChoiceLen(text: string): number {
+  const s = text.trim();
+  if (!s) return 0;
+  return s
+    .replace(/\\(?:left|right|mathrm|mathbf|mathbb|text|operatorname|displaystyle)\b/g, "")
+    .replace(/\\[a-zA-Z]+/g, "xx")
+    .replace(/[${}\^_]/g, "")
+    .replace(/\s+/g, " ")
+    .trim().length;
+}
 
 const RELEARN_STOPS_MS = [
   15 * 60_000,
@@ -620,6 +634,13 @@ export function DrillView() {
   const [editingBeatIdx, setEditingBeatIdx] = createSignal<number | null>(null);
   const [editDraft, setEditDraft] = createSignal("");
   const [blankValues, setBlankValues] = createSignal<string[]>([]);
+  const [activeBlankIdx, setActiveBlankIdx] = createSignal<number | null>(null);
+  const [lastValidMathPreviewHtml, setLastValidMathPreviewHtml] = createSignal<string | null>(null);
+  const [shortAnswerExpanded, setShortAnswerExpanded] = createSignal(false);
+  const [flawSelectedStepId, setFlawSelectedStepId] = createSignal<string | null>(null);
+  const [flawDraft, setFlawDraft] = createSignal("");
+  const [arcSetupCollapsed, setArcSetupCollapsed] = createSignal(false);
+  const [arcPeekBeatUnitId, setArcPeekBeatUnitId] = createSignal<string | null>(null);
   const [tidying, setTidying] = createSignal(false);
   const [error, setError] = createSignal<string | null>(null);
   const [mcqSubmitting, setMcqSubmitting] = createSignal<string | null>(null);
@@ -761,11 +782,17 @@ export function DrillView() {
   let warmupTabEls: (HTMLButtonElement | undefined)[] = [];
   let pendingWarmupFocusIdx: number | null = null;
   let blankEls: (HTMLSpanElement | undefined)[] = [];
+  let flawInputEl: HTMLInputElement | undefined;
   let citeTextarea!: HTMLTextAreaElement;
   let padEl!: HTMLDivElement;
   const autoGrow = () => {
     if (!textarea) return;
-    const minH = beats().length > 0 ? 36 : isExploreMode() ? 72 : 120;
+    const minH =
+      beats().length > 0 || isCompactShortAnswer() || activeFlawPickerOpen()
+        ? 36
+        : isExploreMode()
+          ? 72
+          : 120;
     textarea.style.height = "auto";
     textarea.style.height = `${Math.min(360, Math.max(minH, textarea.scrollHeight))}px`;
   };
@@ -824,7 +851,13 @@ export function DrillView() {
     setEditingBeatIdx(null);
     setEditDraft("");
     setBlankValues([]);
-    blankEls = [];
+    setActiveBlankIdx(null);
+    setLastValidMathPreviewHtml(null);
+    setShortAnswerExpanded(false);
+    setFlawSelectedStepId(null);
+    setFlawDraft("");
+    setArcSetupCollapsed(false);
+    setArcPeekBeatUnitId(null);
     setCitePill(null);
     setCiteEditor(null);
     setCiteComment("");
@@ -949,7 +982,10 @@ export function DrillView() {
       if (!existing.passedVerdict?.ok && existing.rep.modality !== "mcq") {
         requestAnimationFrame(() => {
           autoGrow();
-          if (!isTouchDevice()) textarea?.focus();
+          if (!isTouchDevice()) {
+            const target = activeBlanks() ? blankEls[0] : textarea;
+            target?.focus();
+          }
         });
       }
       return;
@@ -965,6 +1001,16 @@ export function DrillView() {
         .slice(0, 4)
         .map((u) => u.unit_id);
       const isCompactViewport = typeof matchMedia === "function" && matchMedia(COMPACT_VIEWPORT_QUERY).matches;
+      const isRetrySlot = practice.isRetryUnit(unitId);
+      const plannedArc = !isRetrySlot && !practice.isManualPractice(unitId) ? practice.plannedArcForUnit(unitId) : null;
+      const arcFormatsMap = plannedArc
+        ? Object.fromEntries(
+            plannedArc.unit_ids
+              .map((uid) => [uid, practice.plannedFormatForUnit(uid)] as const)
+              .filter((e): e is [string, NonNullable<(typeof e)[1]>] => Boolean(e[1])),
+          )
+        : null;
+      const sittingArcIds = practice.allSittingArcUnitIds();
       const res = await fetchNextDrill(
         {
           unitId,
@@ -972,8 +1018,14 @@ export function DrillView() {
           sittingSize: practice.state.sittingIds.length,
           compact: isCompactViewport,
           manual: practice.isManualPractice(unitId),
-          retry: practice.isRetryUnit(unitId),
+          retry: isRetrySlot,
           plannedRole: practice.plannedRoleForUnit(unitId),
+          plannedFormat: isRetrySlot ? null : practice.plannedFormatForUnit(unitId),
+          arcId: plannedArc?.arc_id ?? null,
+          arcTitle: plannedArc?.title ?? null,
+          arcUnitIds: plannedArc?.unit_ids ?? null,
+          arcFormats: arcFormatsMap && Object.keys(arcFormatsMap).length > 0 ? arcFormatsMap : null,
+          excludeSynthesisIds: sittingArcIds.length > 0 ? sittingArcIds : null,
           allowSynthesis: practice.allowSynthesisForUnit(unitId),
           nextIds: upcomingIds,
         },
@@ -1010,7 +1062,10 @@ export function DrillView() {
         pendingWarmupFocusIdx = null;
         requestAnimationFrame(() => {
           autoGrow();
-          if (!isTouchDevice()) textarea?.focus();
+          if (!isTouchDevice()) {
+            const target = activeBlanks() ? blankEls[0] : textarea;
+            target?.focus();
+          }
         });
       } else if (pendingWarmupFocusIdx !== null) {
         const focusIdx = pendingWarmupFocusIdx;
@@ -1294,6 +1349,18 @@ export function DrillView() {
         else transitionToNext();
       } else if (mcqOpen()) {
         handleMcqKey(e);
+      } else if (activeFlawPickerOpen() && !busy() && !e.metaKey && !e.ctrlKey && !e.altKey) {
+        const t = e.target as HTMLElement | null;
+        const inEditable = Boolean(t && (t.tagName === "TEXTAREA" || t.tagName === "INPUT" || t.isContentEditable));
+        if (!inEditable && /^[1-5]$/.test(e.key)) {
+          const steps = flawArtifact()?.steps ?? [];
+          const picked = steps[Number(e.key) - 1];
+          if (picked) {
+            e.preventDefault();
+            setFlawSelectedStepId(picked.id);
+            requestAnimationFrame(() => flawInputEl?.focus());
+          }
+        }
       }
     };
     const onWakeResume = () => {
@@ -1359,19 +1426,103 @@ export function DrillView() {
 
   const activeBlanks = createMemo(() => {
     if (isNonUnit() || passedVerdict()?.ok || editingBeatIdx() !== null || hasSubmittedBlanks()) return null;
-    const starter = rep()?.starter;
+    const r = rep();
+    if (!r) return null;
+    const fillArt = r.artifact?.kind === "fill_steps" ? r.artifact : null;
+    const starter = fillArt ? fillArt.lines.join("\n") : r.starter;
     if (!starter || countStarterBlanks(starter) === 0) return null;
+    const isMathDerivation = Boolean(fillArt && fillArt.style === "derivation");
+    const isProse = isMathDerivation || (!fillArt && isRenderedStarter(starter));
     return {
       starter,
       parsed: parseStarterBlanks(starter),
-      isProse: isRenderedStarter(starter),
+      isProse,
+      isMathDerivation,
+      holeIds: fillArt?.holeIds ?? Array.from({ length: countStarterBlanks(starter) }, (_, i) => `h${i + 1}`),
     };
   });
 
+  // Persisted confirmed flaw step ID (survives unit switching and page reload).
+  const flawConfirmedStepId = createMemo(() => unitSession()?.flawConfirmedStepId ?? null);
+
+  // Restore persisted blank drafts into both reactive state and mounted contenteditable DOM spans.
+  createEffect(
+    () => ({
+      ownerKey: sessionKey(),
+      attemptKey: unitSession()?.attemptId || rep()?.attempt_id || "",
+      hasBlanks: Boolean(activeBlanks()),
+      saved: unitSession()?.blankDrafts,
+    }),
+    ({ attemptKey, hasBlanks, saved }) => {
+      if (!attemptKey || !hasBlanks || !saved || saved.length === 0) return;
+      if (blankValues().every((v) => !v)) {
+        setBlankValues(saved.slice());
+      }
+      const syncDom = () => {
+        for (let i = 0; i < saved.length; i++) {
+          const el = blankEls[i];
+          const val = saved[i] ?? "";
+          if (el && el.textContent !== val) el.textContent = val;
+        }
+      };
+      syncDom();
+      requestAnimationFrame(syncDom);
+    },
+  );
+
+  // Live KaTeX preview for active math derivation blank (holds last valid render; never flashes #cc0000 errors).
+  const activeBlankMathRaw = createMemo(() => {
+    const b = activeBlanks();
+    const idx = activeBlankIdx();
+    if (!b?.isMathDerivation || idx === null) return "";
+    return (blankValues()[idx] ?? "").trim();
+  });
+  createEffect(
+    () => activeBlankMathRaw(),
+    (raw) => {
+      if (!raw || !isMathFillExpression(raw)) {
+        setLastValidMathPreviewHtml(null);
+        return;
+      }
+      const html = tryMathHtml(raw);
+      if (html !== null) setLastValidMathPreviewHtml(html);
+    },
+  );
+
+  const flawArtifact = createMemo(() => {
+    if (isNonUnit()) return null;
+    const art = rep()?.artifact;
+    return art?.kind === "flawed_steps" ? art : null;
+  });
+
+  const activeFlawPickerOpen = createMemo(() => {
+    const art = flawArtifact();
+    if (!art || passedVerdict()?.ok || editingBeatIdx() !== null) return false;
+    // Once a step is confirmed right and we entered follow-up (`flawConfirmedStepId`), lock the step list
+    // and let the learner refine their explanation in the standard follow-up pad.
+    if (flawConfirmedStepId()) return false;
+    const hasGradedBeat = beats().some((b) => !isFailedBeat(b) && b.kind !== "clarify");
+    return !hasGradedBeat;
+  });
+
+  const isCompactShortAnswer = createMemo(() => {
+    if (isNonUnit() || isMcq() || passedVerdict()?.ok || editingBeatIdx() !== null) return false;
+    if (shortAnswerExpanded() || beats().length > 0) return false;
+    const r = rep();
+    if (!r || r.starter || r.artifact) return false;
+    return r.deliverable === "short_answer";
+  });
+
   const setBlankValue = (index: number, value: string) => {
+    const ownerKey = sessionKey();
     setBlankValues((prev) => {
       const next = prev.slice();
       next[index] = value;
+      if (!isNonUnit() && ownerKey) {
+        practice.updateUnitSession(ownerKey, (d) => {
+          d.blankDrafts = next.slice();
+        });
+      }
       return next;
     });
   };
@@ -1388,12 +1539,25 @@ export function DrillView() {
     if (!b || !canSubmitBlanks()) return;
     if (filledBlankCount() > 0) {
       const note = draft().trim();
-      const text = assembleFilledStarter(b.starter, blankValues(), note);
-      await submitBeat(text, { submittedStarter: true });
+      const text = assembleFilledStarter(b.starter, blankValues(), note, { wrapMathFills: b.isMathDerivation });
+      const holeEntries = extractHoleEntries(b.holeIds, blankValues());
+      await submitBeat(text, { submittedStarter: true, holeEntries, holeNote: note || undefined });
       return;
     }
     // No blanks filled yet: send the learner's derivation/notes while keeping the blanks card open.
     await submitBeat();
+  };
+
+  const submitSpotFlaw = async () => {
+    const art = flawArtifact();
+    const sel = flawSelectedStepId();
+    if (!art || !sel || busy()) return;
+    const stepIdx = art.steps.findIndex((s) => s.id === sel);
+    const reason = flawDraft().trim();
+    const displayText = reason
+      ? `Step ${stepIdx + 1}: ${reason}`
+      : `Step ${stepIdx + 1}`;
+    await submitBeat(displayText, { selectedStepId: sel });
   };
 
   const triggerComplete = (
@@ -1533,6 +1697,8 @@ export function DrillView() {
         nextStage.starter && !shouldPinStarterAbovePad(nextStage.starter)
           ? nextStage.starter
           : "";
+      d.blankDrafts = undefined;
+      d.flawConfirmedStepId = null;
       d.rep = {
         ...prevRep,
         attempt_id: nextStage.attempt_id,
@@ -1541,6 +1707,9 @@ export function DrillView() {
         prompt: nextStage.prompt,
         prompt_setup: nextStage.prompt_setup ?? null,
         prompt_requests: nextStage.prompt_requests ?? null,
+        deliverable: nextStage.deliverable,
+        artifact: nextStage.artifact,
+        arc: nextStage.arc,
         modality: nextStage.modality,
         starter: nextStage.starter ?? null,
         mcq: undefined,
@@ -2054,6 +2223,9 @@ export function DrillView() {
     showPivot?: boolean;
     clarify?: boolean;
     submittedStarter?: boolean;
+    holeEntries?: Record<string, string>;
+    holeNote?: string;
+    selectedStepId?: string;
     signal: AbortSignal;
     onDelta?: (partialText: string) => void;
     onStatus?: (label: string | null) => void;
@@ -2187,6 +2359,9 @@ export function DrillView() {
         prompt: r.prompt,
         text: opts.payloadText,
         ...(opts.submittedStarter ? { submitted_starter: true } : {}),
+        ...(opts.holeEntries ? { hole_entries: opts.holeEntries } : {}),
+        ...(opts.holeNote ? { hole_note: opts.holeNote } : {}),
+        ...(opts.selectedStepId ? { selected_step_id: opts.selectedStepId } : {}),
         ...(r.modality ? { modality: r.modality } : {}),
         ...(r.bundled_unit_ids && r.bundled_unit_ids.length > 0 ? { bundled_unit_ids: r.bundled_unit_ids } : {}),
         sketch_data_url: opts.sketch,
@@ -2202,7 +2377,16 @@ export function DrillView() {
 
   const submitBeat = async (
     overrideText?: string,
-    opts?: { showPivot?: boolean; clarify?: boolean; submittedStarter?: boolean; fromDeck?: boolean; preserveComposer?: boolean },
+    opts?: {
+      showPivot?: boolean;
+      clarify?: boolean;
+      submittedStarter?: boolean;
+      holeEntries?: Record<string, string>;
+      holeNote?: string;
+      selectedStepId?: string;
+      fromDeck?: boolean;
+      preserveComposer?: boolean;
+    },
   ) => {
     const showPivot = Boolean(opts?.showPivot);
     const clarify = Boolean(opts?.clarify);
@@ -2251,6 +2435,9 @@ export function DrillView() {
       user: text,
       ...(beatKind ? { kind: beatKind } : {}),
       showPivot,
+      ...(opts?.holeEntries ? { holeEntries: opts.holeEntries } : {}),
+      ...(opts?.holeNote ? { holeNote: opts.holeNote } : {}),
+      ...(opts?.selectedStepId ? { selectedStepId: opts.selectedStepId } : {}),
       ...(pendingCitations.length > 0 ? { citations: pendingCitations } : {}),
       coach: "",
       pending: true,
@@ -2317,6 +2504,9 @@ export function DrillView() {
         showPivot,
         clarify,
         submittedStarter,
+        holeEntries: opts?.holeEntries,
+        holeNote: opts?.holeNote,
+        selectedStepId: opts?.selectedStepId,
         signal: ctrl.signal,
         onDelta,
         onStatus,
@@ -2348,7 +2538,17 @@ export function DrillView() {
           d.revision = out.res.revision;
         });
       }
+      if (out.kind === "drill" && out.res.flaw_result?.correct_line && !out.res.ok) {
+        const confirmedId = out.res.flaw_result.selected_step_id;
+        practice.updateUnitSession(ownerKey, (d) => {
+          d.flawConfirmedStepId = confirmedId;
+        });
+      }
       if (out.kind === "drill" && out.res.ok) {
+        practice.updateUnitSession(ownerKey, (d) => {
+          d.blankDrafts = undefined;
+          d.flawConfirmedStepId = null;
+        });
         const curBeats = snapshot(practice.state.sessions[ownerKey]?.beats ?? []);
         const idx = curBeats.findIndex((b) => b.pending && b.pendingId === pendingId);
         triggerComplete(ownerKey, out.res, text, pendingCitations, null, idx >= 0 ? idx : undefined, beatKind);
@@ -2563,6 +2763,9 @@ export function DrillView() {
         showPivot: retryShowPivot,
         clarify: target.kind === "clarify",
         submittedStarter: target.kind === "starter",
+        holeEntries: target.holeEntries,
+        holeNote: target.holeNote,
+        selectedStepId: target.selectedStepId,
         signal: ctrl.signal,
         onDelta,
         onStatus,
@@ -2585,7 +2788,17 @@ export function DrillView() {
           d.revision = out.res.revision;
         });
       }
+      if (out.kind === "drill" && out.res.flaw_result?.correct_line && !out.res.ok) {
+        const confirmedId = out.res.flaw_result.selected_step_id;
+        practice.updateUnitSession(ownerKey, (d) => {
+          d.flawConfirmedStepId = confirmedId;
+        });
+      }
       if (out.kind === "drill" && out.res.ok) {
+        practice.updateUnitSession(ownerKey, (d) => {
+          d.blankDrafts = undefined;
+          d.flawConfirmedStepId = null;
+        });
         triggerComplete(ownerKey, out.res, target.user, pendingCitations, target.sketch ?? null, beatIdx, target.kind);
         return;
       }
@@ -3971,13 +4184,200 @@ export function DrillView() {
                     !activeBlanks() &&
                     !hasStarterBeat() &&
                     (pinnedAbove() || beats().length > 0);
+                  const activeArc = () => (!practice.isRetryUnit(sessionKey()) ? (r().arc ?? null) : null);
+                  const arcSlotMeta = () => practice.plannedArcForUnit(sessionKey());
+                  const arcUnitIds = () => arcSlotMeta()?.unit_ids ?? [];
+                  const peekedUnitId = () => arcPeekBeatUnitId();
+                  const peekedSession = () => (peekedUnitId() ? practice.state.sessions[peekedUnitId()!] : undefined);
+                  const flawArt = () => {
+                    const art = r().artifact;
+                    return art && art.kind === "flawed_steps" ? art : null;
+                  };
+                  const settledFlaw = () => passedVerdict()?.flaw_result ?? null;
                   return (
                     <>
+                      <Show when={activeArc()}>
+                        {(arc) => (
+                          <div class="v2-arc-header">
+                            <div class="v2-arc-head-bar">
+                              <button
+                                type="button"
+                                class="v2-arc-toggle"
+                                aria-expanded={!arcSetupCollapsed() ? "true" : "false"}
+                                onClick={() => setArcSetupCollapsed((v) => !v)}
+                              >
+                                <FoldChevron />
+                                <span class="v2-arc-title">{arc().title}</span>
+                              </button>
+                              <div class="v2-exp-deck-tabs v2-arc-pips">
+                                <For each={Array.from({ length: arc().beatCount }, (_, i) => i)}>
+                                  {(idx) => {
+                                    const isCur = () => idx === arc().beatIndex;
+                                    const beatUid = () => arcUnitIds()[idx];
+                                    const beatOutcome = () => (beatUid() ? practice.state.sittingOutcomes[beatUid()!] : undefined);
+                                    const canPeek = () =>
+                                      Boolean(
+                                        beatUid() &&
+                                          !isCur() &&
+                                          idx < arc().beatIndex &&
+                                          practice.state.sessions[beatUid()!]?.passedVerdict?.ok,
+                                      );
+                                    const isPeeking = () => Boolean(beatUid() && peekedUnitId() === beatUid());
+                                    return (
+                                      <button
+                                        type="button"
+                                        class="v2-exp-deck-tab"
+                                        disabled={!canPeek() && !isCur()}
+                                        aria-label={`Beat ${idx + 1} of ${arc().beatCount}${canPeek() ? ", peek previous answer" : ""}`}
+                                        aria-pressed={isPeeking() ? "true" : undefined}
+                                        onClick={() => {
+                                          const uid = beatUid();
+                                          if (!uid || !canPeek()) return;
+                                          setArcPeekBeatUnitId((cur) => (cur === uid ? null : uid));
+                                        }}
+                                      >
+                                        <span
+                                          class={{
+                                            "v2-exp-pip": true,
+                                            "is-active": isCur() || isPeeking(),
+                                            "is-correct": beatOutcome() === "pass",
+                                            "is-wrong": beatOutcome() === "missed" || beatOutcome() === "retry",
+                                          }}
+                                        >
+                                          {idx + 1}
+                                        </span>
+                                      </button>
+                                    );
+                                  }}
+                                </For>
+                              </div>
+                            </div>
+                            <Show when={!arcSetupCollapsed()}>
+                              <div class="v2-arc-setup" data-citable="true">
+                                <Body text={arc().sharedSetup} />
+                              </div>
+                            </Show>
+                            <Show when={peekedSession()?.rep}>
+                              {(ps) => {
+                                const gradedBeat = () =>
+                                  peekedSession()?.beats.filter((b) => !isFailedBeat(b) && b.kind !== "clarify").at(-1);
+                                return (
+                                  <div class="v2-arc-peek" data-citable="true">
+                                    <div class="v2-arc-peek-q">{inline(ps().prompt)}</div>
+                                    <Show when={gradedBeat()?.user}>
+                                      <div class="v2-arc-peek-a">{learnerInline(gradedBeat()!.user)}</div>
+                                    </Show>
+                                    <Show when={peekedSession()?.passedVerdict?.message}>
+                                      <div class="v2-arc-peek-v">
+                                        <Body text={peekedSession()!.passedVerdict!.message} />
+                                      </div>
+                                    </Show>
+                                  </div>
+                                );
+                              }}
+                            </Show>
+                          </div>
+                        )}
+                      </Show>
+
                       <PromptDisplay
                         prompt={r().prompt}
-                        setup={r().prompt_setup}
+                        setup={activeArc()?.twist ?? r().prompt_setup}
                         requests={r().prompt_requests}
                       />
+
+                      <Show when={flawArt()}>
+                        {(art) => (
+                          <div
+                            class={{
+                              "v2-flaw-ledger": true,
+                              "is-code": art().style === "code",
+                              "is-settled": !activeFlawPickerOpen(),
+                            }}
+                          >
+                            <div class="v2-flaw-list" role="list" aria-label="Steps to inspect">
+                              <For each={art().steps}>
+                                {(step, idx) => {
+                                  const isSelected = () => flawSelectedStepId() === step.id;
+                                  const isConfirmed = () =>
+                                    flawConfirmedStepId() === step.id ||
+                                    (settledFlaw()?.correct_step_id === step.id) ||
+                                    (settledFlaw()?.correct_line && settledFlaw()?.selected_step_id === step.id);
+                                  const isWrongPick = () =>
+                                    Boolean(
+                                      settledFlaw() &&
+                                        !settledFlaw()!.correct_line &&
+                                        settledFlaw()!.selected_step_id === step.id,
+                                    );
+                                  return (
+                                    <div class="v2-flaw-item" role="listitem">
+                                      <button
+                                        type="button"
+                                        class={{
+                                          "v2-flaw-step": true,
+                                          "is-selected": isSelected() && activeFlawPickerOpen(),
+                                          "is-confirmed": isConfirmed(),
+                                          "is-wrong": isWrongPick(),
+                                          "is-locked": !activeFlawPickerOpen() || busy(),
+                                        }}
+                                        disabled={!activeFlawPickerOpen() || busy()}
+                                        aria-pressed={isSelected() ? "true" : "false"}
+                                        onClick={() => {
+                                          if (!activeFlawPickerOpen() || busy()) return;
+                                          setFlawSelectedStepId(step.id);
+                                          requestAnimationFrame(() => flawInputEl?.focus());
+                                        }}
+                                      >
+                                        <span class="v2-flaw-num" aria-hidden="true">
+                                          {idx() + 1}
+                                        </span>
+                                        <span class="v2-flaw-text" data-citable="true">
+                                          {art().style === "code" ? <code>{step.text}</code> : inline(step.text)}
+                                        </span>
+                                      </button>
+                                      <Show when={isSelected() && activeFlawPickerOpen()}>
+                                        <form
+                                          class="v2-flaw-drawer"
+                                          onSubmit={(e) => {
+                                            e.preventDefault();
+                                            void submitSpotFlaw();
+                                          }}
+                                        >
+                                          <input
+                                            ref={(el) => {
+                                              flawInputEl = el;
+                                            }}
+                                            type="text"
+                                            class="v2-flaw-input"
+                                            placeholder="Why does this step fail, or what should it be?"
+                                            spellcheck="false"
+                                            autocorrect="off"
+                                            autocapitalize="off"
+                                            disabled={busy()}
+                                            value={flawDraft()}
+                                            onInput={(e) => {
+                                              recordActivity();
+                                              setFlawDraft(e.currentTarget.value);
+                                            }}
+                                          />
+                                          <button
+                                            type="submit"
+                                            class="v2-btn-primary v2-flaw-submit"
+                                            disabled={busy()}
+                                          >
+                                            {busy() ? "Checking…" : "Check"}
+                                          </button>
+                                        </form>
+                                      </Show>
+                                    </div>
+                                  );
+                                }}
+                              </For>
+                            </div>
+                          </div>
+                        )}
+                      </Show>
+
                       <Show when={showStarterRef()}>
                         <Show
                           when={rendered()}
@@ -4124,13 +4524,26 @@ export function DrillView() {
                   <Show when={embedPrompt && rep()}>
                     {(r) => (
                       <div class="v2-mcq-ledger-prompt" data-citable="true">
-                        {inline(r().prompt)}
+                        <PromptDisplay
+                          prompt={r().prompt}
+                          setup={r().mcq?.premise}
+                          requests={r().mcq?.question ? [r().mcq!.question!] : undefined}
+                          as="p"
+                        />
                       </div>
                     )}
                   </Show>
 
                   <div
-                    class={{ "v2-exp-choices": true, "v2-mcq-options": true, "is-settled": !mcqOpen() }}
+                    class={{
+                      "v2-exp-choices": true,
+                      "v2-mcq-options": true,
+                      "is-settled": !mcqOpen(),
+                      "is-chip-grid":
+                        mcqChoices().length >= 2 &&
+                        mcqChoices().length <= 4 &&
+                        mcqChoices().every((c) => visibleChoiceLen(c.text) <= 28),
+                    }}
                     role="group"
                     aria-label="Answer choices"
                   >
@@ -4378,8 +4791,8 @@ export function DrillView() {
                           <div class="v2-prompt-wrap">
                             <PromptDisplay
                               prompt={r().prompt}
-                              setup={r().prompt_setup}
-                              requests={r().prompt_requests}
+                              setup={r().mcq?.premise ?? r().prompt_setup}
+                              requests={r().mcq?.question ? [r().mcq!.question!] : r().prompt_requests}
                             />
                           </div>
                         )}
@@ -4960,7 +5373,8 @@ export function DrillView() {
           </div>
         </Show>
 
-        {/* The ONE active pad at the bottom (hidden once rep passes or while editing a derivation in place) */}
+        {/* The ONE active pad at the bottom (hidden once rep passes, during MCQ, or while editing in place;
+            during Spot-the-Flaw line picking, stays compact for clarifying questions & Show answer) */}
         <Show when={!passedVerdict()?.ok && editingBeatIdx() === null && !isMcq()}>
           <Show
             when={activeBlanks()}
@@ -4970,7 +5384,8 @@ export function DrillView() {
                 class={{
                   "v2-pad": true,
                   "v2-textured": true,
-                  "is-compact": beats().length > 0,
+                  "is-compact": beats().length > 0 || activeFlawPickerOpen(),
+                  "is-short-answer": isCompactShortAnswer(),
                   "is-explore": isExploreMode() || Boolean(activeFrontier()),
                   "is-checking": busy(),
                   "v2-gate-enter": gateJustOpened(),
@@ -4982,16 +5397,21 @@ export function DrillView() {
                   <textarea
                     ref={textarea}
                     class="v2-pad-input"
+                    rows={isCompactShortAnswer() || activeFlawPickerOpen() ? 1 : undefined}
                     placeholder={
-                      beats().length > 0
-                        ? "Continue, or ask…"
-                        : isExploreMode()
-                          ? "Drop a question, derivation, paper, file path, or topic to work through…"
-                          : activeFrontier()
-                            ? "Cite a line above, ask a question, or explain it back…"
-                            : rep()?.starter && shouldPinStarterAbovePad(rep()?.starter)
-                              ? "Write your answer for the points above…"
-                              : "Write your attempt or ask anything…"
+                      activeFlawPickerOpen()
+                        ? "Ask a clarifying question about the steps above…"
+                        : beats().length > 0
+                          ? "Continue, or ask…"
+                          : isCompactShortAnswer()
+                            ? "Short answer… (Enter to check, Shift+Enter for more lines)"
+                            : isExploreMode()
+                              ? "Drop a question, derivation, paper, file path, or topic to work through…"
+                              : activeFrontier()
+                                ? "Cite a line above, ask a question, or explain it back…"
+                                : rep()?.starter && shouldPinStarterAbovePad(rep()?.starter)
+                                  ? "Write your answer for the points above…"
+                                  : "Write your attempt or ask anything…"
                     }
                     spellcheck="false"
                     autocorrect="off"
@@ -5017,9 +5437,30 @@ export function DrillView() {
                         void tidyPadText("main");
                         return;
                       }
-                      if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
+                      if (activeFlawPickerOpen() && e.key === "Enter" && !e.shiftKey && !e.isComposing) {
+                        e.preventDefault();
+                        void submitBeat(undefined, { clarify: true });
+                        return;
+                      }
+                      if (isCompactShortAnswer() && e.key === "Enter" && e.shiftKey) {
+                        setShortAnswerExpanded(true);
+                        return;
+                      }
+                      if (
+                        isCompactShortAnswer() &&
+                        e.key === "Enter" &&
+                        !e.shiftKey &&
+                        !e.metaKey &&
+                        !e.ctrlKey &&
+                        !e.isComposing
+                      ) {
                         e.preventDefault();
                         void submitBeat();
+                        return;
+                      }
+                      if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
+                        e.preventDefault();
+                        void submitBeat(undefined, activeFlawPickerOpen() ? { clarify: true } : undefined);
                       }
                     }}
                   />
@@ -5038,7 +5479,7 @@ export function DrillView() {
                       >
                         Show answer
                       </button>
-                      <Show when={canSubmit()}>
+                      <Show when={canSubmit() && !activeFlawPickerOpen()}>
                         <button
                           type="button"
                           class="v2-btn-secondary"
@@ -5075,20 +5516,26 @@ export function DrillView() {
                       class={{ "v2-btn-primary": true, "is-busy": busy() }}
                       disabled={!busy() && !canSubmit()}
                       data-tip={busy() ? "Click or press Esc to cancel" : undefined}
-                      onClick={() => (busy() ? cancelPending() : void submitBeat())}
+                      onClick={() =>
+                        busy()
+                          ? cancelPending()
+                          : void submitBeat(undefined, activeFlawPickerOpen() ? { clarify: true } : undefined)
+                      }
                     >
                       <Show
                         when={busy()}
                         fallback={
                           <>
-                            {isExploreMode()
-                              ? beats().length > 0
-                                ? "Send"
-                                : "Explore"
-                              : activeFrontier() || beats().length > 0
-                                ? "Send"
-                                : "Check"}{" "}
-                            <span class="v2-kbd">⌘↵</span>
+                            {activeFlawPickerOpen()
+                              ? "Ask"
+                              : isExploreMode()
+                                ? beats().length > 0
+                                  ? "Send"
+                                  : "Explore"
+                                : activeFrontier() || beats().length > 0
+                                  ? "Send"
+                                  : "Check"}{" "}
+                            <span class="v2-kbd">{isCompactShortAnswer() || activeFlawPickerOpen() ? "↵" : "⌘↵"}</span>
                           </>
                         }
                       >
@@ -5140,8 +5587,11 @@ export function DrillView() {
                                   <span
                                     ref={(el) => {
                                       blankEls[seg.index] = el;
-                                      const saved = blankValues()[seg.index];
+                                      const saved = blankValues()[seg.index] ?? unitSession()?.blankDrafts?.[seg.index];
                                       if (saved && el.textContent !== saved) el.textContent = saved;
+                                      onCleanup(() => {
+                                        if (blankEls[seg.index] === el) blankEls[seg.index] = undefined;
+                                      });
                                     }}
                                     class={{
                                       "v2-blank": true,
@@ -5155,8 +5605,10 @@ export function DrillView() {
                                     autocorrect="off"
                                     autocapitalize="off"
                                     enterkeyhint={seg.index < (blanks()?.parsed.blankCount ?? 0) - 1 ? "next" : "send"}
+                                    onFocus={() => setActiveBlankIdx(seg.index)}
                                     onBlur={(e) => {
                                       if (!e.currentTarget.innerText.trim()) e.currentTarget.textContent = "";
+                                      setActiveBlankIdx((cur) => (cur === seg.index ? null : cur));
                                     }}
                                     onInput={(e) => {
                                       recordActivity();
@@ -5178,7 +5630,7 @@ export function DrillView() {
                                         void submitFillableBlanks();
                                         return;
                                       }
-                                      if (e.key === "Enter" && !e.shiftKey) {
+                                      if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
                                         e.preventDefault();
                                         if (seg.index < count - 1) {
                                           blankEls[seg.index + 1]?.focus();
@@ -5206,6 +5658,12 @@ export function DrillView() {
                       )}
                     </For>
                   </div>
+
+                  <Show when={lastValidMathPreviewHtml()}>
+                    {(html) => (
+                      <div class="v2-blank-math-preview" innerHTML={html()} />
+                    )}
+                  </Show>
 
                   <div class="v2-blank-work-wrap">
                     <ComposerCitationChips />

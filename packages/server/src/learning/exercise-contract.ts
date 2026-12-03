@@ -26,6 +26,38 @@ export interface ExerciseCriterion {
   accepts: string;
 }
 
+export interface FlawedStep {
+  id: string;
+  text: string;
+}
+
+export type ExerciseArtifact =
+  | {
+      kind: "flawed_steps";
+      style: "derivation" | "code" | "argument";
+      steps: FlawedStep[];
+    }
+  | {
+      kind: "fill_steps";
+      style: "derivation" | "code";
+      lines: string[];
+      holeIds: string[];
+    };
+
+export interface ExerciseFlaw {
+  stepId: string;
+  correction: string;
+}
+
+export interface ExerciseArcMeta {
+  arcId: string;
+  title: string;
+  beatIndex: number;
+  beatCount: number;
+  sharedSetup: string;
+  twist?: string | undefined;
+}
+
 export interface ExerciseV2 {
   version: 2;
   id: string;
@@ -36,10 +68,16 @@ export interface ExerciseV2 {
     setup: string;
     requests: ExercisePublicRequest[];
     starter: string | null;
+    artifact?: ExerciseArtifact | undefined;
+    arc?: ExerciseArcMeta | undefined;
   };
   required: ExerciseCriterion[];
   /** Concise step-by-step worked solution generated at prompt birth; private until the attempt closes. */
   referenceSteps?: string[] | undefined;
+  /** Private ground-truth flaw target for `spot_flaw`; NEVER sent to client before grading. */
+  flaw?: ExerciseFlaw | undefined;
+  /** Private canonical short fills for `fill_steps` validation/fast-path; NEVER sent to client before grading. */
+  canonicalFills?: string[] | undefined;
 }
 
 export type CriterionEvidenceRef =
@@ -120,6 +158,8 @@ export interface ServerTurnDecision {
   supportLevel: CriterionSupport;
   quality: "fluent" | "solid" | "hesitant" | null;
   effectiveHints: number;
+  /** True when at least one criterion was affirmatively met via verified `equivalent_proof` on this turn. */
+  hasEquivalentProof?: boolean;
 }
 
 const VALID_DELIVERABLES: ReadonlySet<string> = new Set<Deliverable>([
@@ -163,8 +203,14 @@ export function chooseDeliverable(args: {
       text,
     ) || /\\frac|\\sum|=/.test(text);
 
-  if ((args.modality === "faded_skeleton" || args.modality === "fix_bug") && looksCode) {
+  if ((args.modality === "faded_skeleton" || args.modality === "fill_steps" || args.modality === "fix_bug" || args.modality === "spot_flaw") && looksCode) {
     return "code";
+  }
+  if (args.modality === "fill_steps") {
+    return "short_answer";
+  }
+  if (args.modality === "spot_flaw") {
+    return "causal_explanation";
   }
   if (args.modality === "contrast") {
     return "causal_explanation";
@@ -190,7 +236,7 @@ export function chooseDeliverable(args: {
 
 /** Renders the concise, learner-facing prompt from an ExerciseV2's public section. */
 export function renderExercisePrompt(ex: ExerciseV2): string {
-  const setup = ex.public.setup.trim();
+  const setup = (ex.public.setup || ex.public.arc?.twist || "").trim();
   const reqs = ex.public.requests.map((r) => r.text.trim()).filter(Boolean);
   if (reqs.length === 0) return setup;
   if (!setup) {
@@ -248,8 +294,376 @@ export function demonstratedCompanionUnitIds(
   return credited;
 }
 
-const VALID_MODALITIES = new Set<string>(["direct", "fix_bug", "faded_skeleton", "contrast", "synthesis", "mcq"]);
+const VALID_MODALITIES = new Set<string>([
+  "direct",
+  "fix_bug",
+  "faded_skeleton",
+  "fill_steps",
+  "spot_flaw",
+  "contrast",
+  "synthesis",
+  "mcq",
+]);
 const VALID_DEPTHS = new Set<string>(["recall", "rebuild", "explain", "use"]);
+
+export interface VisibleTextMetrics {
+  words: number;
+  chars: number;
+  mathTokens: number;
+  hasDisplayMath: boolean;
+}
+
+const STRUCTURAL_TEX_CMD_RE =
+  /\\(?:left|right|bigl|bigr|Bigl|Bigr|big|Big|mathrm|mathbf|mathbb|mathcal|text|operatorname|displaystyle|limits|nolimits|quad|qquad|,|;|!)\b/g;
+
+/**
+ * Measures human-readable text length and math complexity fairly across prose + KaTeX:
+ * - Prose outside `$...$` and inside `\text{...}` counts at full word/char weight.
+ * - Structural LaTeX commands (`\left`, `\mathrm`, `{`, `}`, `^`, `_`) are ignored.
+ * - Content math macros (`\frac`, `\sum`, `\sigma`, etc.) count as 2 visible chars / 0.5 words and 1 mathToken.
+ */
+export function measureVisibleText(input: string): VisibleTextMetrics {
+  const s = (input ?? "").trim();
+  if (!s) return { words: 0, chars: 0, mathTokens: 0, hasDisplayMath: false };
+  const hasDisplayMath = /(?<!\\)\$\$[\s\S]*?(?<!\\)\$\$/.test(s);
+
+  let words = 0;
+  let chars = 0;
+  let mathTokens = 0;
+
+  const mathSpanRe = /(?<!\\)(\$\$?)([\s\S]*?)(?<!\\)\1/g;
+  let last = 0;
+  let match: RegExpExecArray | null;
+  const countProse = (prose: string) => {
+    const clean = prose.replace(/`([^`]*)`/g, "$1").replace(/\s+/g, " ").trim();
+    if (!clean) return;
+    chars += clean.length;
+    words += clean.split(/\s+/).filter(Boolean).length;
+  };
+
+  while ((match = mathSpanRe.exec(s)) !== null) {
+    if (match.index > last) countProse(s.slice(last, match.index));
+    const inner = match[2] ?? "";
+    // Count prose words inside \text{...}
+    const withoutText = inner.replace(/\\text\{([^}]*)\}/g, (_m, txt: string) => {
+      countProse(txt);
+      return " ";
+    });
+    const stripped = withoutText.replace(STRUCTURAL_TEX_CMD_RE, " ");
+    const cmds = stripped.match(/\\[a-zA-Z]+/g) ?? [];
+    mathTokens += cmds.length;
+    chars += cmds.length * 2;
+    words += cmds.length * 0.5;
+    const remainder = stripped
+      .replace(/\\[a-zA-Z]+/g, " ")
+      .replace(/[{}\^_\\]/g, " ")
+      .replace(/\s+/g, " ")
+      .trim();
+    if (remainder) {
+      const symParts = remainder.split(/\s+/).filter(Boolean);
+      const compactLen = remainder.replace(/\s+/g, "").length;
+      chars += compactLen;
+      mathTokens += Math.ceil(compactLen / 3);
+      words += Math.max(0.5, symParts.length * 0.5);
+    }
+    last = match.index + match[0].length;
+  }
+  if (last < s.length) countProse(s.slice(last));
+
+  return {
+    words: Math.ceil(words),
+    chars: Math.ceil(chars),
+    mathTokens,
+    hasDisplayMath,
+  };
+}
+
+/** Exact inline-math pattern matching packages/web/src/text.tsx so KaTeX never leaks raw `$`. */
+const INLINE_MATH_PAT_GLOBAL = /(?<!\\)\$(?=[^\s$])(?:\\\$|[^$\n])*?(?:\\\$|[^\s$\\])\$(?!\d)/g;
+
+/**
+ * Returns true if `text` contains malformed math delimiters, unbalanced `{}` inside math,
+ * inner whitespace next to `$` that breaks `INLINE_MATH_PAT`, or (when disallowed) `$$` display math.
+ */
+export function hasInlineMathRenderIssue(text: string, opts?: { allowDisplayMath?: boolean }): boolean {
+  if (!text) return false;
+  const allowDisplay = opts?.allowDisplayMath ?? false;
+  // Strip inline code spans (`$PATH`, `/^x$/`) before scanning for unescaped `$` math delimiters.
+  let working = text.replace(/`[^`\n]+`/g, " ");
+  if (allowDisplay) {
+    working = working.replace(/(?<!\\)\$\$[\s\S]*?(?<!\\)\$\$/g, (block) => {
+      const inner = block.slice(2, -2);
+      return hasValidMathSpanSyntax(inner) ? " " : " $BROKEN_BRACE$ ";
+    });
+  } else if (/(?<!\\)\$\$/.test(working)) {
+    return true;
+  }
+  if (working.includes("$BROKEN_BRACE$")) return true;
+
+  let badMath = false;
+  const stripped = working.replace(INLINE_MATH_PAT_GLOBAL, (m) => {
+    const inner = m.slice(1, -1);
+    if (!hasValidMathSpanSyntax(inner)) badMath = true;
+    return " ";
+  });
+  if (badMath) return true;
+  // Any remaining unescaped `$` (not followed by a digit currency amount like $5) means broken math!
+  const remaining = stripped.replace(/\\\$/g, "").replace(/\$\d[\d,.]*/g, "");
+  return remaining.includes("$");
+}
+
+function hasValidMathSpanSyntax(s: string): boolean {
+  if (!hasBalancedBraces(s)) return false;
+  const trimmed = s.trim();
+  if (!trimmed) return false;
+  // Reject split `\left` / `\right` delimiters (e.g. `\left( ... ___ ... \right)` split across a blank).
+  const leftCount = (trimmed.match(/\\left(?![a-zA-Z])/g) ?? []).length;
+  const rightCount = (trimmed.match(/\\right(?![a-zA-Z])/g) ?? []).length;
+  if (leftCount !== rightCount) return false;
+  // Reject split `\begin{...}` / `\end{...}` environments.
+  const beginCount = (trimmed.match(/\\begin\{[^}]+\}/g) ?? []).length;
+  const endCount = (trimmed.match(/\\end\{[^}]+\}/g) ?? []).length;
+  if (beginCount !== endCount) return false;
+  // Reject dangling trailing subscript/superscript or odd trailing backslash that KaTeX fails to parse.
+  if (/(?<!\\)[_^]\s*$/.test(trimmed)) return false;
+  const trailingSlashes = trimmed.match(/\\+$/)?.[0].length ?? 0;
+  if (trailingSlashes % 2 === 1) return false;
+  return true;
+}
+
+function hasBalancedBraces(s: string): boolean {
+  let depth = 0;
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i]!;
+    if (ch === "\\" && i + 1 < s.length) {
+      i++;
+      continue;
+    }
+    if (ch === "{") depth++;
+    else if (ch === "}") {
+      depth--;
+      if (depth < 0) return false;
+    }
+  }
+  return depth === 0;
+}
+
+const FILL_BLANK_RE = /(?<!\\)_{3,}/g;
+const SYMBOLIC_RELATION_RE = /(=|\\approx|\\propto|\\le|\\ge|\\mapsto|\\to|->|\+|-|\*|\/|\\cdot|\\sum|\\frac)/;
+const PROSE_MADLIB_LINE_RE = /^(?:\d+[.)]\s+|[-*]\s+)?[A-Z][a-z]{2,}\s+[a-z]{2,}\s+[a-z]{2,}/;
+const CODE_STARTER_LINE_RE =
+  /(\bdef\s+\w|\bclass\s+\w|\breturn\b|\bfor\s+\w+\s+in\b|\bif\s+.*:|\bimport\b|\btorch\.|\bnp\.|\bjax\.|\blambda\b|[a-z_][a-z0-9_]*\s*(?:\[[^\]]*\])?\s*=(?!=)|[a-z_][a-z0-9_]*\s*\([^)]*\))/i;
+
+/**
+ * Normalizes a `fill_steps` derivation line so `$lhs = ___$` becomes `$lhs =$ ___`,
+ * and trims accidental whitespace adjacent to `$` so `INLINE_MATH_PAT` always renders KaTeX cleanly.
+ */
+export function normalizeFillStepLine(line: string, style: "code" | "derivation"): string {
+  const trimmed = line.replace(/\r/g, "").trimEnd();
+  if (style === "code") return trimmed;
+  // 1. Split `$... ___ ...$` spans cleanly into `$before$ ___ $after$` (only when `___` sits inside a single `$...$` span).
+  // Walk `$` delimiters explicitly so we NEVER match across `___` between two already-closed `$...$` spans!
+  let out = "";
+  let i = 0;
+  while (i < trimmed.length) {
+    if (trimmed[i] === "$" && trimmed[i - 1] !== "\\") {
+      // Find matching closing unescaped `$` on the same line
+      let close = -1;
+      for (let j = i + 1; j < trimmed.length; j++) {
+        if (trimmed[j] === "$" && trimmed[j - 1] !== "\\") {
+          close = j;
+          break;
+        }
+      }
+      if (close > i) {
+        const inner = trimmed.slice(i + 1, close);
+        if (/(?<!\\)_{3,}/.test(inner)) {
+          const parts = inner.split(/(?<!\\)_{3,}/);
+          const rebuilt: string[] = [];
+          for (let p = 0; p < parts.length; p++) {
+            const seg = parts[p]!.trim();
+            if (seg) rebuilt.push(`$${seg}$`);
+            if (p < parts.length - 1) rebuilt.push("___");
+          }
+          out += rebuilt.join(" ");
+        } else {
+          const cleaned = inner.trim();
+          out += cleaned ? `$${cleaned}$` : "";
+        }
+        i = close + 1;
+        continue;
+      }
+    }
+    out += trimmed[i]!;
+    i++;
+  }
+  return out.replace(/\s{2,}/g, " ").trim();
+}
+
+export function validateFillStepsArtifact(
+  raw: unknown,
+  rawCanonicalFills?: unknown,
+): { ok: true; artifact: Extract<ExerciseArtifact, { kind: "fill_steps" }>; canonicalFills?: string[] } | { ok: false; reason: string } {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return { ok: false, reason: "fill_steps_missing_artifact" };
+  }
+  const o = raw as Record<string, unknown>;
+  const style = o.style === "code" || o.style === "derivation" ? o.style : null;
+  if (!style) return { ok: false, reason: "fill_steps_invalid_style" };
+  const rawLines = Array.isArray(o.lines)
+    ? o.lines.filter((l): l is string => typeof l === "string" && l.trim().length > 0)
+    : typeof o.starter === "string"
+      ? o.starter.split(/\r?\n/).filter((l) => l.trim().length > 0)
+      : [];
+  if (rawLines.length < 2 || rawLines.length > 6) {
+    return { ok: false, reason: `fill_steps_line_count:${rawLines.length}` };
+  }
+
+  const lines = rawLines.map((l) => normalizeFillStepLine(l, style));
+  let totalBlanks = 0;
+  for (const line of lines) {
+    const blanks = line.match(FILL_BLANK_RE)?.length ?? 0;
+    totalBlanks += blanks;
+    if (style === "code") {
+      if (/\$[^$]+\$/.test(line)) return { ok: false, reason: "fill_steps_code_contains_tex" };
+      if (!line.trimStart().startsWith("#") && PROSE_MADLIB_LINE_RE.test(line.trim())) {
+        return { ok: false, reason: "fill_steps_code_prose_line" };
+      }
+    } else {
+      if (PROSE_MADLIB_LINE_RE.test(line.trim()) && blanks > 0 && !/\$[^$]+\$/.test(line)) {
+        return { ok: false, reason: "fill_steps_derivation_prose_madlib" };
+      }
+      if (blanks > 0 && !SYMBOLIC_RELATION_RE.test(line)) {
+        return { ok: false, reason: "fill_steps_blank_line_not_symbolic" };
+      }
+      // Every non-blank segment around `___` MUST render cleanly in KaTeX without dangling `$` or braces!
+      const segments = line.split(FILL_BLANK_RE);
+      for (const seg of segments) {
+        if (hasInlineMathRenderIssue(seg, { allowDisplayMath: false })) {
+          return { ok: false, reason: "fill_steps_broken_katex_segment" };
+        }
+      }
+    }
+  }
+
+  if (style === "code") {
+    if (totalBlanks < 1 || totalBlanks > 2) {
+      return { ok: false, reason: `fill_steps_code_blank_count:${totalBlanks}` };
+    }
+    if (!CODE_STARTER_LINE_RE.test(lines.join("\n"))) {
+      return { ok: false, reason: "fill_steps_not_code" };
+    }
+  } else {
+    // Derivation fill-the-crux starts strictly with 1 crisp hole (complete RHS or clean symbolic fragment).
+    if (totalBlanks !== 1) {
+      return { ok: false, reason: `fill_steps_derivation_blank_count:${totalBlanks}` };
+    }
+  }
+
+  const holeIds = Array.from({ length: totalBlanks }, (_, i) => `h${i + 1}`);
+  let canonicalFills: string[] | undefined;
+  if (Array.isArray(rawCanonicalFills)) {
+    const cleaned = rawCanonicalFills
+      .filter((x): x is string => typeof x === "string" && x.trim().length > 0)
+      .map((x) => x.trim());
+    if (cleaned.length === totalBlanks) {
+      if (cleaned.some((f) => measureVisibleText(f).chars > 48)) {
+        return { ok: false, reason: "fill_steps_canonical_fill_too_long" };
+      }
+      canonicalFills = cleaned;
+    }
+  }
+
+  return {
+    ok: true,
+    artifact: { kind: "fill_steps", style, lines, holeIds },
+    ...(canonicalFills ? { canonicalFills } : {}),
+  };
+}
+
+const FLAW_GIVEAWAY_RE =
+  /\b(?:naively|erroneously|mistakenly|incorrectly|wrongly|buggy|flawed|forgetting\s+to|falsely|incorrect\s+step)\b/i;
+
+export function validateFlawedStepsArtifact(
+  rawArtifact: unknown,
+  rawFlaw: unknown,
+): { ok: true; artifact: Extract<ExerciseArtifact, { kind: "flawed_steps" }>; flaw: ExerciseFlaw } | { ok: false; reason: string } {
+  if (!rawArtifact || typeof rawArtifact !== "object" || Array.isArray(rawArtifact)) {
+    return { ok: false, reason: "spot_flaw_missing_artifact" };
+  }
+  const a = rawArtifact as Record<string, unknown>;
+  const style = a.style === "derivation" || a.style === "code" || a.style === "argument" ? a.style : null;
+  if (!style) return { ok: false, reason: "spot_flaw_invalid_style" };
+  const rawSteps = Array.isArray(a.steps) ? a.steps : [];
+  if (rawSteps.length < 3 || rawSteps.length > 5) {
+    return { ok: false, reason: `spot_flaw_step_count:${rawSteps.length}` };
+  }
+
+  const steps: FlawedStep[] = [];
+  const seenIds = new Set<string>();
+  for (let i = 0; i < rawSteps.length; i++) {
+    const item = rawSteps[i];
+    if (!item || typeof item !== "object" || Array.isArray(item)) {
+      return { ok: false, reason: "spot_flaw_malformed_step" };
+    }
+    const rec = item as Record<string, unknown>;
+    const id = typeof rec.id === "string" && rec.id.trim() ? rec.id.trim().slice(0, 20) : `s${i + 1}`;
+    const rawText = typeof rec.text === "string" ? rec.text.trim() : "";
+    const text = rawText.replace(/^(?:step\s*\d+[:.)]\s*|\d+[.)]\s+|[-*•]\s+)/i, "").trim();
+    if (!text || text.length < 3 || seenIds.has(id)) {
+      return { ok: false, reason: "spot_flaw_invalid_step_text_or_id" };
+    }
+    const metrics = measureVisibleText(text);
+    if (metrics.chars > 190 || metrics.hasDisplayMath) {
+      return { ok: false, reason: `spot_flaw_step_too_long:${id}` };
+    }
+    if (style === "code") {
+      // Allow Python floor division (`a // b`), while rejecting `#` comments and giveaway `//` comments.
+      if (/(?:^|\s)#|\/\/\s*(?:bug|wrong|flaw|error|fix|missing|should\s+be|invalid|note|todo|here|mistake)/i.test(text)) {
+        return { ok: false, reason: "spot_flaw_code_contains_comment" };
+      }
+    } else {
+      if (FLAW_GIVEAWAY_RE.test(text)) {
+        return { ok: false, reason: "spot_flaw_giveaway_wording" };
+      }
+      if (hasInlineMathRenderIssue(text, { allowDisplayMath: false })) {
+        return { ok: false, reason: "spot_flaw_broken_katex" };
+      }
+    }
+    seenIds.add(id);
+    steps.push({ id, text });
+  }
+
+  if (!rawFlaw || typeof rawFlaw !== "object" || Array.isArray(rawFlaw)) {
+    return { ok: false, reason: "spot_flaw_missing_flaw_target" };
+  }
+  const f = rawFlaw as Record<string, unknown>;
+  const stepId = typeof f.stepId === "string" ? f.stepId.trim() : typeof f.step_id === "string" ? f.step_id.trim() : "";
+  const correction = typeof f.correction === "string" ? f.correction.trim() : "";
+  if (!stepId || !seenIds.has(stepId)) {
+    return { ok: false, reason: "spot_flaw_target_not_in_steps" };
+  }
+  if (correction.length < 8) {
+    return { ok: false, reason: "spot_flaw_missing_correction" };
+  }
+
+  // Length-outlier guard: prevent giveaway where the flawed step is vastly longer than valid steps.
+  const flawedVisible = measureVisibleText(steps.find((s) => s.id === stepId)!.text).chars;
+  const validLengths = steps
+    .filter((s) => s.id !== stepId)
+    .map((s) => measureVisibleText(s.text).chars)
+    .sort((x, y) => x - y);
+  const medianValid = validLengths[Math.floor(validLengths.length / 2)] ?? 20;
+  if (flawedVisible > Math.max(55, medianValid * 2.2)) {
+    return { ok: false, reason: "spot_flaw_target_length_outlier" };
+  }
+
+  return {
+    ok: true,
+    artifact: { kind: "flawed_steps", style, steps },
+    flaw: { stepId, correction: correction.slice(0, 420) },
+  };
+}
 
 /**
  * Detects clearly double-barreled requests that stack two independent question demands into one
@@ -408,22 +822,33 @@ function sanitizeReferenceSteps(raw: unknown): string[] | undefined {
   return out.length > 0 ? out : undefined;
 }
 
-export function validateExerciseV2(
+export interface ValidateExerciseV2Options {
+  id?: string;
+  depth: Depth;
+  modality: RepModality;
+  primaryUnitId: string;
+  bundledUnitIds?: string[];
+  defaultDeliverable: Deliverable;
+  starterOverride?: string | null;
+  /** Enforce depth-tiered visible word budgets on newly generated exercises (disabled for legacy hydration). */
+  enforceBudgets?: boolean;
+  /** Arc continuation beat metadata (enforces empty `setup` and concise `twist`). */
+  arcMeta?: ExerciseArcMeta | undefined;
+}
+
+export type ExerciseV2ValidationResult =
+  | { ok: true; exercise: ExerciseV2 }
+  | { ok: false; reason: string };
+
+export function validateExerciseV2Detailed(
   raw: unknown,
-  opts: {
-    id?: string;
-    depth: Depth;
-    modality: RepModality;
-    primaryUnitId: string;
-    bundledUnitIds?: string[];
-    defaultDeliverable: Deliverable;
-    starterOverride?: string | null;
-  },
-): ExerciseV2 | null {
-  if (!raw || typeof raw !== "object") return null;
+  opts: ValidateExerciseV2Options,
+): ExerciseV2ValidationResult {
+  if (!raw || typeof raw !== "object") return { ok: false, reason: "invalid_json_object" };
   const obj = raw as Record<string, unknown>;
   const pub = (obj.public && typeof obj.public === "object" ? obj.public : obj) as Record<string, unknown>;
-  const setup = typeof pub.setup === "string" ? pub.setup.trim() : "";
+  const rawSetup = typeof pub.setup === "string" ? pub.setup.trim() : "";
+  const setup = opts.arcMeta ? "" : rawSetup;
 
   const isSynthesis = opts.modality === "synthesis" || (opts.bundledUnitIds?.length ?? 0) > 0;
   const rawRequests = Array.isArray(pub.requests) ? pub.requests : [];
@@ -440,12 +865,12 @@ export function validateExerciseV2(
     deliverable: opts.defaultDeliverable === "derivation" ? "derivation" : primaryDeliverable,
   });
 
-  if (rawRequests.length > maxRequests) return null;
+  if (rawRequests.length > maxRequests) return { ok: false, reason: `too_many_requests:${rawRequests.length}>${maxRequests}` };
 
   const requests: ExercisePublicRequest[] = [];
   const seenReqIds = new Set<string>();
   for (const item of rawRequests) {
-    if (!item || typeof item !== "object") return null;
+    if (!item || typeof item !== "object") return { ok: false, reason: "malformed_request" };
     const r = item as Record<string, unknown>;
     const id = typeof r.id === "string" ? r.id.trim().slice(0, 40) : "";
     const text = typeof r.text === "string" ? r.text.trim() : "";
@@ -453,7 +878,7 @@ export function validateExerciseV2(
       typeof r.deliverable === "string" && VALID_DELIVERABLES.has(r.deliverable.trim())
         ? (r.deliverable.trim() as Deliverable)
         : opts.defaultDeliverable;
-    if (!id || text.length < 4 || seenReqIds.has(id)) return null;
+    if (!id || text.length < 4 || seenReqIds.has(id)) return { ok: false, reason: "invalid_request_text_or_id" };
     seenReqIds.add(id);
     requests.push({ id, text, deliverable: deliv });
   }
@@ -467,25 +892,27 @@ export function validateExerciseV2(
     });
     seenReqIds.add("main");
   }
-  if (requests.length === 0) return null;
+  if (requests.length === 0) return { ok: false, reason: "missing_requests" };
 
   const validUnitIds = [opts.primaryUnitId, ...(opts.bundledUnitIds ?? [])];
   const validUnitSet = new Set(validUnitIds);
 
   const rawRequired = Array.isArray(obj.required) ? obj.required : [];
-  if (rawRequired.length === 0 || rawRequired.length > maxCriteria) return null;
+  if (rawRequired.length === 0 || rawRequired.length > maxCriteria) {
+    return { ok: false, reason: `invalid_criteria_count:${rawRequired.length}/${maxCriteria}` };
+  }
 
   const required: ExerciseCriterion[] = [];
   const seenCritIds = new Set<string>();
   for (const item of rawRequired) {
-    if (!item || typeof item !== "object") return null;
+    if (!item || typeof item !== "object") return { ok: false, reason: "malformed_criterion" };
     const c = item as Record<string, unknown>;
     const id = typeof c.id === "string" ? c.id.trim().slice(0, 48) : "";
     const reqId = typeof c.requestId === "string" ? c.requestId.trim() : requests[0]!.id;
     const accepts = typeof c.accepts === "string" ? c.accepts.trim() : "";
     const rawUnitId = typeof c.unitId === "string" ? c.unitId.trim() : opts.primaryUnitId;
-    if (!id || accepts.length < 5 || seenCritIds.has(id)) return null;
-    if (!seenReqIds.has(reqId)) return null;
+    if (!id || accepts.length < 5 || seenCritIds.has(id)) return { ok: false, reason: "invalid_criterion_text_or_id" };
+    if (!seenReqIds.has(reqId)) return { ok: false, reason: `unknown_request_ref:${reqId}` };
     seenCritIds.add(id);
     required.push({
       id,
@@ -495,52 +922,128 @@ export function validateExerciseV2(
     });
   }
 
-  if (required.length === 0) return null;
+  if (required.length === 0) return { ok: false, reason: "missing_criteria" };
 
   // For synthesis exercises with bundled companion units, every target (primary + each companion)
   // must own at least one explicit checkable criterion so companion credit is never unverified.
   if (opts.bundledUnitIds && opts.bundledUnitIds.length > 0) {
     const coveredUnits = new Set(required.map((c) => c.unitId));
     for (const uid of validUnitIds) {
-      if (!coveredUnits.has(uid)) return null;
+      if (!coveredUnits.has(uid)) return { ok: false, reason: `missing_bundled_unit_criterion:${uid}` };
     }
   }
 
   if (maxCriteria === 1) {
-    if (requests.some((r) => hasCompoundQuestionDemand(r.text))) return null;
-    if (required.some((c) => /\sAND\s/.test(c.accepts))) return null;
+    if (requests.some((r) => hasCompoundQuestionDemand(r.text))) {
+      return { ok: false, reason: "compound_question_demand" };
+    }
+    if (required.some((c) => /\sAND\s/.test(c.accepts))) {
+      return { ok: false, reason: "compound_criterion_and" };
+    }
   }
 
   const rendered = setup ? `${setup} ${requests.map((r) => r.text).join(" ")}` : requests.map((r) => r.text).join(" ");
-  if (rendered.trim().length < 8) return null;
+  if (rendered.trim().length < 8) return { ok: false, reason: "prompt_too_short" };
+
+  // Depth-tiered whole-prompt visible word budgets (setup + request together so bloat can't hide in requests[0].text).
+  if (opts.enforceBudgets) {
+    const setupWords = measureVisibleText(setup).words;
+    const combinedWords = measureVisibleText(rendered).words;
+    if (opts.arcMeta) {
+      const twistWords = measureVisibleText(opts.arcMeta.twist ?? "").words;
+      if (twistWords > 22) return { ok: false, reason: `arc_twist_too_long:${twistWords}w` };
+      if (twistWords + measureVisibleText(requests.map((r) => r.text).join(" ")).words > 55) {
+        return { ok: false, reason: "arc_beat_prompt_too_long" };
+      }
+    } else {
+      const maxSetup = opts.depth === "recall" ? 24 : opts.depth === "explain" ? 48 : 68;
+      const maxCombined = opts.depth === "recall" ? 50 : opts.depth === "explain" ? 80 : 108;
+      if (setupWords > maxSetup) {
+        return { ok: false, reason: `setup_too_long:${setupWords}w>${maxSetup}w` };
+      }
+      if (combinedWords > maxCombined) {
+        return { ok: false, reason: `prompt_too_long:${combinedWords}w>${maxCombined}w` };
+      }
+    }
+  }
+
+  // Validate structured interactive artifacts strictly when modality requires one.
+  let artifact: ExerciseArtifact | undefined;
+  let flaw: ExerciseFlaw | undefined;
+  let canonicalFills: string[] | undefined;
+
+  if (opts.modality === "fill_steps") {
+    const rawArt = pub.artifact ?? obj.artifact;
+    const res = validateFillStepsArtifact(rawArt, obj.canonical_fills ?? obj.canonicalFills);
+    if (!res.ok) return { ok: false, reason: res.reason };
+    artifact = res.artifact;
+    canonicalFills = res.canonicalFills;
+  } else if (opts.modality === "spot_flaw") {
+    const rawArt = pub.artifact ?? obj.artifact;
+    const rawFlaw = obj.flaw;
+    const res = validateFlawedStepsArtifact(rawArt, rawFlaw);
+    if (!res.ok) return { ok: false, reason: res.reason };
+    artifact = res.artifact;
+    flaw = res.flaw;
+  }
 
   const starter =
-    opts.starterOverride !== undefined
-      ? opts.starterOverride
-      : typeof pub.starter === "string" && pub.starter.trim().length >= 6
-        ? pub.starter.trim()
-        : null;
+    artifact?.kind === "fill_steps"
+      ? artifact.lines.join("\n")
+      : opts.starterOverride !== undefined
+        ? opts.starterOverride
+        : typeof pub.starter === "string" && pub.starter.trim().length >= 6
+          ? pub.starter.trim()
+          : null;
   const referenceSteps = sanitizeReferenceSteps(obj.reference_steps ?? obj.referenceSteps);
 
   return {
-    version: 2,
-    id: opts.id ?? uuidv7(),
-    depth: opts.depth,
-    modality: opts.modality,
-    unitIds: validUnitIds,
-    public: {
-      setup,
-      requests,
-      starter,
+    ok: true,
+    exercise: {
+      version: 2,
+      id: opts.id ?? uuidv7(),
+      depth: opts.depth,
+      modality: opts.modality,
+      unitIds: validUnitIds,
+      public: {
+        setup,
+        requests,
+        starter,
+        ...(artifact ? { artifact } : {}),
+        ...(opts.arcMeta ? { arc: opts.arcMeta } : {}),
+      },
+      required,
+      ...(referenceSteps ? { referenceSteps } : {}),
+      ...(flaw ? { flaw } : {}),
+      ...(canonicalFills ? { canonicalFills } : {}),
     },
-    required,
-    ...(referenceSteps ? { referenceSteps } : {}),
   };
+}
+
+export function validateExerciseV2(
+  raw: unknown,
+  opts: ValidateExerciseV2Options,
+): ExerciseV2 | null {
+  const res = validateExerciseV2Detailed(raw, opts);
+  return res.ok ? res.exercise : null;
+}
+
+function parseStoredArcMeta(raw: unknown): ExerciseArcMeta | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const o = raw as Record<string, unknown>;
+  const arcId = typeof o.arcId === "string" ? o.arcId.trim() : "";
+  const title = typeof o.title === "string" ? o.title.trim() : "";
+  const sharedSetup = typeof o.sharedSetup === "string" ? o.sharedSetup.trim() : "";
+  const beatIndex = typeof o.beatIndex === "number" && Number.isInteger(o.beatIndex) && o.beatIndex >= 0 ? o.beatIndex : -1;
+  const beatCount = typeof o.beatCount === "number" && Number.isInteger(o.beatCount) && o.beatCount >= 2 ? o.beatCount : -1;
+  const twist = typeof o.twist === "string" && o.twist.trim() ? o.twist.trim() : undefined;
+  if (!arcId || !title || !sharedSetup || beatIndex < 0 || beatCount < 2 || beatIndex >= beatCount) return undefined;
+  return { arcId, title, beatIndex, beatCount, sharedSetup, ...(twist ? { twist } : {}) };
 }
 
 /**
  * Validates and restores a previously persisted ExerciseV2 object (e.g. from prompts.json or SQLite),
- * preserving its exact ID, requests, deliverables, starter, and required criteria without truncation.
+ * preserving its exact ID, requests, deliverables, starter, artifact, arc metadata, flaw, and required criteria.
  */
 export function parseStoredExerciseV2(raw: unknown): ExerciseV2 | null {
   if (!raw || typeof raw !== "object") return null;
@@ -593,6 +1096,32 @@ export function parseStoredExerciseV2(raw: unknown): ExerciseV2 | null {
     required.push({ id: cId, requestId: reqId, unitId, accepts });
   }
   const referenceSteps = sanitizeReferenceSteps(obj.referenceSteps ?? obj.reference_steps);
+  const arc = parseStoredArcMeta(pubRec.arc);
+
+  let artifact: ExerciseArtifact | undefined;
+  let flaw: ExerciseFlaw | undefined;
+  let canonicalFills: string[] | undefined;
+
+  if (pubRec.artifact && typeof pubRec.artifact === "object" && !Array.isArray(pubRec.artifact)) {
+    const aKind = (pubRec.artifact as Record<string, unknown>).kind;
+    if (aKind === "fill_steps") {
+      const res = validateFillStepsArtifact(pubRec.artifact, obj.canonicalFills ?? obj.canonical_fills);
+      if (res.ok) {
+        artifact = res.artifact;
+        canonicalFills = res.canonicalFills;
+      }
+    } else if (aKind === "flawed_steps") {
+      const res = validateFlawedStepsArtifact(pubRec.artifact, obj.flaw);
+      if (res.ok) {
+        artifact = res.artifact;
+        flaw = res.flaw;
+      }
+    }
+  }
+  if ((modality === "fill_steps" || modality === "spot_flaw") && !artifact) {
+    return null;
+  }
+
   return {
     version: 2,
     id,
@@ -602,10 +1131,14 @@ export function parseStoredExerciseV2(raw: unknown): ExerciseV2 | null {
     public: {
       setup,
       requests,
-      starter,
+      starter: artifact?.kind === "fill_steps" ? artifact.lines.join("\n") : starter,
+      ...(artifact ? { artifact } : {}),
+      ...(arc ? { arc } : {}),
     },
     required,
     ...(referenceSteps ? { referenceSteps } : {}),
+    ...(flaw ? { flaw } : {}),
+    ...(canonicalFills ? { canonicalFills } : {}),
   };
 }
 
@@ -806,6 +1339,8 @@ export interface DecideTurnInput {
   clientHints?: number | undefined;
   /** Max follow-up probes without progress before teaching & closing (default 1 for recall/explain/contrast, 2 for rebuild/use). */
   maxProbesPerCriterion?: number | undefined;
+  /** When true (e.g. structured fill_steps/spot_flaw with learner-only evidenceText), every `met` observation must carry a verified learner quote or sketch observation. */
+  requireEvidenceRef?: boolean | undefined;
 }
 
 export function maxProbesForExercise(exercise: Pick<ExerciseV2, "depth" | "modality">): number {
@@ -932,20 +1467,32 @@ export function decideAttemptTurn(input: DecideTurnInput): ServerTurnDecision {
   // 4. CHECK mode -> merge criterion observations (or legacy fallback) onto durable state.
   const observations = input.observations ?? [];
   const newlyMetIds = new Set<string>();
+  let hasEquivalentProof = false;
 
   if (observations.length > 0) {
+    const learnerSource = input.learnerText.trim();
     for (const obs of observations) {
       const state = critStateById.get(obs.criterion_id);
       const def = critDefById.get(obs.criterion_id);
       if (!state || !def) continue;
 
-      const ref: CriterionEvidenceRef | null = obs.quote?.trim()
-        ? { turnId: input.turnId, quote: obs.quote.trim() }
-        : obs.observation?.trim()
-          ? { turnId: input.turnId, attachmentId: "sketch", observation: obs.observation.trim() }
+      const rawQuote = obs.quote?.trim() ?? "";
+      const quoteValid = rawQuote.length > 0 && learnerSource.length > 0 && isVerbatimQuote(rawQuote, learnerSource);
+      const verifiedQuote = quoteValid ? clipVerbatimExcerpt(rawQuote, 240) : null;
+      const obsNote = obs.observation?.trim() ? obs.observation.trim().slice(0, 240) : null;
+      const ref: CriterionEvidenceRef | null = verifiedQuote
+        ? { turnId: input.turnId, quote: verifiedQuote }
+        : obsNote
+          ? { turnId: input.turnId, attachmentId: "sketch", observation: obsNote }
           : null;
 
       if (obs.judgment === "met") {
+        // Never award `met` from an unverified/nonverbatim quote (e.g. quoting printed scaffolding or server notes),
+        // nor without a verified evidence ref when `requireEvidenceRef` is enforced.
+        const rejectedQuote = rawQuote.length > 0 && !quoteValid;
+        if ((rejectedQuote && !obsNote) || (input.requireEvidenceRef && !ref)) {
+          continue;
+        }
         if (state.status !== "met") newlyMetIds.add(state.id);
         state.status = "met";
         // Only mark `"observed"` when this affirmative judgment supplied a verified evidence ref
@@ -953,6 +1500,7 @@ export function decideAttemptTurn(input: DecideTurnInput): ServerTurnDecision {
         if (ref) {
           state.origin = "observed";
           state.evidence.push(ref);
+          if (obs.equivalent_proof) hasEquivalentProof = true;
         }
 
         // Equivalent proof (e.g., valid counterexample L = sum x_hat_j = 0) settles sibling
@@ -980,7 +1528,7 @@ export function decideAttemptTurn(input: DecideTurnInput): ServerTurnDecision {
       }
       // "open" leaves existing status intact (never demotes an already-met criterion).
     }
-  } else if (input.legacyDemonstrated) {
+  } else if (input.legacyDemonstrated && !input.requireEvidenceRef) {
     // Legacy compatibility: mark all remaining criteria as met with `origin: "legacy"` (never earns companion credit).
     for (const c of nextCriteria) {
       if (c.status !== "met") {
@@ -1036,6 +1584,7 @@ export function decideAttemptTurn(input: DecideTurnInput): ServerTurnDecision {
       supportLevel: "none",
       quality,
       effectiveHints,
+      ...(hasEquivalentProof ? { hasEquivalentProof: true } : {}),
     };
   }
 
@@ -1252,16 +1801,42 @@ export function buildCanonicalTurnPacket(args: {
   const critLines = args.exercise.required.map(
     (c) => `  <criterion id="${c.id}" request="${c.requestId}" unit="${c.unitId}">${c.accepts}</criterion>`,
   );
+  const arcBlock = args.exercise.public.arc
+    ? [
+        `  <arc_context title="${args.exercise.public.arc.title.replace(/"/g, "'")}" beat="${args.exercise.public.arc.beatIndex + 1}/${args.exercise.public.arc.beatCount}">`,
+        `    <shared_setup>${args.exercise.public.arc.sharedSetup}</shared_setup>`,
+        args.exercise.public.arc.twist ? `    <beat_twist>${args.exercise.public.arc.twist}</beat_twist>` : "",
+        `  </arc_context>`,
+      ]
+        .filter(Boolean)
+        .join("\n")
+    : "";
+  const artifactBlock =
+    args.exercise.public.artifact?.kind === "flawed_steps"
+      ? [
+          `  <flawed_steps style="${args.exercise.public.artifact.style}">`,
+          ...args.exercise.public.artifact.steps.map((s, idx) => `    <step id="${s.id}" number="${idx + 1}">${s.text}</step>`),
+          `  </flawed_steps>`,
+        ].join("\n")
+      : args.exercise.public.artifact?.kind === "fill_steps"
+        ? `  <fill_steps style="${args.exercise.public.artifact.style}" holes="${args.exercise.public.artifact.holeIds.join(",")}">\n\`\`\`\n${args.exercise.public.artifact.lines.join("\n").slice(0, 800)}\n\`\`\`\n  </fill_steps>`
+        : "";
+  const flawPrivateBlock = args.exercise.flaw
+    ? `  <private_flaw hidden_from_learner="true" step_id="${args.exercise.flaw.stepId}">${args.exercise.flaw.correction}</private_flaw>`
+    : "";
   const contractLines = [
     `<exercise_contract id="${args.exercise.id}" unit_id="${args.unitId}" unit_kind="${args.unitKind}" depth="${args.exercise.depth}" modality="${args.exercise.modality}" first_contact="${args.firstContact ? "yes" : "no"}">`,
+    arcBlock,
     args.exercise.public.setup ? `  <setup>${args.exercise.public.setup}</setup>` : "",
     ...reqLines,
-    args.exercise.public.starter
-      ? `  <starter>\n\`\`\`\n${args.exercise.public.starter.slice(0, 800)}\n\`\`\`\n  </starter>`
-      : "",
+    artifactBlock ||
+      (args.exercise.public.starter
+        ? `  <starter>\n\`\`\`\n${args.exercise.public.starter.slice(0, 800)}\n\`\`\`\n  </starter>`
+        : ""),
     `  <private_criteria hidden_from_learner="true">`,
     ...critLines,
     `  </private_criteria>`,
+    flawPrivateBlock,
     `</exercise_contract>`,
   ].filter(Boolean);
   prefixParts.push(contractLines.join("\n"));
@@ -1356,6 +1931,8 @@ export interface SinglePassCoachDraftInput {
   prevState: AttemptState;
   turnId: string;
   learnerText: string;
+  /** Optional learner-only text (e.g., filled blank entries without printed scaffolding) for verbatim quote checks. */
+  evidenceText?: string | undefined;
   payload: Record<string, unknown> | null | undefined;
   latencyMs?: number | null | undefined;
   clientHints?: number | undefined;
@@ -1447,23 +2024,33 @@ export function validateSinglePassCoachDraft(input: SinglePassCoachDraftInput): 
         return { ok: false, reason: `invalid_judgment:${judgment || "empty"}` };
       }
       let verifiedQuote: string | undefined;
+      let quoteRejected = false;
+      const hasExplicitEvidenceSource = input.evidenceText !== undefined;
+      const quoteSource = hasExplicitEvidenceSource ? input.evidenceText! : input.learnerText;
       if (typeof o.quote === "string" && o.quote.trim().length > 0) {
-        if (!input.learnerText || isVerbatimQuote(o.quote, input.learnerText)) {
+        if (quoteSource.trim().length > 0 && isVerbatimQuote(o.quote, quoteSource)) {
           verifiedQuote = clipVerbatimExcerpt(o.quote, 240);
         } else {
           droppedQuotes++;
+          quoteRejected = true;
         }
       }
       const observationText =
         typeof o.observation === "string" && o.observation.trim().length > 0
           ? o.observation.trim().slice(0, 240)
           : undefined;
+      // Never allow a rejected/nonverbatim quote (or missing quote under explicit learner-only evidenceText)
+      // to silently close a criterion as `met` with zero learner-grounded evidence.
+      const effectiveJudgment: "met" | "contradicted" | "open" =
+        judgment === "met" && !observationText && (quoteRejected || (hasExplicitEvidenceSource && !verifiedQuote))
+          ? "open"
+          : (judgment as "met" | "contradicted" | "open");
       observations.push({
         criterion_id: cid,
-        judgment: judgment as "met" | "contradicted" | "open",
+        judgment: effectiveJudgment,
         ...(verifiedQuote ? { quote: verifiedQuote } : {}),
         ...(observationText ? { observation: observationText } : {}),
-        ...(o.equivalent_proof === true ? { equivalent_proof: true } : {}),
+        ...(o.equivalent_proof === true && effectiveJudgment === "met" ? { equivalent_proof: true } : {}),
       });
     }
   }
@@ -1478,6 +2065,7 @@ export function validateSinglePassCoachDraft(input: SinglePassCoachDraftInput): 
     return { ok: false, reason: "missing_check_observations" };
   }
 
+  const annotationSource = input.evidenceText !== undefined ? input.evidenceText : input.learnerText;
   const annotations: ValidatedSinglePassAnnotation[] = [];
   let droppedAnnotations = 0;
   if (Array.isArray(payload.annotations)) {
@@ -1488,7 +2076,7 @@ export function validateSinglePassCoachDraft(input: SinglePassCoachDraftInput): 
       const note = typeof a.note === "string" ? a.note.trim() : "";
       const kind = typeof a.kind === "string" ? a.kind.trim() : "";
       if (!quote || !note || !VALID_ANNOTATION_KINDS.has(kind as "slip" | "question" | "move")) continue;
-      if (input.learnerText && !isVerbatimQuote(quote, input.learnerText)) {
+      if (!annotationSource.trim() || !isVerbatimQuote(quote, annotationSource)) {
         droppedAnnotations++;
         continue;
       }
@@ -1506,7 +2094,8 @@ export function validateSinglePassCoachDraft(input: SinglePassCoachDraftInput): 
     exercise: input.exercise,
     prevState: input.prevState,
     turnId: input.turnId,
-    learnerText: input.learnerText,
+    learnerText: annotationSource,
+    requireEvidenceRef: input.evidenceText !== undefined,
     speechAct,
     observations,
     ambiguousRequest,

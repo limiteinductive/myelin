@@ -1062,4 +1062,73 @@ describe("PracticeStore (Solid 2.0)", () => {
       dispose();
     }
   });
+
+  it("commits frozen slot formats & 2-beat mini-arcs, keeps warm-up deck & synthesis separate, and pulls unstarted arcs together on prereq miss", async () => {
+    const items = [
+      { unit_id: "w1", text: "Warmup 1", prompt: "W1?", kind: "concept", topic: "Prob", rests_on: [], depth: "recall" as const, p_imm: 0.4, reviews: 1, next_in_ms: 0, due: true },
+      { unit_id: "w2", text: "Warmup 2", prompt: "W2?", kind: "concept", topic: "Opt", rests_on: [], depth: "recall" as const, p_imm: 0.4, reviews: 1, next_in_ms: 0, due: true },
+      { unit_id: "p_dep", text: "Dependent prod", prompt: "Dep?", kind: "mechanism", topic: "Attn", rests_on: ["a1"], depth: "explain" as const, p_imm: 0.3, reviews: 1, next_in_ms: 0, due: true },
+      { unit_id: "a1", text: "Arc beat 1", prompt: "A1?", kind: "mechanism", topic: "LayerNorm", rests_on: [], depth: "explain" as const, p_imm: 0.5, reviews: 1, next_in_ms: 0, due: true },
+      { unit_id: "a2", text: "Arc beat 2", prompt: "A2?", kind: "mechanism", topic: "LayerNorm", rests_on: ["a1"], depth: "rebuild" as const, p_imm: 0.5, reviews: 1, next_in_ms: 0, due: true },
+    ];
+    const plannedSitting = [
+      { unit_id: "w1", bucket: "urgency", cluster: "prob", planned_role: "standalone", depth: "recall", modality: "direct" },
+      { unit_id: "w2", bucket: "urgency", cluster: "opt", planned_role: "standalone", depth: "recall", modality: "direct" },
+      { unit_id: "p_dep", bucket: "urgency", cluster: "attn", planned_role: "none", depth: "explain", modality: "spot_flaw" },
+      { unit_id: "a1", bucket: "coverage", cluster: "layernorm", planned_role: "none", depth: "explain", modality: "fill_steps", arc_id: "arc:ln:a1_a2", arc_title: "LayerNorm", arc_beat_index: 0, arc_beat_count: 2 },
+      { unit_id: "a2", bucket: "coverage", cluster: "layernorm", planned_role: "none", depth: "rebuild", modality: "direct", arc_id: "arc:ln:a1_a2", arc_title: "LayerNorm", arc_beat_index: 1, arc_beat_count: 2 },
+    ];
+    globalThis.fetch = (async () =>
+      new Response(
+        JSON.stringify({
+          scheduler: "rwkv+fsrs85",
+          total_units: items.length,
+          total_due: items.length,
+          active_ids: items.map((x) => x.unit_id),
+          planned_sitting: plannedSitting,
+          items,
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      )) as typeof fetch;
+
+    let store!: PracticeStore;
+    const dispose = createRoot((d) => {
+      store = createPracticeStore("user_arc_store", { autoLoad: false });
+      return d;
+    });
+    try {
+      await store.refreshQueue({ selectInitial: true });
+      flush();
+      expect(store.warmupDeckUnitIds()).toEqual(["w1", "w2"]);
+      expect(store.plannedFormatForUnit("p_dep")).toBe("spot_flaw");
+      expect(store.plannedFormatForUnit("a1")).toBe("fill_steps");
+      expect(store.plannedArcForUnit("a1")?.unit_ids).toEqual(["a1", "a2"]);
+      expect(store.allowSynthesisForUnit("a1")).toBe(false);
+      expect(store.allowSynthesisForUnit("a2")).toBe(false);
+      expect(store.allowSynthesisForUnit("p_dep")).toBe(true);
+
+      // Miss p_dep (which rests_on a1 inside unstarted arc [a1, a2]) -> pulls BOTH a1 and a2 together!
+      store.updateUnitSession("p_dep", (d) => {
+        d.passedVerdict = {
+          ok: true,
+          grade: "again",
+          message: "Missed.",
+          tier: "system2",
+          probe_id: "p1",
+          latency_ms: 4000,
+          prev_latency_ms: null,
+          next_in_ms: 20 * 60_000,
+          scheduler: "rwkv+fsrs85",
+        };
+      });
+      store.markUnitCompleted("p_dep");
+      flush();
+      const idxA1 = store.state.sittingOrder.indexOf("a1");
+      const idxA2 = store.state.sittingOrder.indexOf("a2");
+      expect(idxA1).toBe(0);
+      expect(idxA2).toBe(1);
+    } finally {
+      dispose();
+    }
+  });
 });

@@ -8,7 +8,7 @@
 // They are for the person running the server, read with `myelin metrics`. Time is never shown in
 // the thread outside timed runs and debriefs.
 import type { MyelinEvent } from "./events.js";
-import type { Evidence, State, Unit } from "./state.js";
+import { isIndependentProductionProbe, type Evidence, type State, type Unit } from "./state.js";
 import { ACTIVE_GAP_MS, foldRuns, marksOf } from "./time.js";
 
 export const USE_AFTER_MS = 7 * 86_400_000;
@@ -75,7 +75,7 @@ function useProbes(state: State): { at: number; unit: Unit; ok: boolean }[] {
       .sort((a, b) => a.at - b.at || a.seq - b.seq);
     let lastExposure = unit.found_at;
     for (const ev of probes) {
-      if (ev.depth === "use" && ev.slot !== "imported" && ev.at - lastExposure >= USE_AFTER_MS) {
+      if (isIndependentProductionProbe(ev) && ev.depth === "use" && ev.slot !== "imported" && ev.at - lastExposure >= USE_AFTER_MS) {
         out.push({ at: ev.at, unit, ok: succeeded(ev.grade) });
       }
       if (ev.at > lastExposure) lastExposure = ev.at;
@@ -98,10 +98,7 @@ export function calibration(state: State): Calibration {
       .map((id) => state.evidence[id])
       .filter(
         (ev): ev is Evidence =>
-          ev !== undefined &&
-          ev.source === "probe" &&
-          ev.modality !== "mcq" &&
-          ev.grade !== null &&
+          isIndependentProductionProbe(ev) &&
           (ev.depth === "recall" || ev.depth === "rebuild"),
       )
       .sort((a, b) => a.seq - b.seq);

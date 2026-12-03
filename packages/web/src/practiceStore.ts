@@ -35,8 +35,17 @@ import {
   type Frontier,
   type PlannedSittingSlot,
   type QueueUnit,
+  type RepModality,
   type SavedExploration,
 } from "./drillApi.js";
+
+export interface SittingArcSlotMeta {
+  arc_id: string;
+  title: string;
+  unit_ids: string[];
+  beat_index: number;
+  beat_count: number;
+}
 
 export interface Beat {
   user: string;
@@ -72,6 +81,10 @@ export interface Beat {
   expectedRevision?: number;
   /** Preserves reveal/show-answer intent across retries so retry never turns a reveal into a graded check. */
   showPivot?: boolean;
+  /** Preserves structured `fill_steps` / `spot_flaw` submission payloads verbatim across retries/reconnects. */
+  holeEntries?: Record<string, string>;
+  holeNote?: string;
+  selectedStepId?: string;
   /** True when the turn failed due to a reload or transient transport drop (eligible for auto-resume). */
   interrupted?: boolean;
   /** Transient tool-activity status shown while pending (e.g. "Searching past notes…"). */
@@ -91,6 +104,10 @@ export interface UnitSession {
   beats: Beat[];
   postBeats: Beat[];
   draft: string;
+  /** Unsent `fill_steps` blank entries persisted across unit switches & page reloads. */
+  blankDrafts?: string[];
+  /** Confirmed `spot_flaw` step ID persisted across unit switches & reloads while explaining why it fails. */
+  flawConfirmedStepId?: string | null;
   postInput: string;
   citations: Citation[];
   passedVerdict: CheckDrillResponse | null;
@@ -172,6 +189,10 @@ export interface PracticeState {
   sittingRetryIds: Record<string, true>;
   /** Server-planned MCQ role per slot for the current sitting (`standalone` / `preliminary` / `none`). */
   sittingPlannedRoles: Record<string, "standalone" | "preliminary" | "none">;
+  /** Server-planned frozen production format per slot for the current sitting. */
+  sittingPlannedFormats: Record<string, RepModality>;
+  /** Server-planned connected mini-arc metadata per slot for the current sitting. */
+  sittingPlannedArcs: Record<string, SittingArcSlotMeta>;
   /** Latest fresh sitting plan returned by the unified server planner (`GET /api/drill/queue`). */
   serverPlannedSitting: PlannedSittingSlot[];
   /** Rolling history of recently practiced sitting unit IDs (last ~2 sittings) sent as soft anti-repeat context. */
@@ -257,6 +278,8 @@ interface PersistedPractice {
   sittingRetriedIds?: string[];
   sittingRetryIds?: string[];
   sittingPlannedRoles?: Record<string, "standalone" | "preliminary" | "none">;
+  sittingPlannedFormats?: Record<string, RepModality>;
+  sittingPlannedArcs?: Record<string, SittingArcSlotMeta>;
   recentSittingUnitIds?: string[];
 }
 
@@ -314,6 +337,12 @@ function normalizeSession(s: Partial<UnitSession> | null | undefined): UnitSessi
     beats: Array.isArray(s.beats) ? cleanBeats(s.beats, false) : [],
     postBeats: Array.isArray(s.postBeats) ? cleanBeats(s.postBeats, false) : [],
     draft: typeof s.draft === "string" ? s.draft : "",
+    ...(Array.isArray(s.blankDrafts)
+      ? { blankDrafts: s.blankDrafts.map((v) => (typeof v === "string" ? v : "")) }
+      : {}),
+    ...(typeof s.flawConfirmedStepId === "string" && s.flawConfirmedStepId
+      ? { flawConfirmedStepId: s.flawConfirmedStepId }
+      : {}),
     postInput: typeof s.postInput === "string" ? s.postInput : "",
     citations: Array.isArray(s.citations) ? s.citations : [],
     passedVerdict: s.passedVerdict ?? null,
@@ -508,6 +537,40 @@ function hydratePractice(userId: string): Partial<PersistedPractice> | null {
       }
     }
 
+    const cleanPlannedFormats: Record<string, RepModality> = {};
+    const validFormats = new Set<string>(["direct", "fix_bug", "faded_skeleton", "fill_steps", "spot_flaw", "contrast", "synthesis", "mcq"]);
+    if (parsed?.sittingPlannedFormats && typeof parsed.sittingPlannedFormats === "object") {
+      for (const [id, fmt] of Object.entries(parsed.sittingPlannedFormats)) {
+        if (typeof fmt === "string" && validFormats.has(fmt)) {
+          cleanPlannedFormats[id] = fmt as RepModality;
+        }
+      }
+    }
+
+    const cleanPlannedArcs: Record<string, SittingArcSlotMeta> = {};
+    if (parsed?.sittingPlannedArcs && typeof parsed.sittingPlannedArcs === "object") {
+      for (const [id, meta] of Object.entries(parsed.sittingPlannedArcs)) {
+        if (
+          meta &&
+          typeof meta === "object" &&
+          typeof meta.arc_id === "string" &&
+          typeof meta.title === "string" &&
+          Array.isArray(meta.unit_ids) &&
+          meta.unit_ids.length >= 2 &&
+          typeof meta.beat_index === "number" &&
+          typeof meta.beat_count === "number"
+        ) {
+          cleanPlannedArcs[id] = {
+            arc_id: meta.arc_id,
+            title: meta.title,
+            unit_ids: meta.unit_ids.filter((x): x is string => typeof x === "string" && Boolean(x)),
+            beat_index: meta.beat_index,
+            beat_count: meta.beat_count,
+          };
+        }
+      }
+    }
+
     return {
       version: 2,
       migratedLegacy: true,
@@ -529,11 +592,40 @@ function hydratePractice(userId: string): Partial<PersistedPractice> | null {
       sittingRetriedIds: cleanIdList(parsed?.sittingRetriedIds),
       sittingRetryIds: cleanIdList(parsed?.sittingRetryIds),
       sittingPlannedRoles: cleanPlannedRoles,
+      sittingPlannedFormats: cleanPlannedFormats,
+      sittingPlannedArcs: cleanPlannedArcs,
       recentSittingUnitIds: cleanIdList(parsed?.recentSittingUnitIds).slice(0, 16),
     };
   } catch {
     return null;
   }
+}
+
+function extractArcMapFromSlots(slots: readonly PlannedSittingSlot[]): Record<string, SittingArcSlotMeta> {
+  const byArc = new Map<string, PlannedSittingSlot[]>();
+  for (const slot of slots) {
+    if (!slot.arc_id) continue;
+    const arr = byArc.get(slot.arc_id) ?? [];
+    arr.push(slot);
+    byArc.set(slot.arc_id, arr);
+  }
+  const out: Record<string, SittingArcSlotMeta> = {};
+  for (const [arcId, group] of byArc) {
+    if (group.length < 2) continue;
+    const sorted = [...group].sort((a, b) => (a.arc_beat_index ?? 0) - (b.arc_beat_index ?? 0));
+    const unitIds = sorted.map((g) => g.unit_id);
+    const title = sorted[0]!.arc_title ?? sorted[0]!.cluster;
+    for (let i = 0; i < sorted.length; i++) {
+      out[sorted[i]!.unit_id] = {
+        arc_id: arcId,
+        title,
+        unit_ids: unitIds,
+        beat_index: i,
+        beat_count: sorted.length,
+      };
+    }
+  }
+  return out;
 }
 
 export interface PracticeStore {
@@ -558,6 +650,9 @@ export interface PracticeStore {
   isManualPractice(unitId: string): boolean;
   isRetryUnit(unitId: string): boolean;
   plannedRoleForUnit(unitId: string): "standalone" | "preliminary" | "none" | null;
+  plannedFormatForUnit(unitId: string): RepModality | null;
+  plannedArcForUnit(unitId: string): SittingArcSlotMeta | null;
+  allSittingArcUnitIds(): string[];
   allowSynthesisForUnit(unitId: string): boolean;
   sidebarLabel(u: QueueUnit): string;
   rememberPrompt(unitId: string, prompt: string): void;
@@ -634,6 +729,8 @@ export function createPracticeStore(userId: string, opts: { autoLoad?: boolean }
     sittingRetriedIds: initialRetried,
     sittingRetryIds: initialRetry,
     sittingPlannedRoles: saved?.sittingPlannedRoles ?? {},
+    sittingPlannedFormats: saved?.sittingPlannedFormats ?? {},
+    sittingPlannedArcs: saved?.sittingPlannedArcs ?? {},
     serverPlannedSitting: [],
     recentSittingUnitIds: saved?.recentSittingUnitIds ?? [],
     manualPracticeUnitId: null,
@@ -750,6 +847,8 @@ export function createPracticeStore(userId: string, opts: { autoLoad?: boolean }
     if (ids.length < 2) return [];
     const run: string[] = [];
     for (const id of ids) {
+      // Never swallow an arc beat into the standalone warm-up deck.
+      if (state.sittingPlannedArcs[id]) break;
       const planned = state.sittingPlannedRoles[id];
       const sess = state.sessions[id];
       const rep = sess?.rep;
@@ -826,6 +925,8 @@ export function createPracticeStore(userId: string, opts: { autoLoad?: boolean }
         sittingRetriedIds: Object.keys(snap.sittingRetriedIds),
         sittingRetryIds: Object.keys(snap.sittingRetryIds),
         sittingPlannedRoles: snap.sittingPlannedRoles,
+        sittingPlannedFormats: snap.sittingPlannedFormats,
+        sittingPlannedArcs: snap.sittingPlannedArcs,
         recentSittingUnitIds: snap.recentSittingUnitIds.slice(0, 16),
       };
       return JSON.stringify(payload);
@@ -856,10 +957,16 @@ export function createPracticeStore(userId: string, opts: { autoLoad?: boolean }
   const isRetryUnit = (unitId: string): boolean => Boolean(state.sittingRetryIds[unitId]);
   const plannedRoleForUnit = (unitId: string): "standalone" | "preliminary" | "none" | null =>
     state.sittingPlannedRoles[unitId] ?? null;
+  const plannedFormatForUnit = (unitId: string): RepModality | null =>
+    state.sittingPlannedFormats[unitId] ?? null;
+  const plannedArcForUnit = (unitId: string): SittingArcSlotMeta | null =>
+    state.sittingPlannedArcs[unitId] ?? null;
+  const allSittingArcUnitIds = (): string[] => Object.keys(state.sittingPlannedArcs);
   const allowSynthesisForUnit = (unitId: string): boolean => {
     if (!state.sittingId || !state.sittingIds.includes(unitId)) return false;
     if (isManualPractice(unitId) || isRetryUnit(unitId)) return false;
     if (state.sittingPlannedRoles[unitId] === "standalone") return false;
+    if (state.sittingPlannedArcs[unitId]) return false;
     if (warmupDeckUnitIds().includes(unitId)) return false;
     // Cap synthesis combos at <= 2 per sitting so individual retrieval remains primary.
     let synthCount = 0;
@@ -1348,10 +1455,21 @@ export function createPracticeStore(userId: string, opts: { autoLoad?: boolean }
       if (nextIn !== null) item.next_in_ms = nextIn;
     }
     if (extraCreditedIds && extraCreditedIds.length > 0) {
+      const creditedSet = new Set(extraCreditedIds);
       for (const cid of extraCreditedIds) {
         if (!cid || cid === unitId) continue;
         const extra = s.queue.find((u) => u.unit_id === cid);
         if (extra) extra.due = false;
+        // Protect unstarted 2-beat arcs from being torn in half by downward DAG credit:
+        // do not silently skip Beat 0 while its Beat 1 partner remains uncredited and unplayed.
+        const cidArc = s.sittingPlannedArcs[cid];
+        if (
+          cidArc &&
+          cidArc.beat_index === 0 &&
+          cidArc.unit_ids.some((aid) => aid !== cid && !creditedSet.has(aid) && !s.sittingCompletedIds[aid])
+        ) {
+          continue;
+        }
         // Only mark committed sitting slots that were actually rescheduled indirectly (never inflate count).
         if (s.sittingIds.includes(cid) && !s.sittingCompletedIds[cid] && !s.sittingPracticedIds[cid]) {
           delete s.sittingRetryIds[cid];
@@ -1364,21 +1482,35 @@ export function createPracticeStore(userId: string, opts: { autoLoad?: boolean }
     }
     // Bounded mid-sitting adaptation (order only; `sittingIds` membership and hairline ticks stay frozen):
     // After a miss, if an unstarted pending slot in `sittingOrder` is a direct `rests_on` prerequisite
-    // of the missed unit, pull it forward to the front of remaining unstarted slots.
+    // of the missed unit, pull it forward to the front of remaining unstarted slots (keeping any
+    // unstarted planned arc contiguous rather than tearing Beat 0 out of Beat 1).
     if (grade === "again" && inSitting) {
       const missedPrereqs = new Set(byId.get(unitId)?.rests_on ?? []);
       if (missedPrereqs.size > 0) {
         const curOrder = s.sittingOrder.length > 0 ? s.sittingOrder : s.sittingIds;
-        const pullIds = curOrder.filter(
-          (id) =>
-            id !== unitId &&
-            missedPrereqs.has(id) &&
-            !s.sittingCompletedIds[id] &&
-            !s.sittingPracticedIds[id] &&
-            !s.sittingRetryIds[id],
-        );
+        const isPendingUnstarted = (id: string) =>
+          id !== unitId &&
+          !s.sittingCompletedIds[id] &&
+          !s.sittingPracticedIds[id] &&
+          !s.sittingRetryIds[id];
+        const pullIds: string[] = [];
+        const pullSet = new Set<string>();
+        for (const id of curOrder) {
+          if (pullSet.has(id) || !missedPrereqs.has(id) || !isPendingUnstarted(id)) continue;
+          const arcMeta = s.sittingPlannedArcs[id];
+          if (arcMeta && arcMeta.unit_ids.every((aid) => isPendingUnstarted(aid) && curOrder.includes(aid))) {
+            for (const aid of arcMeta.unit_ids) {
+              if (!pullSet.has(aid)) {
+                pullSet.add(aid);
+                pullIds.push(aid);
+              }
+            }
+          } else {
+            pullSet.add(id);
+            pullIds.push(id);
+          }
+        }
         if (pullIds.length > 0) {
-          const pullSet = new Set(pullIds);
           s.sittingOrder = [...pullIds, ...curOrder.filter((id) => !pullSet.has(id))];
         }
       }
@@ -1535,16 +1667,25 @@ export function createPracticeStore(userId: string, opts: { autoLoad?: boolean }
       .slice(0, cap);
     let fallbackBatch: string[];
     const nextPlannedRoles: Record<string, "standalone" | "preliminary" | "none"> = {};
+    const nextPlannedFormats: Record<string, RepModality> = {};
+    let nextPlannedArcs: Record<string, SittingArcSlotMeta> = {};
     if (plannedFresh.length > 0) {
       fallbackBatch = plannedFresh.map((slot) => slot.unit_id);
-      for (const slot of plannedFresh) nextPlannedRoles[slot.unit_id] = slot.planned_role;
+      for (const slot of plannedFresh) {
+        nextPlannedRoles[slot.unit_id] = slot.planned_role;
+        nextPlannedFormats[slot.unit_id] = slot.modality;
+      }
+      nextPlannedArcs = extractArcMapFromSlots(plannedFresh);
       if (fallbackBatch.length < cap) {
         const already = new Set(fallbackBatch);
         const remainingDue = snap.queue.filter(
           (u) => u.due && !snap.sittingCompletedIds[u.unit_id] && !already.has(u.unit_id),
         );
         const extra = pickInterleavedBatch(remainingDue, cap - fallbackBatch.length);
-        for (const id of extra) nextPlannedRoles[id] = "none";
+        for (const id of extra) {
+          nextPlannedRoles[id] = "none";
+          nextPlannedFormats[id] = "direct";
+        }
         fallbackBatch = [...fallbackBatch, ...extra];
       }
     } else {
@@ -1567,6 +1708,8 @@ export function createPracticeStore(userId: string, opts: { autoLoad?: boolean }
       s.sittingRescheduledIds = {};
       s.sittingReconstructed = [];
       s.sittingPlannedRoles = nextPlannedRoles;
+      s.sittingPlannedFormats = nextPlannedFormats;
+      s.sittingPlannedArcs = nextPlannedArcs;
       s.sittingIds = fallbackBatch;
       s.sittingOrder = [...fallbackBatch];
       s.stage = fallbackBatch[0] ? { kind: "unit", unitId: fallbackBatch[0] } : { kind: "explore" };
@@ -1604,6 +1747,8 @@ export function createPracticeStore(userId: string, opts: { autoLoad?: boolean }
         s.sittingRescheduledIds = {};
         s.sittingReconstructed = [];
         s.sittingPlannedRoles = {};
+        s.sittingPlannedFormats = {};
+        s.sittingPlannedArcs = {};
         s.sittingIds = batch;
         s.sittingOrder = [...batch];
         s.stage = { kind: "unit", unitId: batch[0]! };
@@ -1689,9 +1834,16 @@ export function createPracticeStore(userId: string, opts: { autoLoad?: boolean }
         typeof window !== "undefined" &&
         typeof window.matchMedia === "function" &&
         window.matchMedia(COMPACT_VIEWPORT_QUERY).matches;
+      const firstArc = Object.values(snapNow.sittingPlannedArcs)[0];
       const res = await fetchDrillQueue(ctrl.signal, committedIds, {
         recentIds: snapNow.recentSittingUnitIds,
         compact: isCompactViewport,
+        ...(committedIds.length > 0 && Object.keys(snapNow.sittingPlannedFormats).length > 0
+          ? { plannedFormats: snapNow.sittingPlannedFormats }
+          : {}),
+        ...(committedIds.length > 0 && firstArc
+          ? { arcId: firstArc.arc_id, arcTitle: firstArc.title, arcUnitIds: firstArc.unit_ids }
+          : {}),
       });
       if (disposed || seq !== queueSeq || ctrl.signal.aborted) return;
       const shouldSelectInitial = Boolean(opts.selectInitial) || pendingSelectInitial;
@@ -1742,6 +1894,8 @@ export function createPracticeStore(userId: string, opts: { autoLoad?: boolean }
         if (s.sittingIds.length === 0) {
           const initialSitting: string[] = [];
           const plannedRoles: Record<string, "standalone" | "preliminary" | "none"> = {};
+          const plannedFormats: Record<string, RepModality> = {};
+          const plannedSlotsUsed: PlannedSittingSlot[] = [];
           const serverPlan = Array.isArray(res.planned_sitting) ? res.planned_sitting : [];
           if (serverPlan.length > 0) {
             for (const slot of serverPlan) {
@@ -1750,6 +1904,8 @@ export function createPracticeStore(userId: string, opts: { autoLoad?: boolean }
               if (qItem?.due && !s.sittingCompletedIds[slot.unit_id]) {
                 initialSitting.push(slot.unit_id);
                 plannedRoles[slot.unit_id] = slot.planned_role;
+                plannedFormats[slot.unit_id] = slot.modality;
+                plannedSlotsUsed.push(slot);
               }
             }
           }
@@ -1762,10 +1918,13 @@ export function createPracticeStore(userId: string, opts: { autoLoad?: boolean }
             }
           }
           if (initialSitting.length > 0) {
+            const plannedArcs = extractArcMapFromSlots(plannedSlotsUsed);
             s.sittingId = uuidv7();
             s.sittingIds = initialSitting;
             s.sittingOrder = [...initialSitting];
             s.sittingPlannedRoles = plannedRoles;
+            s.sittingPlannedFormats = plannedFormats;
+            s.sittingPlannedArcs = plannedArcs;
             s.sittingDirectCompletions = 0;
             s.sittingRetryMinCompletions = {};
             clearedStale = true;
@@ -1832,6 +1991,9 @@ export function createPracticeStore(userId: string, opts: { autoLoad?: boolean }
                 prompt: a.prompt,
                 ...(a.prompt_setup ? { prompt_setup: a.prompt_setup } : {}),
                 ...(a.prompt_requests ? { prompt_requests: a.prompt_requests } : {}),
+                ...(a.deliverable ? { deliverable: a.deliverable } : {}),
+                ...(a.artifact ? { artifact: a.artifact } : {}),
+                ...(a.arc ? { arc: a.arc } : {}),
                 ...(a.modality ? { modality: a.modality } : {}),
                 ...(a.starter ? { starter: a.starter } : {}),
                 ...(a.bundled_unit_ids && a.bundled_unit_ids.length > 0 ? { bundled_unit_ids: a.bundled_unit_ids } : {}),
@@ -2417,6 +2579,9 @@ export function createPracticeStore(userId: string, opts: { autoLoad?: boolean }
     isManualPractice,
     isRetryUnit,
     plannedRoleForUnit,
+    plannedFormatForUnit,
+    plannedArcForUnit,
+    allSittingArcUnitIds,
     allowSynthesisForUnit,
     sidebarLabel,
     rememberPrompt,

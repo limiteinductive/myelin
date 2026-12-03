@@ -1,6 +1,8 @@
-import type { Depth, State, Unit } from "@myelin/core";
+import { isIndependentProductionProbe, type Depth, type State, type Unit } from "@myelin/core";
 import {
   decideMcqRole,
+  getFillStepsEligibility,
+  getSpotFlawEligibility,
   hasPendingMcqProductionCheck,
   isScoreDue,
   pickDrillDepth,
@@ -18,6 +20,41 @@ export interface PlannedSittingSlot {
   planned_role: "standalone" | "preliminary" | "none";
   depth: Depth;
   modality: RepModality;
+  arc_id?: string;
+  arc_title?: string;
+  arc_beat_index?: number;
+  arc_beat_count?: number;
+}
+
+export interface PlannedArc {
+  arc_id: string;
+  title: string;
+  cluster: string;
+  unit_ids: string[];
+  beats: PlannedSittingSlot[];
+}
+
+export function extractPlannedArcs(slots: readonly PlannedSittingSlot[]): PlannedArc[] {
+  const byId = new Map<string, PlannedSittingSlot[]>();
+  for (const s of slots) {
+    if (!s.arc_id) continue;
+    const list = byId.get(s.arc_id) ?? [];
+    list.push(s);
+    byId.set(s.arc_id, list);
+  }
+  const out: PlannedArc[] = [];
+  for (const [arc_id, beats] of byId) {
+    if (beats.length < 2) continue;
+    const sorted = [...beats].sort((a, b) => (a.arc_beat_index ?? 0) - (b.arc_beat_index ?? 0));
+    out.push({
+      arc_id,
+      title: sorted[0]!.arc_title ?? sorted[0]!.cluster,
+      cluster: sorted[0]!.cluster,
+      unit_ids: sorted.map((b) => b.unit_id),
+      beats: sorted,
+    });
+  }
+  return out;
 }
 
 export interface PlanSittingOptions {
@@ -323,16 +360,7 @@ export function rankDrillCandidates(
 function getDirectProductionProbes(u: Unit, state: State) {
   return u.evidence
     .map((id) => state.evidence[id])
-    .filter(
-      (ev): ev is NonNullable<typeof ev> =>
-        Boolean(
-          ev &&
-            ev.source === "probe" &&
-            ev.modality !== "mcq" &&
-            !ev.companion_credit &&
-            ev.grade !== null,
-        ),
-    )
+    .filter((ev): ev is NonNullable<typeof ev> => isIndependentProductionProbe(ev))
     .sort((a, b) => a.at - b.at || a.seq - b.seq);
 }
 
@@ -399,9 +427,243 @@ export function selectSynthesisCompanion(
   return best?.unit ?? null;
 }
 
+function isCanonicalArcCluster(cluster: string): boolean {
+  return Boolean(cluster && !cluster.startsWith("auto:") && !cluster.startsWith("unit:"));
+}
+
+function formatArcTitle(cluster: string, units: readonly Unit[]): string {
+  // Prefer the cleanest original casing from the cluster's units if available.
+  const norm = cluster.trim().toLowerCase();
+  for (const u of units) {
+    const raw = (u.topic ?? "").trim();
+    if (raw && raw.toLowerCase().replace(/\s+/g, " ") === norm) return raw;
+  }
+  return cluster
+    .split(/\s+/)
+    .map((w) => (w === "mup" ? "μP" : w.length <= 3 ? w.toUpperCase() : w[0]!.toUpperCase() + w.slice(1)))
+    .join(" ");
+}
+
+function isStructuredProductionModality(m: RepModality): boolean {
+  return m === "fill_steps" || m === "spot_flaw" || m === "faded_skeleton" || m === "fix_bug";
+}
+
+function isFillLikeModality(m: RepModality): boolean {
+  return m === "fill_steps" || m === "faded_skeleton";
+}
+
+function isOpenProductionModality(m: RepModality): boolean {
+  return m === "direct" || m === "contrast";
+}
+
+/**
+ * Upgrades eligible production slots with sitting-level format rhythm (`fill_steps` / `spot_flaw`)
+ * AFTER due-unit and depth selection, while strictly protecting units that owe an independent
+ * cold production check after an MCQ and keeping enough independent open-response slots.
+ */
+function assignSittingFormatRhythm(
+  slots: PlannedSittingSlot[],
+  unitById: ReadonlyMap<string, Unit>,
+  state: State,
+): void {
+  const prodSlots = slots.filter((s) => s.planned_role !== "standalone");
+  const totalProd = prodSlots.length;
+  if (totalProd === 0) return;
+
+  // Preserve at least 2 independent open-response cards when the sitting has >=4 production slots.
+  const minOpen = totalProd >= 4 ? 2 : totalProd >= 2 ? 1 : 0;
+  const maxStructured = Math.max(0, Math.min(totalProd >= 5 ? 2 : totalProd >= 3 ? 1 : 0, totalProd - minOpen));
+
+  // Normalize any pre-existing scaffolded slots (`faded_skeleton` / `fix_bug`) so pending post-MCQ checks
+  // always get independent open production and a code-heavy sitting never becomes all skeletons.
+  let fillAssigned = 0;
+  let structuredAssigned = 0;
+  for (const slot of prodSlots) {
+    const u = unitById.get(slot.unit_id);
+    if (slot.modality === "faded_skeleton" && u && hasPendingMcqProductionCheck(u, state)) {
+      slot.modality = "direct";
+      continue;
+    }
+    if (isStructuredProductionModality(slot.modality)) {
+      const wouldExceedFill = isFillLikeModality(slot.modality) && fillAssigned >= 1;
+      const wouldExceedMax = structuredAssigned >= maxStructured;
+      if (wouldExceedFill || wouldExceedMax) {
+        slot.modality = "direct";
+      } else {
+        structuredAssigned++;
+        if (isFillLikeModality(slot.modality)) fillAssigned++;
+      }
+    }
+  }
+
+  const candidates = prodSlots.filter((s) => s.planned_role === "none" && s.modality === "direct");
+  if (candidates.length === 0 || maxStructured === 0) return;
+
+  let spotFlawAssigned = prodSlots.filter((s) => s.modality === "spot_flaw" || s.modality === "fix_bug").length;
+  let openCount = prodSlots.filter((s) => isOpenProductionModality(s.modality)).length;
+
+  const canTakeScaffolded = (u: Unit, depth: Depth, modality: "fill_steps" | "spot_flaw"): boolean => {
+    // Never satisfy a pending post-MCQ cold production check with a scaffolded card.
+    if (hasPendingMcqProductionCheck(u, state)) {
+      // Only `spot_flaw` at recall/explain counts as independent diagnostic production.
+      if (modality === "fill_steps") return false;
+      if (depth === "rebuild" || depth === "use") return false;
+    }
+    return true;
+  };
+
+  // Pass 1: assign up to 1 crisp `fill_steps` card on an eligible symbolic/code unit.
+  for (const slot of candidates) {
+    if (structuredAssigned >= maxStructured || fillAssigned >= 1 || openCount <= minOpen) break;
+    const u = unitById.get(slot.unit_id);
+    if (!u) continue;
+    const elig = getFillStepsEligibility(u, slot.depth);
+    if (elig.eligible && canTakeScaffolded(u, slot.depth, "fill_steps")) {
+      slot.modality = "fill_steps";
+      fillAssigned++;
+      structuredAssigned++;
+      openCount--;
+    }
+  }
+
+  // Pass 2: assign `spot_flaw` on remaining eligible conceptual/mechanism/derivation/code slots.
+  for (const slot of candidates) {
+    if (structuredAssigned >= maxStructured || spotFlawAssigned >= 2 || openCount <= minOpen) break;
+    if (slot.modality !== "direct") continue;
+    const u = unitById.get(slot.unit_id);
+    if (!u) continue;
+    const elig = getSpotFlawEligibility(u, slot.depth);
+    if (elig.eligible && canTakeScaffolded(u, slot.depth, "spot_flaw")) {
+      slot.modality = "spot_flaw";
+      spotFlawAssigned++;
+      structuredAssigned++;
+      openCount--;
+    }
+  }
+}
+
+/**
+ * Forms at most ONE two-beat Connected Mini-Arc among prerequisite-ready, non-standalone,
+ * non-preliminary production slots sharing a real canonical cluster (never `auto:*` or `unit:*`).
+ * Ensures topological ordering (`rests_on` prereq first) and format contrast between Beat 0 and Beat 1.
+ */
+function formTwoBeatArc(
+  productionSlots: PlannedSittingSlot[],
+  unitById: ReadonlyMap<string, Unit>,
+  state: State,
+  scores: Map<string, RwkvUnitScore>,
+): void {
+  const eligible = productionSlots.filter((s) => s.planned_role === "none" && isCanonicalArcCluster(s.cluster));
+  if (eligible.length < 2) return;
+
+  const isWeak = (u: Unit): boolean => {
+    const s = scores.get(u.id);
+    return !s || s.reviews === 0 || s.p_imm < 0.85;
+  };
+
+  // Group eligible slots by canonical cluster.
+  const byCluster = new Map<string, PlannedSittingSlot[]>();
+  for (const s of eligible) {
+    const arr = byCluster.get(s.cluster) ?? [];
+    arr.push(s);
+    byCluster.set(s.cluster, arr);
+  }
+
+  let chosenPair: [PlannedSittingSlot, PlannedSittingSlot] | null = null;
+  let chosenCluster = "";
+  let bestPairScore = -1;
+
+  for (const [cluster, group] of byCluster) {
+    if (group.length < 2) continue;
+    for (let i = 0; i < group.length; i++) {
+      for (let j = i + 1; j < group.length; j++) {
+        const a = group[i]!;
+        const b = group[j]!;
+        const ua = unitById.get(a.unit_id);
+        const ub = unitById.get(b.unit_id);
+        if (!ua || !ub) continue;
+        const pairIds = new Set([ua.id, ub.id]);
+        // Both units must be prerequisite-ready (no weak prereq outside the pair itself).
+        const blockedExternal = (u: Unit) =>
+          u.rests_on.some((pid) => {
+            if (pairIds.has(pid)) return false;
+            const p = state.units[pid];
+            return Boolean(p && p.status === "active" && !p.observe_only && isWeak(p));
+          });
+        if (blockedExternal(ua) || blockedExternal(ub)) continue;
+
+        // Topological order if one rests on the other.
+        const bRestsOnA = ub.rests_on.includes(ua.id);
+        const aRestsOnB = ua.rests_on.includes(ub.id);
+        if (aRestsOnB && bRestsOnA) continue;
+        const [first, second]: [PlannedSittingSlot, PlannedSittingSlot] = aRestsOnB
+          ? [b, a]
+          : bRestsOnA
+            ? [a, b]
+            : a.modality !== "direct" && b.modality === "direct"
+              ? [a, b]
+              : b.modality !== "direct" && a.modality === "direct"
+                ? [b, a]
+                : [a, b];
+
+        let pairScore = 10;
+        if (bRestsOnA || aRestsOnB) pairScore += 15;
+        if (first.modality !== second.modality) pairScore += 12;
+        if (first.modality === "spot_flaw" || first.modality === "fill_steps") pairScore += 8;
+        if (group.length >= 2) pairScore += Math.min(4, group.length);
+
+        if (pairScore > bestPairScore) {
+          bestPairScore = pairScore;
+          chosenPair = [first, second];
+          chosenCluster = cluster;
+        }
+      }
+    }
+  }
+
+  if (!chosenPair) return;
+  const [beat0, beat1] = chosenPair;
+  // Encourage format contrast across the 2 beats ONLY within sitting structured-format caps and open-slot floors.
+  if (beat0.modality === "direct" && beat1.modality === "direct") {
+    const totalProd = productionSlots.length;
+    const minOpen = totalProd >= 4 ? 2 : totalProd >= 2 ? 1 : 0;
+    const maxStructured = Math.max(0, Math.min(totalProd >= 5 ? 2 : totalProd >= 3 ? 1 : 0, totalProd - minOpen));
+    const structuredCount = productionSlots.filter((s) => isStructuredProductionModality(s.modality)).length;
+    const fillCount = productionSlots.filter((s) => isFillLikeModality(s.modality)).length;
+    const openCount = productionSlots.filter((s) => isOpenProductionModality(s.modality)).length;
+    const u0 = unitById.get(beat0.unit_id);
+    if (u0 && structuredCount < maxStructured && openCount > minOpen) {
+      const pending = hasPendingMcqProductionCheck(u0, state);
+      const fillElig = getFillStepsEligibility(u0, beat0.depth);
+      const flawElig = getSpotFlawEligibility(u0, beat0.depth);
+      if (fillElig.eligible && !pending && fillCount < 1) {
+        beat0.modality = "fill_steps";
+      } else if (flawElig.eligible && (!pending || beat0.depth === "explain" || beat0.depth === "recall")) {
+        beat0.modality = "spot_flaw";
+      }
+    }
+  }
+
+  const u0 = unitById.get(beat0.unit_id);
+  const u1 = unitById.get(beat1.unit_id);
+  const arcTitle = formatArcTitle(chosenCluster, [u0, u1].filter((u): u is Unit => Boolean(u)));
+  // Include full unit IDs so same-timestamp UUIDv7 pairs in the same cluster can never collide.
+  const arcId = `arc:${chosenCluster.replace(/[^a-z0-9]+/g, "-").slice(0, 24)}:${beat0.unit_id}_${beat1.unit_id}`;
+
+  beat0.arc_id = arcId;
+  beat0.arc_title = arcTitle;
+  beat0.arc_beat_index = 0;
+  beat0.arc_beat_count = 2;
+
+  beat1.arc_id = arcId;
+  beat1.arc_title = arcTitle;
+  beat1.arc_beat_index = 1;
+  beat1.arc_beat_count = 2;
+}
+
 /**
  * Orders a list of slots to alternate clusters (`A -> B -> A -> B`) while respecting
- * in-list `rests_on` prerequisites whenever possible.
+ * in-list `rests_on` prerequisites and keeping any planned arc beats strictly contiguous.
  */
 function orderSlotsCoherently(
   slots: PlannedSittingSlot[],
@@ -409,6 +671,39 @@ function orderSlotsCoherently(
 ): PlannedSittingSlot[] {
   if (slots.length <= 1) return slots;
   const inBatch = new Set(slots.map((s) => s.unit_id));
+
+  // Group contiguous arc slots into macro-items so `A -> B -> A -> B` never splits a planned arc.
+  type MacroItem = {
+    slots: PlannedSittingSlot[];
+    cluster: string;
+    isArc: boolean;
+    hasPreliminary: boolean;
+  };
+  const arcGroups = new Map<string, PlannedSittingSlot[]>();
+  const macroItems: MacroItem[] = [];
+  for (const s of slots) {
+    if (s.arc_id) {
+      const list = arcGroups.get(s.arc_id) ?? [];
+      list.push(s);
+      arcGroups.set(s.arc_id, list);
+    } else {
+      macroItems.push({
+        slots: [s],
+        cluster: s.cluster,
+        isArc: false,
+        hasPreliminary: s.planned_role === "preliminary",
+      });
+    }
+  }
+  for (const list of arcGroups.values()) {
+    const sorted = [...list].sort((a, b) => (a.arc_beat_index ?? 0) - (b.arc_beat_index ?? 0));
+    macroItems.push({
+      slots: sorted,
+      cluster: sorted[0]!.cluster,
+      isArc: true,
+      hasPreliminary: sorted.some((s) => s.planned_role === "preliminary"),
+    });
+  }
 
   // Count clusters to identify primary A / B anchor clusters for soft coherence.
   const clusterCounts = new Map<string, number>();
@@ -421,41 +716,59 @@ function orderSlotsCoherently(
     .map(([c]) => c);
   const anchorSet = new Set(topClusters);
 
-  const remaining = [...slots];
+  const remaining = [...macroItems];
   const out: PlannedSittingSlot[] = [];
   const placed = new Set<string>();
   let prevCluster = "";
+  let prevModality: RepModality | "" = "";
 
-  const hasUnplacedInBatchPrereq = (slot: PlannedSittingSlot): boolean => {
-    const u = unitById.get(slot.unit_id);
-    if (!u) return false;
-    return u.rests_on.some((pid) => inBatch.has(pid) && !placed.has(pid));
+  const hasUnplacedExternalPrereq = (item: MacroItem): boolean => {
+    const ownIds = new Set(item.slots.map((s) => s.unit_id));
+    for (const slot of item.slots) {
+      const u = unitById.get(slot.unit_id);
+      if (!u) continue;
+      if (u.rests_on.some((pid) => inBatch.has(pid) && !ownIds.has(pid) && !placed.has(pid))) {
+        return true;
+      }
+    }
+    return false;
   };
 
   while (remaining.length > 0) {
-    // Prefer unblocked candidates first; fall back to all remaining if cyclic.
-    const unblocked = remaining.filter((s) => !hasUnplacedInBatchPrereq(s));
+    const unblocked = remaining.filter((item) => !hasUnplacedExternalPrereq(item));
     const pool = unblocked.length > 0 ? unblocked : remaining;
 
-    let chosen: PlannedSittingSlot | undefined;
-    // 1. Prefer an anchor cluster different from prevCluster (soft A <-> B alternation).
-    if (prevCluster) {
-      chosen = pool.find((s) => anchorSet.has(s.cluster) && s.cluster !== prevCluster);
+    let chosen: MacroItem | undefined;
+    // Place preliminary gate ahead of arcs when unblocked so arcs run cleanly after Warm-up Deck & preliminary gates.
+    if (out.length === 0) {
+      chosen = pool.find((item) => item.hasPreliminary);
     }
-    // 2. Otherwise prefer any cluster different from prevCluster (prevents sibling leakage).
+    // Prefer alternating cluster AND avoiding identical consecutive heavy `direct` cards when possible.
     if (!chosen && prevCluster) {
-      chosen = pool.find((s) => s.cluster !== prevCluster);
+      chosen = pool.find(
+        (item) =>
+          anchorSet.has(item.cluster) &&
+          item.cluster !== prevCluster &&
+          (prevModality !== "direct" || item.slots[0]!.modality !== "direct"),
+      );
     }
-    // 3. Otherwise prefer an anchor cluster (starts on cluster A cleanly).
+    if (!chosen && prevCluster) {
+      chosen = pool.find((item) => anchorSet.has(item.cluster) && item.cluster !== prevCluster);
+    }
+    if (!chosen && prevCluster) {
+      chosen = pool.find((item) => item.cluster !== prevCluster);
+    }
     if (!chosen && !prevCluster) {
-      chosen = pool.find((s) => anchorSet.has(s.cluster));
+      chosen = pool.find((item) => !item.isArc && anchorSet.has(item.cluster)) ?? pool.find((item) => anchorSet.has(item.cluster));
     }
-    // 4. Fallback to first available in pool.
     if (!chosen) chosen = pool[0]!;
 
-    out.push(chosen);
-    placed.add(chosen.unit_id);
+    for (const s of chosen.slots) {
+      out.push(s);
+      placed.add(s.unit_id);
+    }
     prevCluster = chosen.cluster;
+    prevModality = chosen.slots[chosen.slots.length - 1]!.modality;
     const idx = remaining.indexOf(chosen);
     if (idx >= 0) remaining.splice(idx, 1);
   }
@@ -682,12 +995,18 @@ export function planPracticeSitting(
     modality: m.modality,
   }));
 
-  // Locked sittings keep their exact slot order; fresh sittings lead with warm-up MCQs then coherent A<->B production.
+  // Locked sittings keep their exact slot order; fresh sittings apply format rhythm + optional 2-beat arc,
+  // then lead with warm-up MCQs followed by coherent A<->B production (keeping arc beats contiguous).
   if (opts.lockedSittingIds && opts.lockedSittingIds.length > 0) {
     return plannedSlots;
   }
 
+  assignSittingFormatRhythm(plannedSlots, unitById, state);
+
   const warmups = plannedSlots.filter((s) => s.planned_role === "standalone");
   const production = plannedSlots.filter((s) => s.planned_role !== "standalone");
+  if (production.length >= 3) {
+    formTwoBeatArc(production, unitById, state, scores);
+  }
   return [...orderSlotsCoherently(warmups, unitById), ...orderSlotsCoherently(production, unitById)];
 }

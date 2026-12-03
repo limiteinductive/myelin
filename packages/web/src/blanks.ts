@@ -75,11 +75,20 @@ export function parseStarterBlanks(starter: string): ParsedBlanks {
  * Substitutes learner-filled blank values back into the original starter string.
  * Any empty blank remains `___` so the coach sees exactly which hole(s) were left blank.
  * If the learner ONLY wrote a clarifying question (no blanks filled), returns the question directly.
+ * When `wrapMathFills` is true (for `fill_steps` derivation cards), wraps unwrapped TeX math entries
+ * in `$...$` so settled beats render cleanly via KaTeX instead of raw ASCII `\bar{g}`.
  */
+/** Shared math-expression predicate for both `wrapMathFills` assembly and live KaTeX blank preview. */
+export function isMathFillExpression(raw: string): boolean {
+  const s = raw.trim();
+  return Boolean(s && !s.includes("$") && /[\\^_/*=<>+-]/.test(s));
+}
+
 export function assembleFilledStarter(
   starter: string,
   values: readonly string[],
   extraNote?: string,
+  opts?: { wrapMathFills?: boolean },
 ): string {
   const note = (extraNote ?? "").trim();
   const anyFilled = values.some((v) => v.trim().length > 0);
@@ -88,7 +97,26 @@ export function assembleFilledStarter(
   let idx = 0;
   const filled = starter.replace(BLANK_RE, () => {
     const val = (values[idx++] ?? "").replace(/\s+/g, " ").trim();
-    return val.length > 0 ? val : "___";
+    if (!val) return "___";
+    if (opts?.wrapMathFills && isMathFillExpression(val)) {
+      return `$${val}$`;
+    }
+    return val;
   });
   return note ? `${filled}\n\n${note}` : filled;
+}
+
+/** Extracts learner-only blank entries keyed by hole ID so verbatim quote checks never match printed scaffolding. */
+export function extractHoleEntries(
+  holeIds: readonly string[],
+  values: readonly string[],
+): Record<string, string> {
+  const out: Record<string, string> = {};
+  const count = Math.max(holeIds.length, values.length);
+  for (let i = 0; i < count; i++) {
+    const key = holeIds[i] ?? `h${i + 1}`;
+    const val = (values[i] ?? "").replace(/\s+/g, " ").trim();
+    if (val) out[key] = val;
+  }
+  return out;
 }

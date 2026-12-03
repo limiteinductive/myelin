@@ -70,6 +70,9 @@ export type McqOutcome = z.infer<typeof McqOutcome>;
 export const McqRole = z.enum(["standalone", "preliminary"]);
 export type McqRole = z.infer<typeof McqRole>;
 
+export const EvidenceClass = z.enum(["recognition", "scaffolded", "independent"]);
+export type EvidenceClass = z.infer<typeof EvidenceClass>;
+
 const ProbeRecord = z.object({
   unit_id: Id,
   depth: Depth,
@@ -93,6 +96,8 @@ const ProbeRecord = z.object({
   mcq_choice_id: z.string().optional(),
   /** Optional synthesis companion-credit discriminator: keeps historical `in_context` direct probes untouched. */
   companion_credit: z.literal(true).optional(),
+  /** Optional evidence class: distinguishes recognition, scaffolded/cued production, and independent production. Historical events without this field retain independent semantics unless `modality === "mcq"`. */
+  evidence_class: EvidenceClass.optional(),
 });
 
 /** A later correction ("that was lucky") is a new unit.probed event that names the probe it corrects. */

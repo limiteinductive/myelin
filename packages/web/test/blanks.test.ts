@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { assembleFilledStarter, countStarterBlanks, parseStarterBlanks } from "../src/blanks.js";
+import { assembleFilledStarter, countStarterBlanks, extractHoleEntries, parseStarterBlanks } from "../src/blanks.js";
 
 describe("interactive fill-in-the-blank starter parser", () => {
   const qkNormStarter = [
@@ -41,5 +41,16 @@ describe("interactive fill-in-the-blank starter parser", () => {
     expect(assembleFilledStarter(qkNormStarter, ["", "", "", "", ""], "what does unconstrained gamma mean?")).toBe(
       "what does unconstrained gamma mean?",
     );
+  });
+
+  it("extracts learner-only hole entries separately and wraps unwrapped math fills when requested", () => {
+    const starter = "1. $\\nabla_x L = \\frac{1}{\\sigma}(g - \\bar{g} -$ ___ $\\cdot \\hat{x})$";
+    expect(extractHoleEntries(["h1"], ["\\frac{1}{d}\\sum_k g_k \\hat{x}_k"])).toEqual({
+      h1: "\\frac{1}{d}\\sum_k g_k \\hat{x}_k",
+    });
+    const rendered = assembleFilledStarter(starter, ["\\frac{1}{d}\\sum_k g_k \\hat{x}_k"], "", {
+      wrapMathFills: true,
+    });
+    expect(rendered).toContain("$\\frac{1}{d}\\sum_k g_k \\hat{x}_k$");
   });
 });

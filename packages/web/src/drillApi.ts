@@ -19,6 +19,42 @@ export interface QueueUnit {
   due: boolean;
 }
 
+export type Deliverable = "causal_explanation" | "derivation" | "application" | "short_answer" | "code";
+
+export interface FlawedStep {
+  id: string;
+  text: string;
+}
+
+export type ExerciseArtifact =
+  | {
+      kind: "flawed_steps";
+      style: "derivation" | "code" | "argument";
+      steps: FlawedStep[];
+    }
+  | {
+      kind: "fill_steps";
+      style: "derivation" | "code";
+      lines: string[];
+      holeIds: string[];
+    };
+
+export interface ExerciseArcMeta {
+  arcId: string;
+  title: string;
+  beatIndex: number;
+  beatCount: number;
+  sharedSetup: string;
+  twist?: string;
+}
+
+export interface FlawResult {
+  selected_step_id: string;
+  correct_line: boolean;
+  correct_step_id?: string;
+  correction?: string;
+}
+
 export interface PlannedSittingSlot {
   unit_id: string;
   bucket: "urgency" | "coverage" | "fresh" | "backfill" | "locked";
@@ -26,6 +62,10 @@ export interface PlannedSittingSlot {
   planned_role: "standalone" | "preliminary" | "none";
   depth: Depth;
   modality: RepModality;
+  arc_id?: string;
+  arc_title?: string;
+  arc_beat_index?: number;
+  arc_beat_count?: number;
 }
 
 export interface BundledUnitSummary {
@@ -76,6 +116,9 @@ export interface GateNextStage {
   prompt: string;
   prompt_setup?: string | null;
   prompt_requests?: string[] | null;
+  deliverable?: Deliverable;
+  artifact?: ExerciseArtifact;
+  arc?: ExerciseArcMeta;
   modality: RepModality;
   starter?: string | null;
   gate_summary: GateSummary;
@@ -142,11 +185,20 @@ interface ActiveAttempt {
   prompt: string;
   prompt_setup?: string | null;
   prompt_requests?: string[] | null;
+  deliverable?: Deliverable;
+  artifact?: ExerciseArtifact;
+  arc?: ExerciseArcMeta;
   modality?: RepModality;
   starter?: string | null;
   bundled_unit_ids?: string[];
   bundled_units?: BundledUnitSummary[];
-  mcq?: { role?: McqRole; choices: McqChoice[] };
+  mcq?: {
+    role?: McqRole;
+    premise?: string | null;
+    question?: string | null;
+    choice_kind?: "expression" | "verdict" | "statement" | null;
+    choices: McqChoice[];
+  };
   gate_summary?: GateSummary | null;
   turns: StoredTurnDto[];
   revision?: number;
@@ -235,7 +287,15 @@ export interface ExploreResponse {
   failed?: boolean;
 }
 
-export type RepModality = "direct" | "fix_bug" | "faded_skeleton" | "contrast" | "synthesis" | "mcq";
+export type RepModality =
+  | "direct"
+  | "fix_bug"
+  | "faded_skeleton"
+  | "fill_steps"
+  | "spot_flaw"
+  | "contrast"
+  | "synthesis"
+  | "mcq";
 
 export interface DrillRep {
   unit_id: string;
@@ -248,10 +308,19 @@ export interface DrillRep {
   prompt: string;
   prompt_setup?: string | null;
   prompt_requests?: string[] | null;
+  deliverable?: Deliverable;
+  artifact?: ExerciseArtifact;
+  arc?: ExerciseArcMeta;
   modality?: RepModality;
   attempt_id?: string;
   revision?: number;
-  mcq?: { role?: McqRole; choices: McqChoice[] };
+  mcq?: {
+    role?: McqRole;
+    premise?: string | null;
+    question?: string | null;
+    choice_kind?: "expression" | "verdict" | "statement" | null;
+    choices: McqChoice[];
+  };
   gate_summary?: GateSummary | null;
   starter?: string | null;
   bundled_unit_ids?: string[];
@@ -294,6 +363,7 @@ export interface CheckDrillResponse {
   next_depth?: Depth;
   scheduler: string;
   mcq_result?: McqResult;
+  flaw_result?: FlawResult;
   gate_passed?: boolean;
   gate_transition?: "production";
   next_stage?: GateNextStage;
@@ -659,7 +729,14 @@ export function fetchProgress(
 export function fetchDrillQueue(
   signal?: AbortSignal,
   includeIds?: readonly string[],
-  opts?: { recentIds?: readonly string[]; compact?: boolean },
+  opts?: {
+    recentIds?: readonly string[];
+    compact?: boolean;
+    plannedFormats?: Record<string, RepModality>;
+    arcId?: string | null;
+    arcTitle?: string | null;
+    arcUnitIds?: readonly string[];
+  },
 ): Promise<DrillQueueResponse> {
   const qs = new URLSearchParams();
   const clean = includeIds?.filter(Boolean).slice(0, 32) ?? [];
@@ -667,6 +744,13 @@ export function fetchDrillQueue(
   const recentClean = opts?.recentIds?.filter(Boolean).slice(0, 32) ?? [];
   if (recentClean.length > 0) qs.set("recent_ids", recentClean.join(","));
   if (opts?.compact) qs.set("compact", "1");
+  if (opts?.plannedFormats && Object.keys(opts.plannedFormats).length > 0) {
+    qs.set("planned_formats", JSON.stringify(opts.plannedFormats));
+  }
+  if (opts?.arcId) qs.set("arc_id", opts.arcId);
+  if (opts?.arcTitle) qs.set("arc_title", opts.arcTitle);
+  const arcUnitsClean = opts?.arcUnitIds?.filter(Boolean).slice(0, 2) ?? [];
+  if (arcUnitsClean.length === 2) qs.set("arc_units", arcUnitsClean.join(","));
   const q = qs.toString();
   return req<DrillQueueResponse>(`/api/drill/queue${q ? `?${q}` : ""}`, signal ? { signal } : undefined);
 }
@@ -823,6 +907,12 @@ export function fetchNextDrill(
     retry?: boolean;
     nextIds?: readonly string[];
     plannedRole?: "standalone" | "preliminary" | "none" | null;
+    plannedFormat?: RepModality | null;
+    arcId?: string | null;
+    arcTitle?: string | null;
+    arcUnitIds?: readonly string[] | null;
+    arcFormats?: Record<string, RepModality> | null;
+    excludeSynthesisIds?: readonly string[] | null;
     allowSynthesis?: boolean;
   } = {},
   signal?: AbortSignal,
@@ -836,6 +926,16 @@ export function fetchNextDrill(
   if (opts.manual) qs.set("manual", "1");
   if (opts.retry) qs.set("retry", "1");
   if (opts.plannedRole) qs.set("planned_role", opts.plannedRole);
+  if (opts.plannedFormat) qs.set("planned_format", opts.plannedFormat);
+  if (opts.arcId) qs.set("arc_id", opts.arcId);
+  if (opts.arcTitle) qs.set("arc_title", opts.arcTitle);
+  const arcUnitsClean = opts.arcUnitIds?.filter(Boolean).slice(0, 3) ?? [];
+  if (arcUnitsClean.length >= 2) qs.set("arc_units", arcUnitsClean.join(","));
+  if (opts.arcFormats && Object.keys(opts.arcFormats).length > 0) {
+    qs.set("arc_formats", JSON.stringify(opts.arcFormats));
+  }
+  const excludeSynthClean = opts.excludeSynthesisIds?.filter(Boolean).slice(0, 8) ?? [];
+  if (excludeSynthClean.length > 0) qs.set("exclude_synthesis_ids", excludeSynthClean.join(","));
   if (opts.allowSynthesis) qs.set("allow_synthesis", "1");
   const nextClean = opts.nextIds?.filter(Boolean).slice(0, 6) ?? [];
   if (nextClean.length > 0) qs.set("next_ids", nextClean.join(","));
@@ -863,6 +963,9 @@ export function submitAttemptTurn(
     hints_used?: number;
     revised_attempt?: boolean;
     submitted_starter?: boolean;
+    hole_entries?: Record<string, string>;
+    hole_note?: string;
+    selected_step_id?: string;
     modality?: RepModality;
     bundled_unit_ids?: string[];
   },

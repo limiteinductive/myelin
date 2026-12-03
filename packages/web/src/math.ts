@@ -13,3 +13,20 @@ export function mathHtml(tex: string, display: boolean): string {
   }
   return html;
 }
+
+/** Strict KaTeX render for live preview: returns null on incomplete/invalid TeX instead of flashing error markup. */
+export function tryMathHtml(tex: string): string | null {
+  const s = tex.trim();
+  if (!s) return null;
+  try {
+    return katex.renderToString(s, {
+      displayMode: false,
+      throwOnError: true,
+      output: "htmlAndMathml",
+      trust: false,
+      strict: "ignore",
+    });
+  } catch {
+    return null;
+  }
+}

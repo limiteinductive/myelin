@@ -5742,3 +5742,265 @@ body,
     transition: none;
   }
 }
+
+/* ---------- Practice Format Contrast & Connected Mini-Arcs ---------- */
+
+/* 2x2 / 3-up compact chip grid for crisp Snap MCQ choices (<= 28 visible chars) */
+.v2-mcq-options.is-chip-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 8px;
+  padding: 0 var(--v2-ledger-pad, 22px);
+  border-top: 0;
+}
+/* 4-choice chip grids stay clean 2x2 instead of wrapping 3+1 on medium widths */
+.v2-mcq-options.is-chip-grid:has(> .v2-mcq-option:nth-child(4)) {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+.v2-mcq-options.is-chip-grid .v2-mcq-option {
+  border: 1px solid var(--v2-hairline);
+  border-radius: var(--v2-radius-cell);
+  padding: 10px 12px;
+  min-height: 44px;
+  align-items: center;
+}
+.v2-mcq-options.is-chip-grid .v2-mcq-option + .v2-mcq-option {
+  border-top: 1px solid var(--v2-hairline);
+}
+.v2-mcq-ledger-prompt .v2-prompt-setup {
+  margin-bottom: 6px;
+  font: var(--v2-type-body-sm);
+  color: var(--v2-ink-2);
+}
+.v2-mcq-ledger-prompt .v2-prompt {
+  margin: 0;
+  font: var(--v2-type-body);
+  font-weight: 500;
+  color: var(--v2-ink-1);
+}
+
+/* Deliverable-shaped compact 1-line pad for `short_answer` on Turn 1 */
+.v2-pad.is-short-answer .v2-pad-body {
+  padding-top: 10px;
+  padding-bottom: 8px;
+}
+.v2-pad.is-short-answer .v2-pad-input {
+  min-height: 26px;
+  line-height: 24px;
+}
+
+/* Quiet live KaTeX preview strip beneath active math blank */
+.v2-blank-math-preview {
+  margin: 8px 14px 2px;
+  padding: 6px 10px;
+  border-radius: var(--v2-radius-cell);
+  background: var(--v2-quiet-fill);
+  border: 1px solid var(--v2-hairline-soft);
+  font: var(--v2-type-body-sm);
+  color: var(--v2-ink-2);
+  overflow-x: auto;
+}
+
+/* Spot the Flaw Open-ledger tactile step-picker */
+.v2-flaw-ledger {
+  margin-top: 16px;
+  border-top: 1px solid var(--v2-hairline);
+  border-bottom: 1px solid var(--v2-hairline);
+}
+.v2-flaw-item + .v2-flaw-item {
+  border-top: 1px solid var(--v2-hairline-soft);
+}
+.v2-flaw-step {
+  appearance: none;
+  width: 100%;
+  display: flex;
+  align-items: baseline;
+  gap: 12px;
+  padding: 11px 12px;
+  border: 0;
+  background: transparent;
+  color: var(--v2-ink-1);
+  font: var(--v2-type-body-sm);
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 140ms ease;
+}
+.v2-flaw-ledger.is-code .v2-flaw-text code {
+  font-family: var(--v2-font-mono);
+  font-size: var(--v2-size-body-sm, 0.875rem);
+}
+.v2-flaw-step.is-locked {
+  cursor: default;
+}
+@media (hover: hover) {
+  .v2-flaw-step:not(.is-locked):hover {
+    background: var(--v2-quiet-fill);
+  }
+}
+.v2-flaw-step:focus-visible {
+  outline: 2px solid var(--v2-accent);
+  outline-offset: -2px;
+}
+.v2-flaw-step.is-selected {
+  background: color-mix(in srgb, var(--v2-accent) 10%, transparent);
+}
+.v2-flaw-step.is-confirmed {
+  background: color-mix(in srgb, var(--v2-success) 10%, transparent);
+}
+.v2-flaw-step.is-wrong {
+  background: color-mix(in srgb, var(--v2-warn-ink) 10%, transparent);
+}
+.v2-flaw-num {
+  flex: none;
+  width: 20px;
+  text-align: right;
+  font: var(--v2-type-meta);
+  font-variant-numeric: tabular-nums;
+  color: var(--v2-ink-3);
+}
+.v2-flaw-step.is-selected .v2-flaw-num {
+  color: var(--v2-accent);
+  font-weight: 600;
+}
+.v2-flaw-step.is-confirmed .v2-flaw-num {
+  color: var(--v2-success);
+  font-weight: 600;
+}
+.v2-flaw-step.is-wrong .v2-flaw-num {
+  color: var(--v2-warn-ink);
+  font-weight: 600;
+}
+.v2-flaw-text {
+  min-width: 0;
+  flex: 1;
+  overflow-x: auto;
+}
+.v2-flaw-drawer {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 12px 12px 44px;
+}
+.v2-flaw-input {
+  flex: 1;
+  min-width: 0;
+  height: 36px;
+  padding: 0 11px;
+  border-radius: var(--v2-radius-cell);
+  border: 1px solid var(--v2-hairline);
+  background: var(--v2-surface);
+  color: var(--v2-ink-1);
+  font: var(--v2-type-body-sm);
+}
+.v2-flaw-input:focus {
+  outline: none;
+  border-color: var(--v2-accent);
+}
+.v2-flaw-submit {
+  flex: none;
+  height: 36px;
+  padding: 0 14px;
+}
+.v2-flaw-foot {
+  display: flex;
+  justify-content: flex-end;
+  padding: 8px 0 4px;
+}
+
+/* Connected Mini-Arc stationary Shared Setup header */
+.v2-arc-header {
+  margin-bottom: 16px;
+  border: 1px solid var(--v2-hairline);
+  border-radius: var(--v2-radius);
+  background: var(--v2-quiet-fill);
+  overflow: hidden;
+}
+.v2-arc-head-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px 6px 8px;
+}
+.v2-arc-toggle {
+  appearance: none;
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 6px;
+  border: 0;
+  border-radius: var(--v2-radius-cell);
+  background: transparent;
+  text-align: left;
+  cursor: pointer;
+  user-select: none;
+}
+.v2-arc-toggle:focus-visible {
+  outline: 2px solid var(--v2-accent);
+  outline-offset: -2px;
+}
+.v2-arc-toggle[aria-expanded="true"] > .v2-exp-fold-chev {
+  transform: rotate(90deg);
+}
+.v2-arc-title {
+  font: var(--v2-type-meta);
+  font-weight: 600;
+  letter-spacing: var(--v2-track-meta);
+  color: var(--v2-ink-2);
+}
+.v2-arc-pips {
+  margin-left: auto;
+}
+.v2-arc-setup {
+  padding: 0 14px 12px;
+  border-top: 1px solid var(--v2-hairline-soft);
+  padding-top: 10px;
+  font: var(--v2-type-body-sm);
+  color: var(--v2-ink-2);
+}
+.v2-arc-setup p:last-child {
+  margin-bottom: 0;
+}
+.v2-arc-peek {
+  padding: 10px 14px 12px;
+  border-top: 1px solid var(--v2-hairline-soft);
+  background: var(--v2-surface);
+  font: var(--v2-type-body-sm);
+}
+.v2-arc-peek-q {
+  color: var(--v2-ink-2);
+  margin-bottom: 4px;
+}
+.v2-arc-peek-a {
+  color: var(--v2-ink-1);
+  font-weight: 500;
+  margin-bottom: 4px;
+}
+.v2-arc-peek-v {
+  color: var(--v2-ink-3);
+}
+@media (max-width: 600px) {
+  .v2-flaw-drawer {
+    padding-left: 12px;
+  }
+  .v2-mcq-options.is-chip-grid {
+    grid-template-columns: 1fr;
+    padding: 0 var(--v2-ledger-pad, 16px);
+  }
+  .v2-mcq-options.is-chip-grid:has(> .v2-mcq-option:nth-child(4)) {
+    grid-template-columns: 1fr 1fr;
+  }
+}
+@media (pointer: coarse) {
+  .v2-flaw-input,
+  .v2-flaw-submit {
+    min-height: 44px;
+    height: 44px;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .v2-flaw-step {
+    transition: none;
+  }
+}

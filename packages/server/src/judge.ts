@@ -25,6 +25,8 @@ import {
   decideAttemptTurn,
   exerciseCardinalityLimits,
   formatCheckResultsXml,
+  hasInlineMathRenderIssue,
+  measureVisibleText,
   normalizeAttemptState,
   parseStoredExerciseV2,
   promptGenerationLearnerContext,
@@ -32,12 +34,16 @@ import {
   summarizeExerciseCrux,
   synthesizeLegacyExerciseV2,
   validateExerciseV2,
+  validateExerciseV2Detailed,
   validateExploreBranches,
   validateExploreChecks,
   validateSinglePassCoachDraft,
   validateUnitAtomicity,
   type AttemptState,
   type CoachDirective,
+  type ExerciseArcMeta,
+  type ExerciseArtifact,
+  type ExerciseFlaw,
   type ExerciseV2,
   type ExploreBranch,
   type ExploreCheck,
@@ -100,9 +106,16 @@ export interface McqChoice {
   text: string;
 }
 
+export type McqChoiceKind = "expression" | "verdict" | "statement";
+
 export interface McqSpec {
   version: 1;
   item_id: string;
+  /** Optional concise setup line rendered cleanly above `question` via `<PromptDisplay>`. */
+  premise?: string | null | undefined;
+  /** Crisp question line (when omitted on legacy items, `prompt` holds the full stem). */
+  question?: string | undefined;
+  choice_kind?: McqChoiceKind | undefined;
   choices: McqChoice[];
   correct_id: string;
   explanation: string;
@@ -148,67 +161,137 @@ const BANNED_MCQ_PATTERNS = [
   /\b(?:option|choice)\s*[a-d1-4]\b/i,
 ];
 
+const MCQ_CHOICE_CAUSAL_STUFFING_RE =
+  /(?:,\s*because\b|\bbecause\b|\bsince\b|\bdue\s+to\b|\bwhich\s+means\b|\btherefore\b|\bas\s+a\s+result\b|;\s)/i;
+
+const VALID_MCQ_CHOICE_KINDS = new Set<McqChoiceKind>(["expression", "verdict", "statement"]);
+
+export interface ValidateMcqOptions {
+  /** Enforce Snap MCQ v2 whole-card visible budgets & ban causal-stuffed choices (for newly generated items). */
+  enforceSnapBudget?: boolean;
+  /** Stem text if not embedded inside `raw.premise`/`raw.question` (used for whole-card budget check). */
+  stemPrompt?: string;
+}
+
+export type McqValidationResult =
+  | { ok: true; spec: McqSpec }
+  | { ok: false; reason: string };
+
 function normChoiceText(s: string): string {
   return s.toLowerCase().replace(/\s+/g, " ").replace(/[.?!,:;]+$/g, "").trim();
 }
 
 /**
  * Strictly validates a server-private MCQ spec before caching or serving:
- * - 3 or 4 unique choices with normalized distinct non-empty text (allow 3 when a 4th would be filler)
+ * - 3 or 4 unique choices with normalized distinct non-empty text
  * - `correct_id` matches one of the choice IDs
  * - `why_wrong` covers EVERY distractor
  * - No banned meta-options ("all/none of the above", option-position references)
- * - Balanced length (key is not conspicuously >2.5x longer than median distractor)
- * - Balanced `$` math delimiters so KaTeX renders cleanly
+ * - Balanced visible length (using visible text rather than raw LaTeX chars)
+ * - Clean KaTeX math delimiters (no broken `$`, no `$$` display math in choices)
+ * - When `enforceSnapBudget` is set: enforces whole-card visible word & math budgets and bans causal-stuffed choices
  */
-export function validateMcqSpec(raw: unknown): McqSpec | null {
-  if (!raw || typeof raw !== "object") return null;
+export function validateMcqSpecDetailed(raw: unknown, opts: ValidateMcqOptions = {}): McqValidationResult {
+  if (!raw || typeof raw !== "object") return { ok: false, reason: "mcq_invalid_object" };
   const o = raw as Record<string, unknown>;
-  if (!Array.isArray(o.choices) || (o.choices.length !== 3 && o.choices.length !== 4)) return null;
+  if (!Array.isArray(o.choices) || (o.choices.length !== 3 && o.choices.length !== 4)) {
+    return { ok: false, reason: "mcq_choice_count" };
+  }
   const choices: McqChoice[] = [];
   const ids = new Set<string>();
   const norms = new Set<string>();
+  const choiceMetrics: ReturnType<typeof measureVisibleText>[] = [];
+
   for (const item of o.choices) {
-    if (!item || typeof item !== "object") return null;
+    if (!item || typeof item !== "object") return { ok: false, reason: "mcq_malformed_choice" };
     const c = item as Record<string, unknown>;
     const id = typeof c.id === "string" ? c.id.trim() : "";
     const text = typeof c.text === "string" ? c.text.trim() : "";
-    if (!id || !text || text.length > 260) return null;
-    if (ids.has(id)) return null;
+    if (!id || !text || text.length > 260) return { ok: false, reason: "mcq_choice_empty_or_huge" };
+    if (ids.has(id)) return { ok: false, reason: "mcq_duplicate_choice_id" };
     const norm = normChoiceText(text);
-    if (!norm || norms.has(norm)) return null;
-    if (BANNED_MCQ_PATTERNS.some((re) => re.test(text))) return null;
-    const unescapedDollars = text.replace(/\\\$/g, "").match(/\$/g)?.length ?? 0;
-    if (unescapedDollars % 2 !== 0) return null;
+    if (!norm || norms.has(norm)) return { ok: false, reason: "mcq_duplicate_choice_text" };
+    if (BANNED_MCQ_PATTERNS.some((re) => re.test(text))) return { ok: false, reason: "mcq_banned_meta_choice" };
+    if (hasInlineMathRenderIssue(text, { allowDisplayMath: false })) {
+      return { ok: false, reason: "mcq_choice_broken_katex" };
+    }
+    const m = measureVisibleText(text);
+    if (opts.enforceSnapBudget) {
+      if (m.words > 15 || m.chars > 105) {
+        return { ok: false, reason: `mcq_choice_too_long:${m.words}w/${m.chars}c` };
+      }
+      if (m.mathTokens > 14) {
+        return { ok: false, reason: `mcq_choice_math_too_complex:${m.mathTokens}` };
+      }
+      // Strip `$...$` math and inline code spans before testing causal-stuffing prose so standard
+      // notation like `$p(x; \theta)$` or `$f(x; \mu, \sigma^2)$` is never falsely rejected.
+      const proseOnly = text
+        .replace(/`[^`\n]+`/g, " ")
+        .replace(/(?<!\\)\$[^$\n]+(?<!\\)\$/g, " ");
+      if (MCQ_CHOICE_CAUSAL_STUFFING_RE.test(proseOnly)) {
+        return { ok: false, reason: "mcq_choice_causal_stuffing" };
+      }
+    }
     ids.add(id);
     norms.add(norm);
     choices.push({ id, text });
+    choiceMetrics.push(m);
   }
+
   const correctId = typeof o.correct_id === "string" ? o.correct_id.trim() : "";
-  if (!correctId || !ids.has(correctId)) return null;
+  if (!correctId || !ids.has(correctId)) return { ok: false, reason: "mcq_invalid_correct_id" };
   const explanation = typeof o.explanation === "string" ? o.explanation.trim() : "";
-  if (explanation.length < 10) return null;
-  if (!o.why_wrong || typeof o.why_wrong !== "object") return null;
+  if (explanation.length < 10) return { ok: false, reason: "mcq_missing_explanation" };
+  if (!o.why_wrong || typeof o.why_wrong !== "object") return { ok: false, reason: "mcq_missing_why_wrong" };
   const whyRaw = o.why_wrong as Record<string, unknown>;
   const whyWrong: Record<string, string> = {};
   const distractorIds = choices.filter((c) => c.id !== correctId).map((c) => c.id);
   for (const did of distractorIds) {
     const reason = typeof whyRaw[did] === "string" ? whyRaw[did]!.trim() : "";
-    if (reason.length < 8) return null;
+    if (reason.length < 8) return { ok: false, reason: `mcq_missing_why_wrong:${did}` };
     whyWrong[did] = reason;
   }
-  if (Object.keys(whyRaw).some((k) => !distractorIds.includes(k) && k !== correctId)) {
-    // Drop unexpected keys rather than storing junk; reject if missing any distractor (checked above).
-  }
-  // Length balance guard: prevent giveaway where the correct option is vastly longer than distractors.
-  const keyLen = choices.find((c) => c.id === correctId)!.text.length;
-  const distLens = choices
-    .filter((c) => c.id !== correctId)
-    .map((c) => c.text.length)
+
+  // Visible-length balance guard (fair to KaTeX notation): prevent giveaway where key is vastly longer than distractors.
+  const keyIdx = choices.findIndex((c) => c.id === correctId);
+  const keyLen = choiceMetrics[keyIdx]?.chars ?? 1;
+  const distLens = choiceMetrics
+    .filter((_, idx) => idx !== keyIdx)
+    .map((m) => m.chars)
     .sort((a, b) => a - b);
   const medianDist = distLens[1] ?? distLens[0] ?? 1;
-  if (keyLen > Math.max(45, medianDist * 2.5)) return null;
-  if (distLens[0]! < Math.max(4, keyLen * 0.25) && keyLen > 60) return null;
+  if (keyLen > Math.max(38, medianDist * 2.4)) return { ok: false, reason: "mcq_key_length_outlier" };
+  if (distLens[0]! < Math.max(3, keyLen * 0.25) && keyLen > 52) return { ok: false, reason: "mcq_distractor_too_short" };
+
+  const rawPremise = typeof o.premise === "string" && o.premise.trim() ? o.premise.trim() : undefined;
+  const rawQuestion = typeof o.question === "string" && o.question.trim() ? o.question.trim() : undefined;
+  const rawChoiceKind =
+    typeof o.choice_kind === "string" && VALID_MCQ_CHOICE_KINDS.has(o.choice_kind.trim() as McqChoiceKind)
+      ? (o.choice_kind.trim() as McqChoiceKind)
+      : undefined;
+
+  const combinedStem =
+    rawPremise && rawQuestion
+      ? `${rawPremise} ${rawQuestion}`
+      : rawQuestion ?? (typeof o.prompt === "string" ? o.prompt.trim() : opts.stemPrompt?.trim() ?? "");
+
+  if (combinedStem && hasInlineMathRenderIssue(combinedStem, { allowDisplayMath: false })) {
+    return { ok: false, reason: "mcq_stem_broken_katex" };
+  }
+
+  if (opts.enforceSnapBudget && combinedStem) {
+    const stemM = measureVisibleText(combinedStem);
+    if (stemM.words > 42 || stemM.chars > 270) {
+      return { ok: false, reason: `mcq_stem_too_long:${stemM.words}w/${stemM.chars}c` };
+    }
+    if (stemM.mathTokens > 28) {
+      return { ok: false, reason: `mcq_stem_math_too_complex:${stemM.mathTokens}` };
+    }
+    const totalWords = stemM.words + choiceMetrics.reduce((acc, m) => acc + m.words, 0);
+    if (totalWords > 88) {
+      return { ok: false, reason: `mcq_whole_card_too_long:${totalWords}w` };
+    }
+  }
 
   const itemId =
     typeof o.item_id === "string" && o.item_id.trim()
@@ -224,14 +307,25 @@ export function validateMcqSpec(raw: unknown): McqSpec | null {
       : undefined;
 
   return {
-    version: 1,
-    item_id: itemId,
-    choices,
-    correct_id: correctId,
-    explanation,
-    why_wrong: whyWrong,
-    ...(workedStep ? { worked_step: workedStep } : {}),
+    ok: true,
+    spec: {
+      version: 1,
+      item_id: itemId,
+      ...(rawPremise ? { premise: rawPremise } : {}),
+      ...(rawQuestion ? { question: rawQuestion } : {}),
+      ...(rawChoiceKind ? { choice_kind: rawChoiceKind } : {}),
+      choices,
+      correct_id: correctId,
+      explanation,
+      why_wrong: whyWrong,
+      ...(workedStep ? { worked_step: workedStep } : {}),
+    },
   };
+}
+
+export function validateMcqSpec(raw: unknown, opts: ValidateMcqOptions = {}): McqSpec | null {
+  const res = validateMcqSpecDetailed(raw, opts);
+  return res.ok ? res.spec : null;
 }
 
 export interface JudgeInput {
@@ -249,6 +343,8 @@ export interface JudgeInput {
   unitKind: string;
   depth: Depth;
   attempt: string;
+  /** Optional learner-only text (e.g. filled blank entries without printed scaffolding) for verbatim quote checks. */
+  evidenceText?: string | undefined;
   /** Optional base64 data URL (PNG/JPEG) of a hand-drawn sketch or paper photo alongside the shorthand. */
   sketchDataUrl?: string | null | undefined;
   /** Prior failed attempts and feedback on this exact rep so System 2 responds to edits instead of repeating itself. */
@@ -529,7 +625,10 @@ const CHAT_URL = "https://openrouter.ai/api/v1/chat/completions";
 
 const DEFAULT_LLM = "google/gemini-4-neon";
 const DEFAULT_EFFORT = "medium";
-export const PROMPT_POLICY_VERSION = "v12";
+export const PROMPT_POLICY_VERSION = "v13";
+
+const STANDARD_CONVENTIONS =
+  `<standard_conventions>Assume standard non-degenerate inputs (finite real values, $d > 1$, $\\sigma > 0$, standard unscaled normalization $\\gamma = \\mathbf{1}, \\beta = \\mathbf{0}, \\varepsilon = 0$ unless affine parameters or $\\varepsilon$ are the explicit subject). Do not bloat stems with redundant regularity disclaimers.</standard_conventions>`;
 
 function parseJsonCriterionObservations(raw: unknown): TurnCriterionObservation[] {
   if (!Array.isArray(raw)) return [];
@@ -1585,6 +1684,7 @@ export class FastJudge {
   private readonly promptCache = new Map<string, PromptCacheEntry>();
   private readonly inflightPrompts = new Map<string, { promise: Promise<PromptCacheEntry>; background: boolean }>();
   private readonly inflightMcqs = new Map<string, Promise<PromptCacheEntry | null>>();
+  private readonly inflightArcs = new Map<string, Promise<Map<string, PromptCacheEntry> | null>>();
   private readonly unitCacheVersion = new Map<string, number>();
   private activeForegroundCalls = 0;
   /** Global concurrency=1 background warming queue so overlapping warmPrompts/warmMcqs calls never pile up on ACP. */
@@ -1726,6 +1826,10 @@ export class FastJudge {
       if (prefix && !inflightKey.startsWith(prefix)) continue;
       if (inflightKey.includes(unitSegment)) this.inflightMcqs.delete(inflightKey);
     }
+    for (const inflightKey of [...this.inflightArcs.keys()]) {
+      if (prefix && !inflightKey.startsWith(prefix)) continue;
+      if (inflightKey.includes(unitId)) this.inflightArcs.delete(inflightKey);
+    }
     if (userId && this.promptCacheStore?.supersedeUnit) {
       this.promptCacheStore.supersedeUnit(userId, unitId);
     }
@@ -1768,6 +1872,8 @@ export class FastJudge {
             v.modality === "direct" ||
             v.modality === "fix_bug" ||
             v.modality === "faded_skeleton" ||
+            v.modality === "fill_steps" ||
+            v.modality === "spot_flaw" ||
             v.modality === "contrast" ||
             v.modality === "synthesis" ||
             v.modality === "mcq"
@@ -2711,6 +2817,7 @@ Call record_turn_assessment ONCE right now for mode="${params.agentContext.mode}
     prevState: AttemptState;
     turnId: string;
     learnerText: string;
+    evidenceText?: string | undefined;
     userPrompt: string;
     deltaPrompt?: string | undefined;
     sessionKey?: string | undefined;
@@ -2793,6 +2900,7 @@ Call record_turn_assessment ONCE right now for mode="${params.agentContext.mode}
       prevState: params.prevState,
       turnId: params.turnId,
       learnerText: params.learnerText,
+      evidenceText: params.evidenceText,
       payload: parsed,
       latencyMs: params.latencyMs,
       clientHints: params.clientHints,
@@ -3119,6 +3227,7 @@ Call record_turn_assessment ONCE right now for mode="${params.agentContext.mode}
             prevState: currentAttemptState,
             turnId,
             learnerText: input.attempt,
+            evidenceText: input.evidenceText,
             userPrompt: userText,
             deltaPrompt: hasPrior ? deltaText : undefined,
             sessionKey: input.sessionKey,
@@ -3266,7 +3375,7 @@ Call record_turn_assessment ONCE right now for mode="${params.agentContext.mode}
               exercise: exerciseV2,
               prevState: currentAttemptState,
               turnId,
-              learnerText: input.attempt,
+              learnerText: input.evidenceText ?? input.attempt,
               helpGiven: plan.assessment?.help_given,
               legacyClosed: input.showPivot ? true : plan.assessment?.closed,
               legacyDemonstrated: !input.showPivot && Boolean(plan.assessment?.demonstrated),
@@ -3386,18 +3495,19 @@ Call record_turn_assessment ONCE right now for mode="${params.agentContext.mode}
             : parsed.quality === "hesitant"
               ? "hard"
               : null;
+      const learnerOnlyText = input.evidenceText !== undefined ? input.evidenceText : input.attempt;
       const grade: Grade = finalOk
         ? input.showPivot || !demonstrated
           ? "again"
           : qualityGrade ??
             (parsed.grade && ["again", "hard", "good", "easy"].includes(parsed.grade)
-              ? parsed.grade === "easy" && isHedgedAttempt(input.attempt)
+              ? parsed.grade === "easy" && isHedgedAttempt(learnerOnlyText)
                 ? "good"
                 : parsed.grade
-              : inferGrade(input.latencyMs, input.hintsUsed, undefined, input.attempt))
+              : inferGrade(input.latencyMs, input.hintsUsed, undefined, learnerOnlyText))
         : "again";
       const missingPrereqs = this.parsePrereqs(parsed.missing_prereqs);
-      const annotations = this.parseAnnotations(parsed.annotations, input.attempt);
+      const annotations = this.parseAnnotations(parsed.annotations, learnerOnlyText);
       const observations = parseJsonCriterionObservations(parsed.observations);
       const speechAct: LearnerSpeechAct | undefined =
         parsed.speech_act === "attempt" || parsed.speech_act === "clarification_question" || parsed.speech_act === "give_up"
@@ -3419,7 +3529,8 @@ Call record_turn_assessment ONCE right now for mode="${params.agentContext.mode}
         exercise: exerciseV2,
         prevState: currentAttemptState,
         turnId,
-        learnerText: input.attempt,
+        learnerText: learnerOnlyText,
+        requireEvidenceRef: input.evidenceText !== undefined,
         ...(speechAct ? { speechAct } : {}),
         ...(helpGiven ? { helpGiven } : {}),
         ...(observations.length > 0 ? { observations } : {}),
@@ -3513,6 +3624,8 @@ Call record_turn_assessment ONCE right now for mode="${params.agentContext.mode}
       feedback: string;
       turns: { role: "user" | "assistant"; text: string }[];
       reply: string;
+      /** Learner-only text (e.g. typed blank entries without printed scaffolding) for verbatim evidence validation. */
+      evidenceText?: string | undefined;
       revisedAttempt?: boolean;
       sketchDataUrl?: string | null | undefined;
       latencyMs: number | null;
@@ -3640,6 +3753,7 @@ Call record_turn_assessment ONCE right now for mode="${params.agentContext.mode}
             prevState: currentAttemptState,
             turnId,
             learnerText: input.reply,
+            evidenceText: input.evidenceText,
             userPrompt: fullUser,
             deltaPrompt: deltaUser,
             sessionKey: input.sessionKey,
@@ -3783,7 +3897,7 @@ Call record_turn_assessment ONCE right now for mode="${params.agentContext.mode}
               exercise: exerciseV2,
               prevState: currentAttemptState,
               turnId,
-              learnerText: input.reply,
+              learnerText: input.evidenceText ?? input.reply,
               helpGiven: plan.assessment?.help_given,
               legacyClosed: forceDirectPivot ? true : plan.assessment?.closed,
               legacyDemonstrated: !forceDirectPivot && Boolean(plan.assessment?.demonstrated),
@@ -3903,7 +4017,8 @@ Call record_turn_assessment ONCE right now for mode="${params.agentContext.mode}
                 ? parsed.grade
                 : "hard")
           : "again";
-        const annotations = this.parseAnnotations(parsed.annotations, input.reply);
+        const learnerOnlyReply = input.evidenceText !== undefined ? input.evidenceText : input.reply;
+        const annotations = this.parseAnnotations(parsed.annotations, learnerOnlyReply);
         const observations = parseJsonCriterionObservations(parsed.observations);
         const speechAct: LearnerSpeechAct | undefined =
           parsed.speech_act === "attempt" || parsed.speech_act === "clarification_question" || parsed.speech_act === "give_up"
@@ -3925,7 +4040,8 @@ Call record_turn_assessment ONCE right now for mode="${params.agentContext.mode}
           exercise: exerciseV2,
           prevState: currentAttemptState,
           turnId,
-          learnerText: input.reply,
+          learnerText: learnerOnlyReply,
+          requireEvidenceRef: input.evidenceText !== undefined,
           ...(speechAct ? { speechAct } : {}),
           ...(helpGiven ? { helpGiven } : {}),
           ...(observations.length > 0 ? { observations } : {}),
@@ -5832,15 +5948,24 @@ Return ONLY valid JSON:
     };
 
     const modalityGuide: Record<RepModality, string> = {
-      direct: `Modality: DIRECT. Set "starter" to null.`,
-      contrast: `Modality: CONTRAST. Ask one boundary or distinction question in "requests" that separates the target from a nearby alternative or edge case. Set "starter" to null.`,
+      direct: `Modality: DIRECT. Set "starter" to null and omit "artifact".`,
+      contrast: `Modality: CONTRAST. Ask one boundary or distinction question in "requests" that separates the target from a nearby alternative or edge case. Set "starter" to null and omit "artifact".`,
       faded_skeleton: `Modality: FADED CODE SKELETON.
 - "setup" and "requests": state the goal and ask the learner to complete the code skeleton below.
-- "starter": ONLY for code or pure symbolic assignments (e.g. PyTorch/NumPy/Python): a clean plain-ASCII code snippet with 1-2 short pivot holes marked \`___\` (no markdown fences, no English prose mad-libs).
-- NEVER compress a multi-step mathematical derivation (like a VJP, backward pass, Jacobian, or proof) into a single \`return ___\` blank; either scaffold the intermediate derivation steps or set "starter" to null so the learner can derive it step-by-step. If the unit is conceptual prose rather than code, set "starter" to null.`,
+- "starter": ONLY for code or pure symbolic assignments (e.g. PyTorch/NumPy/Python): a clean plain-ASCII code snippet with 1-2 short pivot holes marked \`___\` (no markdown fences, no English prose mad-libs). Do NOT compress a multi-step derivation or algorithm into a single \`return ___\` line.`,
+      fill_steps: `Modality: FILL THE CRUX (interactive inline blank).
+- Provide "artifact": {"kind": "fill_steps", "style": "derivation" | "code", "lines": [2-5 short lines]} AND "canonical_fills": [short canonical expression(s) for each blank].
+- For style="derivation": EXACTLY ONE blank \`___\` on the crux equation line (e.g. "$\\\\frac{\\\\partial L}{\\\\partial x} = \\\\frac{1}{\\\\sigma}(g - \\\\bar{g} -$ ___ $\\\\cdot \\\\hat{x})$" or "$y =$ ___"). Put \`___\` OUTSIDE \`$...$\` so every text segment has balanced \`$\` delimiters. NO English prose mad-libs!
+- For style="code": plain-ASCII Python/PyTorch/NumPy snippet with 1-2 short pivot blanks \`___\` (no \`$...$\`, no markdown fences).
+- Set "starter" to null ("artifact.lines" carries the interactive lines).`,
       fix_bug: `Modality: FIX THE BUG.
 - "setup" and "requests": present a snippet or claim containing ONE subtle, repairable flaw at this unit's core pivot and ask the learner to fix it.
 - "starter": ONLY for code tasks: a plain-ASCII code snippet containing that one subtle bug (no hint comments, no markdown fences, no raw LaTeX). For non-code conceptual/math units, put the flawed claim in "setup" and set "starter" to null.`,
+      spot_flaw: `Modality: SPOT THE FLAW (tactile step-picker).
+- Ask in "requests" to identify the FIRST invalid step/transition and briefly explain or fix why it fails.
+- Provide "artifact": {"kind": "flawed_steps", "style": "derivation" | "code" | "argument", "steps": [{"id":"s1","text":...}, ...]} with 3-5 clean, parallel steps (NO step numbers in text, NO "#" or "//" comments in code, NO giveaway adverbs like "naively"/"erroneously").
+- Provide private "flaw": {"stepId": "s1".."s5", "correction": "concise worked correction of the first invalid step"}.
+- Set "starter" to null.`,
       synthesis: `Modality: MULTI-UNIT SYNTHESIS.
 - "setup" and "requests": pose one unified task that naturally exercises the primary unit AND every bundled companion unit together without stacking unrelated sub-questions.
 - "starter": default to null (open response). Set a plain-ASCII code skeleton with 1-2 \`___\` holes only when the task is explicitly writing code; never emit prose fill-in-the-blank sentences.`,
@@ -5881,18 +6006,26 @@ Return ONLY valid JSON:
   - "requests": ${maxRequests === 1 ? "EXACTLY 1" : `1-${maxRequests}`} focused question(s) with id (e.g. "main"), text, and deliverable="${targetDeliverable}".
   - "required": ${isSynthesis ? "2-3" : "1-2"} atomic checkable criteria, each with short snake_case id (e.g. "dependency", "scope"), requestId matching a request id, unitId ("${unit.id}"${bundledIds.length ? ` or one of ${bundledIds.map((id) => `"${id}"`).join(", ")}` : ""}), and "accepts" stating the exact semantic claim/behavior required (accepting valid mathematical equivalents; use structural "can" when particular terms may vanish).`;
 
-    const promptSys = `Design ONE self-contained active-retrieval exercise contract (ExerciseV2) and optional code "starter" matching the requested Modality and Deliverable.
+    const extraSchemaHint =
+      modality === "fill_steps"
+        ? `, "artifact": {"kind":"fill_steps","style":"derivation"|"code","lines":[string]}, "canonical_fills": [string]`
+        : modality === "spot_flaw"
+          ? `, "artifact": {"kind":"flawed_steps","style":"derivation"|"code"|"argument","steps":[{"id":"s1","text":string}]}, "flaw": {"stepId":string,"correction":string}`
+          : "";
+
+    const promptSys = `Design ONE concise, active-retrieval exercise contract (ExerciseV2) matching the requested Modality and Deliverable.
+${STANDARD_CONVENTIONS}
 Rules:
-- Direct problem framing: state the premises needed for an unambiguous answer plainly in "setup", and make the expected deliverable explicit in "requests". Treat any notation preferences in Learner Profile as defaults.
-- Choose whatever representation (symbolic scaling, limiting case, conceptual mechanism, code, or a small concrete case) genuinely best tests this target at this depth—never force toy numbers when scaling or structure is the point.
-- Public-private alignment (CRITICAL): every private criterion in "required" MUST be explicitly asked for by its linked public request in "requests". Never hide an unasked symbolic derivation behind a qualitative "why" question!
+- Self-contained & unambiguous: define every variable and state any needed assumption cleanly, relying on <standard_conventions> instead of boilerplate regularity disclaimers.
+- Keep "setup" concise or null (for recall, prefer "setup": null and ask directly in "requests").
+- Choose whatever representation (symbolic scaling, limiting case, conceptual mechanism, code, or a small concrete case) genuinely best tests this target at this depth.
+- Public-private alignment (CRITICAL): every private criterion in "required" MUST be explicitly asked for by its linked public request in "requests".
 ${targetRule}
-- Self-contained & unambiguous: define every variable, shape, and assumption cold. Hide ONLY the target crux; never turn the setup into a guessing game.
 - Format math/shapes in KaTeX ($...$) and reserve backticks strictly for literal code identifiers.
 - ${deliverableGuide[targetDeliverable]}
 - ${modalityGuide[modality]}
 - "reference_steps": 2-4 concise steps solving "requests" directly from "setup".
-- Return ONLY valid JSON: {"target_claim": string, "setup": string, "requests": [{"id": string, "text": string, "deliverable": "${targetDeliverable}"}], "required": [{"id": string, "requestId": string, "unitId": string, "accepts": string}], "reference_steps": [string], "starter": string|null}`;
+- Return ONLY valid JSON: {"target_claim": string, "setup": string|null, "requests": [{"id": string, "text": string, "deliverable": "${targetDeliverable}"}], "required": [{"id": string, "requestId": string, "unitId": string, "accepts": string}], "reference_steps": [string], "starter": string|null${extraSchemaHint}}`;
     const prior = (opts.priorPrompts ?? []).filter(Boolean).slice(-3);
     const mem = promptGenerationLearnerContext(opts.learnerMemory);
 
@@ -5975,9 +6108,16 @@ ${targetRule}
           return undefined;
         };
 
+        const isStrictStructuredModality = modality === "fill_steps" || modality === "spot_flaw";
+
         const parseCandidate = (
           rawText: string,
-        ): { v2: ExerciseV2 | null; parsed: Record<string, unknown> | null; starterText: string | undefined } => {
+        ): {
+          v2: ExerciseV2 | null;
+          reason: string | null;
+          parsed: Record<string, unknown> | null;
+          starterText: string | undefined;
+        } => {
           const parsed = parseJudgeJson<Record<string, unknown>>(rawText);
           const rawStarter =
             typeof parsed?.starter === "string"
@@ -6005,34 +6145,54 @@ ${targetRule}
                   depth,
                   modality: effectiveModality,
                 });
-          const v2 = validateExerciseV2(parsed, {
+          const res = validateExerciseV2Detailed(parsed, {
             depth,
             modality: effectiveModality,
             primaryUnitId: unit.id,
             bundledUnitIds: bundledIds,
             defaultDeliverable: effectiveDeliverable,
-            starterOverride: starterText ?? null,
+            starterOverride: effectiveModality === "fill_steps" ? undefined : starterText ?? null,
+            enforceBudgets: true,
           });
-          return { v2, parsed, starterText };
+          return {
+            v2: res.ok ? res.exercise : null,
+            reason: res.ok ? null : res.reason,
+            parsed,
+            starterText,
+          };
         };
 
         let raw = await fetchRawPrompt(promptUser);
         if (raw) {
-          let { v2, parsed, starterText } = parseCandidate(raw);
+          let { v2, reason, parsed, starterText } = parseCandidate(raw);
 
-          // Reject-and-regenerate once if a structured ExerciseV2 candidate violated cardinality
-          // or double-barreled question constraints (never silently truncate a multi-part rubric).
-          if (!v2 && parsed && (Array.isArray(parsed.requests) || Array.isArray(parsed.required))) {
-            const repairPrompt = `${promptUser}\n\nIMPORTANT REPAIR: Your previous JSON was rejected because it exceeded the allowed ${maxRequests} request / ${maxCriteria} criterion limit or stacked two independent questions ("Why X, and what Y?"). Pick ONE core target claim from the unit and return ${maxRequests === 1 ? "EXACTLY 1" : `at most ${maxRequests}`} focused question(s) and ${maxCriteria === 1 ? "1" : `at most ${maxCriteria}`} criterion.`;
+          // Bounded 1-shot repair reporting the EXACT validator failure reason.
+          // Keep repair off the learner's foreground critical path for structured cards (serve clean fallback instead).
+          if (
+            !v2 &&
+            parsed &&
+            reason &&
+            (background || !isStrictStructuredModality) &&
+            (Array.isArray(parsed.requests) || Array.isArray(parsed.required) || Boolean(parsed.artifact))
+          ) {
+            const repairPrompt = `${promptUser}\n\nIMPORTANT REPAIR: Your previous JSON failed server validation (${reason}). Fix that exact structural constraint while preserving ONE focused target claim (${maxRequests} request max, ${maxCriteria} criterion max) and return valid JSON.`;
             const retryRaw = await fetchRawPrompt(repairPrompt);
             if (retryRaw) {
               raw = retryRaw;
-              ({ v2, parsed, starterText } = parseCandidate(retryRaw));
+              ({ v2, reason, parsed, starterText } = parseCandidate(retryRaw));
             }
           }
 
-          // Legacy fallback: wrap `{ prompt, expected_crux }` into ExerciseV2 if model emitted legacy shape.
-          if (!v2 && parsed) {
+          // Blind-verify `spot_flaw` candidates against visible setup + ordered steps ONLY (never hidden source unit).
+          if (v2 && v2.modality === "spot_flaw" && v2.public.artifact?.kind === "flawed_steps" && v2.flaw) {
+            const verified = await this.verifySpotFlaw(v2);
+            if (!verified) {
+              v2 = null;
+            }
+          }
+
+          // Legacy fallback: ONLY for non-structured legacy shapes — never accept a rejected structured `fill_steps`/`spot_flaw` candidate!
+          if (!v2 && parsed && !isStrictStructuredModality && !Array.isArray(parsed.requests) && !Array.isArray(parsed.required)) {
             const legacyPrompt =
               typeof parsed.prompt === "string" && parsed.prompt.trim().length > 6 ? parsed.prompt.trim() : "";
             const legacyCrux =
@@ -6293,6 +6453,349 @@ ${targetRule}
     }
   }
 
+  private async callPromptHelper(sys: string, usr: string, maxTokens = 1800): Promise<string | null> {
+    const worker = this.promptWorker ?? this.drillWorker;
+    if (worker) {
+      const res = await this.askAgy({
+        fallbackWorker: worker,
+        fallbackWorkerName: "prompt",
+        modelId: this.promptWorker ? this.promptSlug : this.drillSlug,
+        systemPrompt: `${sys}\nAnswer directly with ZERO tool calls.`,
+        userPrompt: usr,
+      });
+      return res.raw.trim() || null;
+    }
+    const res = await this.fetchFn(CHAT_URL, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${this.apiKey}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        model: this.promptModel,
+        reasoning: { effort: "low" },
+        temperature: 0.2,
+        max_tokens: maxTokens,
+        response_format: { type: "json_object" },
+        messages: [
+          { role: "system", content: sys },
+          { role: "user", content: usr },
+        ],
+      }),
+    });
+    if (!res.ok) return null;
+    const data = (await res.json()) as { choices?: { message?: { content?: string } }[] };
+    return data.choices?.[0]?.message?.content?.trim() ?? null;
+  }
+
+  /**
+   * Blind verifier for `spot_flaw`: receives ONLY the visible setup, request, `<standard_conventions>`,
+   * and ordered steps with opaque IDs (never the hidden source unit or proposed flaw ID).
+   */
+  private async verifySpotFlaw(ex: ExerciseV2): Promise<boolean> {
+    if (ex.public.artifact?.kind !== "flawed_steps" || !ex.flaw) return false;
+    const verifySys = `You are a strict blind verifier auditing a "Spot the Flaw" card.
+${STANDARD_CONVENTIONS}
+Given ONLY the visible setup, question, and ordered steps, identify the SINGLE step ID where the FIRST invalid transition or error occurs.
+If all steps are valid, or if the first flaw is ambiguous/under-specified, return "AMBIGUOUS".
+Return ONLY valid JSON: {"flaw_step_id": string | "AMBIGUOUS", "reason": string}`;
+    const visibleSetup = ex.public.arc
+      ? [ex.public.arc.sharedSetup, ex.public.arc.twist].filter(Boolean).join(" ")
+      : ex.public.setup;
+    const verifyUser = [
+      visibleSetup ? `Setup: ${visibleSetup}` : null,
+      `Question: ${ex.public.requests.map((r) => r.text).join(" ")}`,
+      `Steps:\n${ex.public.artifact.steps.map((s, i) => `${i + 1}. [${s.id}] ${s.text}`).join("\n")}`,
+    ]
+      .filter(Boolean)
+      .join("\n\n");
+    try {
+      const raw = await this.callPromptHelper(verifySys, verifyUser, 700);
+      if (!raw) return false;
+      const parsed = parseJudgeJson<{ flaw_step_id?: string; reason?: string }>(raw);
+      return Boolean(parsed && parsed.flaw_step_id?.trim() === ex.flaw.stepId);
+    } catch {
+      return false;
+    }
+  }
+
+  arcBundleSignature(
+    beats: readonly {
+      unit: { id: string; text: string };
+      depth: Depth;
+      variant: number;
+      modality: RepModality;
+    }[],
+  ): string {
+    const raw = beats
+      .slice(0, 2)
+      .map((b) => `${b.unit.id}|${b.depth}|v${b.variant}|m=${b.modality}|${b.unit.text}`)
+      .join("||");
+    return createHash("sha256").update(raw).digest("hex").slice(0, 14);
+  }
+
+  private arcBeatCacheKey(
+    arcId: string,
+    beatUnit: { id: string; text: string },
+    depth: Depth,
+    variant: number,
+    modality: RepModality,
+    bundleSig?: string,
+  ): string {
+    const modelSig = this.promptModel.replace(/[^a-zA-Z0-9._/-]/g, "_");
+    const textHash = createHash("sha256").update(beatUnit.text).digest("hex").slice(0, 10);
+    const sigPart = bundleSig ? `:b=${bundleSig}` : "";
+    return `${PROMPT_POLICY_VERSION}:${modelSig}:arc:${arcId}${sigPart}:${beatUnit.id}:${depth}:v${variant}:m=${modality}:${textHash}`;
+  }
+
+  peekArcBeat(
+    arcId: string,
+    beatUnit: { id: string; text: string },
+    depth: Depth,
+    variant: number,
+    modality: RepModality,
+    userId?: string,
+    bundleSig?: string,
+  ): PromptCacheEntry | null {
+    const key = this.arcBeatCacheKey(arcId, beatUnit, depth, variant, modality, bundleSig);
+    return this.cacheLookup(key, userId) ?? null;
+  }
+
+  warmArcBundle(item: {
+    userId?: string;
+    arcId: string;
+    title: string;
+    beats: {
+      unit: { id: string; text: string; kind: string; topic?: string | null };
+      restsOn: string[];
+      depth: Depth;
+      variant: number;
+      modality: RepModality;
+      priorPrompts: string[];
+    }[];
+    learnerMemory?: string | null | undefined;
+  }): void {
+    if (!this.enabled || item.beats.length < 2) return;
+    const pair = item.beats.slice(0, 2);
+    const bundleSig = this.arcBundleSignature(pair);
+    const cachedEntries = pair.map((b) =>
+      this.peekArcBeat(item.arcId, b.unit, b.depth, b.variant, b.modality, item.userId, bundleSig),
+    );
+    const allCached =
+      cachedEntries.every(Boolean) &&
+      cachedEntries[0]!.exercise?.public.arc?.sharedSetup === cachedEntries[1]!.exercise?.public.arc?.sharedSetup;
+    if (allCached) return;
+    const inflightKey = this.scopedCacheKey(
+      `arc:${item.arcId}:${pair.map((b) => b.unit.id).join(":")}:${bundleSig}`,
+      item.userId,
+    );
+    if (this.inflightArcs.has(inflightKey)) return;
+    this.enqueueBackgroundWarm(`arc:${inflightKey}`, async () => {
+      await this.generateArcBundle(item);
+    });
+  }
+
+  /**
+   * Generates a connected 2-beat mini-arc (`shared_setup` + 2 compact beats with optional `twist`
+   * and NO per-beat `setup`) in a single generation call + strict blind flaw verification + cross-beat
+   * non-spoiling audit. Publishes both beats atomically ONLY after all validations & audits pass.
+   */
+  async generateArcBundle(item: {
+    userId?: string;
+    arcId: string;
+    title: string;
+    beats: {
+      unit: { id: string; text: string; kind: string; topic?: string | null };
+      restsOn: string[];
+      depth: Depth;
+      variant: number;
+      modality: RepModality;
+      priorPrompts: string[];
+    }[];
+    learnerMemory?: string | null | undefined;
+  }): Promise<Map<string, PromptCacheEntry> | null> {
+    if (!this.enabled || item.beats.length < 2) return null;
+    const pair = item.beats.slice(0, 2);
+    const bundleSig = this.arcBundleSignature(pair);
+    const cachedMap = new Map<string, PromptCacheEntry>();
+    for (const b of pair) {
+      const hit = this.peekArcBeat(item.arcId, b.unit, b.depth, b.variant, b.modality, item.userId, bundleSig);
+      if (hit) cachedMap.set(b.unit.id, hit);
+    }
+    if (cachedMap.size === pair.length) {
+      const vals = [...cachedMap.values()];
+      const setup0 = vals[0]?.exercise?.public.arc?.sharedSetup;
+      const setup1 = vals[1]?.exercise?.public.arc?.sharedSetup;
+      if (setup0 && setup0 === setup1) return cachedMap;
+    }
+
+    const inflightKey = this.scopedCacheKey(
+      `arc:${item.arcId}:${pair.map((b) => b.unit.id).join(":")}:${bundleSig}`,
+      item.userId,
+    );
+    const existing = this.inflightArcs.get(inflightKey);
+    if (existing) return existing;
+
+    const startVersions = pair.map((b) => [
+      this.unitVersionKey(b.unit.id, item.userId),
+      this.unitCacheVersion.get(this.unitVersionKey(b.unit.id, item.userId)) ?? 0,
+    ] as const);
+
+    const runPromise = (async (): Promise<Map<string, PromptCacheEntry> | null> => {
+      try {
+        const beatSpecs = pair.map((b, idx) => {
+          const deliv = chooseDeliverable({
+            unitText: b.unit.text,
+            unitKind: b.unit.kind,
+            depth: b.depth,
+            modality: b.modality,
+          });
+          return { ...b, beatIndex: idx, deliverable: deliv };
+        });
+
+        const sys = `Design ONE 2-beat connected mini-arc sharing a single concise invariant "shared_setup" (<= 52 visible words) across both beats.
+${STANDARD_CONVENTIONS}
+Rules:
+- "shared_setup": ONE crisp shared notation/scenario pinned above both beats. Define every variable cleanly. NEVER repeat it inside the beats.
+- Each beat in "beats" (exact length 2) has NO "setup" field—ONLY an optional short "twist" (<= 18 visible words naming the local change or assumption, or null), 1 focused request in "requests", 1-2 criteria in "required", and 2-3 concise "reference_steps".
+- ANTI-SPOILER (CRITICAL): Beat 1's prompt, artifact, correction, and reference_steps MUST NOT spoil or disclose Beat 2's required crux!
+- If a beat's requested modality is "fill_steps": include "artifact": {"kind":"fill_steps","style":"derivation"|"code","lines":[2-5 short lines]} (EXACTLY 1 \`___\` blank for derivation, outside \`$...$\`; 1-2 for code) and "canonical_fills": [string].
+- If a beat's requested modality is "spot_flaw": include "artifact": {"kind":"flawed_steps","style":"derivation"|"code"|"argument","steps":[{"id":"s1","text":string}]} (3-5 parallel steps, no step numbers, no comments, no giveaway words) and "flaw": {"stepId":string,"correction":string}.
+- Return ONLY valid JSON:
+  {"shared_setup": string, "beats": [{"unit_id": string, "twist": string|null, "requests": [{"id":"main","text":string,"deliverable":string}], "required": [{"id":string,"requestId":"main","unitId":string,"accepts":string}], "reference_steps": [string], "artifact"?: object, "flaw"?: object, "canonical_fills"?: [string]}]}`;
+
+        const mem = promptGenerationLearnerContext(item.learnerMemory);
+        const usr = [
+          mem ? `Learner profile (defaults only, never spoil):\n${mem}` : null,
+          `Arc topic: ${item.title}`,
+          ...beatSpecs.map(
+            (b) =>
+              `Beat ${b.beatIndex + 1} (unit_id="${b.unit.id}", kind=${b.unit.kind}, depth=${b.depth}, modality=${b.modality}, deliverable=${b.deliverable}):\n- Unit: ${b.unit.text}${b.restsOn.length ? `\n- Rests on: ${b.restsOn.join("; ")}` : ""}${b.priorPrompts.length ? `\n- Prior prompts (vary wording): ${b.priorPrompts.slice(-2).join(" | ")}` : ""}`,
+          ),
+        ]
+          .filter(Boolean)
+          .join("\n\n");
+
+        const raw = await this.callPromptHelper(sys, usr, 2400);
+        if (!raw) return null;
+        const parsed = parseJudgeJson<{ shared_setup?: string; beats?: unknown[] }>(raw);
+        const sharedSetup = typeof parsed?.shared_setup === "string" ? parsed.shared_setup.trim() : "";
+        if (!sharedSetup || sharedSetup.length < 10) return null;
+        const setupM = measureVisibleText(sharedSetup);
+        if (setupM.words > 58 || hasInlineMathRenderIssue(sharedSetup, { allowDisplayMath: false })) return null;
+        if (!Array.isArray(parsed?.beats) || parsed.beats.length < 2) return null;
+
+        const built: { spec: (typeof beatSpecs)[number]; ex: ExerciseV2 }[] = [];
+        for (let i = 0; i < beatSpecs.length; i++) {
+          const bSpec = beatSpecs[i]!;
+          const rawBeat = parsed.beats[i];
+          if (!rawBeat || typeof rawBeat !== "object" || Array.isArray(rawBeat)) return null;
+          const bObj = rawBeat as Record<string, unknown>;
+          const twist = typeof bObj.twist === "string" && bObj.twist.trim() ? bObj.twist.trim() : undefined;
+          const arcMeta: ExerciseArcMeta = {
+            arcId: item.arcId,
+            title: item.title,
+            beatIndex: i,
+            beatCount: beatSpecs.length,
+            sharedSetup,
+            ...(twist ? { twist } : {}),
+          };
+
+          const res = validateExerciseV2Detailed(bObj, {
+            depth: bSpec.depth,
+            modality: bSpec.modality,
+            primaryUnitId: bSpec.unit.id,
+            defaultDeliverable: bSpec.deliverable,
+            enforceBudgets: true,
+            arcMeta,
+          });
+          // Never strip a failed structured artifact and serve the same request text as `direct` (which
+          // leaves headless "Tap the first invalid step below" / "Fill the blank" cards). Reject cleanly
+          // so the caller falls back to properly generated standalone exercises.
+          if (!res.ok) return null;
+          built.push({ spec: bSpec, ex: res.exercise });
+        }
+
+        const b0 = built[0]!.ex;
+        const b1 = built[1]!.ex;
+
+        // 1. Strictly blind flaw verification on any `spot_flaw` beat (receives ONLY learner-visible inputs,
+        // never private corrections or the other beat's hidden crux).
+        if (b0.modality === "spot_flaw" && !(await this.verifySpotFlaw(b0))) return null;
+        if (b1.modality === "spot_flaw" && !(await this.verifySpotFlaw(b1))) return null;
+
+        // 2. Cross-beat non-spoiling audit with ALL learner-visible artifacts (`fill_steps` AND `flawed_steps`).
+        const auditSys = `You are a strict blind auditor for a 2-beat learning arc.
+${STANDARD_CONVENTIONS}
+Check whether Beat 1's visible prompt, artifact lines/steps, flaw correction, or worked reference steps disclose or spoil Beat 2's hidden target crux.
+Return ONLY valid JSON: {"spoils_next": boolean, "reason": string}`;
+        const fmtArtifact = (ex: ExerciseV2) => {
+          const art = ex.public.artifact;
+          if (!art) return "";
+          if (art.kind === "flawed_steps") {
+            return `<flawed_steps>\n${art.steps.map((s, idx) => `${idx + 1}. [${s.id}] ${s.text}`).join("\n")}\n</flawed_steps>`;
+          }
+          if (art.kind === "fill_steps") {
+            return `<fill_steps>\n${art.lines.join("\n")}\n</fill_steps>`;
+          }
+          return "";
+        };
+        const auditUsr = [
+          `Shared setup: ${sharedSetup}`,
+          `Beat 1 visible question: ${renderExercisePrompt(b0)}`,
+          fmtArtifact(b0),
+          b0.canonicalFills?.length ? `Beat 1 canonical fill(s): ${b0.canonicalFills.join(" | ")}` : null,
+          b0.flaw ? `Beat 1 feedback correction: ${b0.flaw.correction}` : null,
+          b0.referenceSteps?.length ? `Beat 1 worked steps shown after Beat 1: ${b0.referenceSteps.join(" | ")}` : null,
+          `Beat 2 visible question: ${renderExercisePrompt(b1)}`,
+          fmtArtifact(b1),
+          `Beat 2 hidden target crux (must NOT be spoiled by Beat 1): ${summarizeExerciseCrux(b1)}`,
+        ]
+          .filter(Boolean)
+          .join("\n\n");
+
+        const auditRaw = await this.callPromptHelper(auditSys, auditUsr, 700);
+        if (!auditRaw) return null;
+        const audit = parseJudgeJson<{
+          spoils_next?: boolean;
+          reason?: string;
+        }>(auditRaw);
+        if (!audit || audit.spoils_next !== false) return null;
+
+        // Abort cache publish if either unit was invalidated/reworded while this arc was in flight.
+        for (const [vKey, expectedVer] of startVersions) {
+          if ((this.unitCacheVersion.get(vKey) ?? 0) !== expectedVer) return null;
+        }
+
+        // Publish both beats atomically to cache under the exact bundle signature.
+        const outMap = new Map<string, PromptCacheEntry>();
+        for (const { spec, ex } of built) {
+          const entry: PromptCacheEntry = {
+            prompt: renderExercisePrompt(ex),
+            crux: summarizeExerciseCrux(ex),
+            modality: ex.modality,
+            ...(ex.public.starter ? { starter: ex.public.starter } : {}),
+            exercise: ex,
+          };
+          const beatKey = this.arcBeatCacheKey(item.arcId, spec.unit, spec.depth, spec.variant, spec.modality, bundleSig);
+          this.cacheStore(beatKey, { unitId: spec.unit.id, depth: spec.depth, modality: ex.modality }, entry, item.userId);
+          outMap.set(spec.unit.id, entry);
+        }
+        return outMap;
+      } catch (err) {
+        console.error("[judge] generateArcBundle failed:", err instanceof Error ? err.message : err);
+        return null;
+      }
+    })().finally(() => {
+      if (this.inflightArcs.get(inflightKey) === runPromise) {
+        this.inflightArcs.delete(inflightKey);
+      }
+    });
+
+    this.inflightArcs.set(inflightKey, runPromise);
+    return runPromise;
+  }
+
   private async runGenerateMcqEntry(
     key: string,
     unit: { id: string; text: string; kind: string; topic?: string | null },
@@ -6306,25 +6809,27 @@ ${targetRule}
 
     const genSys =
       role === "preliminary"
-        ? `Write ONE competitive 3- or 4-choice PRELIMINARY CHECK (triage gate) that runs right before a harder production problem.
+        ? `Write ONE snappy, competitive 3- or 4-choice PRELIMINARY CHECK (triage gate; prefer 3 strong options) before a production problem.
+${STANDARD_CONVENTIONS}
 Strict rules:
-- Objective: Test ONE consequential prerequisite distinction needed BEFORE the learner attempts the paired production problem—WITHOUT giving away any scored derivation step, formula, or code answer of that problem.
-- ANTI-SPOILER RULE: Neither the stem, nor ANY choice, nor expected_crux, nor explanation, nor worked_step may reveal or supply the target formula, implementation, or scored derivation steps of the paired production problem!
-- State the premises needed for a unique, unambiguous answer.
-- Write 3 or 4 parallel options ("a","b","c"[,"d"]) with comparable length, notation, and specificity. Use 3 strong options rather than padding a weak 4th filler.
-- Use plausible alternatives that reveal meaningful misunderstandings. BAN "all of the above", "none of the above", position references ("Option A"), or joke answers.
-- Also provide "worked_step": a concise explanation of the prerequisite (in whatever form helps most) shown ONLY if the learner misses or taps I don't know—keeping the paired production answer unspoiled.
-- Put math variables/formulas in $...$ with balanced delimiters (double-escape LaTeX backslashes in JSON).
+- Objective: Test ONE consequential 1-hop prerequisite distinction needed BEFORE the paired production problem—WITHOUT spoiling any scored step, formula, or code answer of that problem.
+- ANTI-SPOILER RULE: Neither premise, question, ANY choice, expected_crux, explanation, nor worked_step may reveal the scored derivation steps, formula, or code answer of the paired production problem!
+- Keep the card snappy and scannable: split optional concise "premise" (<= 22 words, or null) + crisp "question" (<= 20 words). Keep choices ultra-crisp (<= 14 words each, parallel structure).
+- Choices hold WHAT (never stuff ", because ..." / "since ..." justifications into choices—put explanations in "explanation" and "why_wrong").
+- BAN "all of the above", "none of the above", position references ("Option A"), display math \`$$...$$\`, or joke answers.
+- Provide "worked_step": concise prerequisite walkthrough shown ONLY on miss/IDK (unspoiled).
 - Return ONLY valid JSON:
-  {"prompt": string, "expected_crux": string, "choices": [{"id":"a","text":string},{"id":"b","text":string},{"id":"c","text":string},...], "correct_id": "a"|"b"|"c"|"d", "explanation": string, "why_wrong": { [distractorId]: string }, "worked_step": string}`
-        : `Write ONE sharp, competitive 3- or 4-choice MCQ testing one consequential distinction for the target unit.
+  {"premise": string|null, "question": string, "choice_kind": "expression"|"verdict"|"statement", "expected_crux": string, "choices": [{"id":"a","text":string},{"id":"b","text":string},{"id":"c","text":string}], "correct_id": "a"|"b"|"c"|"d", "explanation": string, "why_wrong": { [distractorId]: string }, "worked_step": string}`
+        : `Write ONE snappy, 15-second competitive 3- or 4-choice MCQ (prefer 3 strong options) testing one consequential distinction, direction, scaling, or boundary for the target unit.
+${STANDARD_CONVENTIONS}
 Strict rules:
-- State the premises needed for a unique, unambiguous answer.
-- Write 3 or 4 parallel options ("a","b","c"[,"d"]) with comparable length, notation, and specificity—never make the correct answer conspicuously longer or more hedged. Use 3 strong options rather than padding a weak 4th filler.
-- Use plausible alternatives that reveal meaningful misunderstandings. BAN "all of the above", "none of the above", position references ("Option A"), or joke answers.
-- Put math variables/formulas in $...$ with balanced delimiters (double-escape LaTeX backslashes in JSON).
+- Test 1-hop recognition/discrimination/sign/scaling—NEVER require multi-step scratchpad algebra.
+- If all options share a common expression, place the common expression in "premise"/"question" once and make each choice just the differing coefficient, direction, or short phrase.
+- Keep the card snappy: optional concise "premise" (<= 22 words, or null) + crisp "question" (<= 20 words). Keep choices ultra-crisp (<= 14 words each, parallel structure).
+- Choices hold WHAT (NEVER stuff ", because ..." / "since ..." / "therefore ..." justifications into choices—put reasoning in "explanation" and "why_wrong").
+- BAN "all of the above", "none of the above", position references ("Option A"), display math \`$$...$$\`, or joke answers.
 - Return ONLY valid JSON:
-  {"prompt": string, "expected_crux": string, "choices": [{"id":"a","text":string},{"id":"b","text":string},{"id":"c","text":string},...], "correct_id": "a"|"b"|"c"|"d", "explanation": string, "why_wrong": { [distractorId]: string }}`;
+  {"premise": string|null, "question": string, "choice_kind": "expression"|"verdict"|"statement", "expected_crux": string, "choices": [{"id":"a","text":string},{"id":"b","text":string},{"id":"c","text":string}], "correct_id": "a"|"b"|"c"|"d", "explanation": string, "why_wrong": { [distractorId]: string }}`;
 
     const mem = promptGenerationLearnerContext(opts.learnerMemory);
     const genUser = [
@@ -6344,100 +6849,114 @@ Strict rules:
       .filter(Boolean)
       .join("\n");
 
-    const callModel = async (sys: string, usr: string): Promise<string | null> => {
-      const worker = this.promptWorker ?? this.drillWorker;
-      if (worker) {
-        const res = await this.askAgy({
-          fallbackWorker: worker,
-          fallbackWorkerName: "prompt",
-          modelId: this.promptWorker ? this.promptSlug : this.drillSlug,
-          systemPrompt: `${sys}\nAnswer directly with ZERO tool calls.`,
-          userPrompt: usr,
-        });
-        return res.raw.trim() || null;
-      }
-      const res = await this.fetchFn(CHAT_URL, {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${this.apiKey}`,
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({
-          model: this.promptModel,
-          reasoning: { effort: "low" },
-          temperature: 0.2,
-          max_tokens: 1800,
-          response_format: { type: "json_object" },
-          messages: [
-            { role: "system", content: sys },
-            { role: "user", content: usr },
-          ],
-        }),
-      });
-      if (!res.ok) return null;
-      const data = (await res.json()) as { choices?: { message?: { content?: string } }[] };
-      return data.choices?.[0]?.message?.content?.trim() ?? null;
-    };
-
-    try {
-      const raw = await callModel(genSys, genUser);
-      if (!raw) return null;
+    const parseMcqCandidate = (rawText: string) => {
       const parsed = parseJudgeJson<{
+        premise?: string | null;
+        question?: string;
         prompt?: string;
+        choice_kind?: string;
         expected_crux?: string;
         choices?: unknown;
         correct_id?: string;
         explanation?: string;
         why_wrong?: Record<string, string>;
         worked_step?: string;
-      }>(raw);
-      if (!parsed || typeof parsed.prompt !== "string" || parsed.prompt.trim().length < 12) return null;
-      const promptText = parsed.prompt.trim();
-      const spec = validateMcqSpec(parsed);
-      if (!spec) return null;
+      }>(rawText);
+      if (!parsed) return { parsed: null, promptText: "", res: { ok: false as const, reason: "mcq_invalid_json" } };
+      const premise = typeof parsed.premise === "string" && parsed.premise.trim() ? parsed.premise.trim() : "";
+      const question = typeof parsed.question === "string" && parsed.question.trim() ? parsed.question.trim() : "";
+      const legacyPrompt = typeof parsed.prompt === "string" && parsed.prompt.trim() ? parsed.prompt.trim() : "";
+      const promptText =
+        premise && question
+          ? `${premise}${/[.?!:]$/.test(premise) ? " " : ". "}${question}`
+          : question || legacyPrompt;
+      if (promptText.length < 10) {
+        return { parsed, promptText, res: { ok: false as const, reason: "mcq_stem_too_short" } };
+      }
+      const res = validateMcqSpecDetailed(parsed, { enforceSnapBudget: true, stemPrompt: promptText });
+      return { parsed, promptText, res };
+    };
 
-      // Blind verifier: solve stem + shuffled choices + source premise WITHOUT knowing proposed correct_id.
-      // For preliminary gates, also audit for any spoiler leak into the paired production prompt.
+    try {
+      const raw = await this.callPromptHelper(genSys, genUser, 1600);
+      if (!raw) return null;
+      let { parsed, promptText, res } = parseMcqCandidate(raw);
+      const isTightenableMcqFailure =
+        !res.ok &&
+        Boolean(parsed && Array.isArray(parsed.choices)) &&
+        (res.reason.includes("too_long") ||
+          res.reason.includes("too_complex") ||
+          res.reason === "mcq_choice_causal_stuffing" ||
+          res.reason === "mcq_key_length_outlier" ||
+          res.reason === "mcq_distractor_too_short");
+      if (isTightenableMcqFailure && !res.ok) {
+        // 1-shot structural tighten retry citing the exact validation failure reason.
+        const retryRaw = await this.callPromptHelper(
+          genSys,
+          `${genUser}\n\nIMPORTANT REPAIR: Previous JSON failed validation (${res.reason}). Tighten stem/choices to fit the snap budget, remove any "because"/"since" clauses from choices, and return valid JSON.`,
+          1600,
+        );
+        if (retryRaw) {
+          ({ parsed, promptText, res } = parseMcqCandidate(retryRaw));
+        }
+      }
+      if (!res.ok || !parsed) return null;
+      const spec = res.spec;
+
+      // Blind verifier: solve ONLY the visible stem + shuffled choices + <standard_conventions>
+      // (NEVER pass hidden Source concept so no unstated premise can slip through!).
       const shuffled = [...spec.choices];
       for (let i = shuffled.length - 1; i > 0; i--) {
         const j = randomInt(i + 1);
         [shuffled[i], shuffled[j]] = [shuffled[j]!, shuffled[i]!];
       }
-      const verifySys =
-        role === "preliminary" && opts.pairedProduction
-          ? `You are a strict blind verifier auditing a preliminary MCQ gate before a production problem.
-1. Determine whether EXACTLY ONE choice is uniquely defensible under the stated premises.
-2. Check whether the MCQ stem, ANY choice, OR any learner-visible feedback shown before production (explanation, worked_step, why_wrong) leaks/supplies a scored derivation step, formula, or code answer required by the paired production problem.
-Return ONLY valid JSON: {"chosen_id": string | "AMBIGUOUS", "leaks_production": boolean, "reason": string}`
-          : `You are a strict blind verifier auditing a competitive MCQ for ambiguity.
-Given the source concept, question stem, and choices, determine whether EXACTLY ONE choice is uniquely defensible under the stated premises.
-Return ONLY valid JSON: {"chosen_id": string | "AMBIGUOUS", "reason": string}`;
-      const feedbackLines =
-        role === "preliminary" && opts.pairedProduction
-          ? [
-              spec.explanation ? `Feedback explanation: ${spec.explanation}` : null,
-              spec.worked_step ? `Worked step shown on miss: ${spec.worked_step}` : null,
-              ...Object.values(spec.why_wrong).map((w) => `Distractor feedback: ${w}`),
-            ]
-              .filter(Boolean)
-              .join("\n")
-          : null;
-      const verifyUser = [
-        `Source concept: ${unit.text}`,
+      // Step 1: Strictly blind solver audit — receives ONLY the visible question and choices
+      // (never the hidden source concept, feedback explanations, or paired production crux).
+      const blindVerifySys = `You are a strict blind verifier auditing a snappy 15-second MCQ.
+${STANDARD_CONVENTIONS}
+1. Using ONLY the visible question and choices, determine whether EXACTLY ONE choice is uniquely defensible.
+2. Set "requires_scratch_algebra": true if answering reliably requires multi-step algebraic derivation or scratchpad computation rather than 1-hop recognition/intuition/scaling.
+Return ONLY valid JSON: {"chosen_id": string | "AMBIGUOUS", "requires_scratch_algebra": boolean, "reason": string}`;
+      const blindVerifyUser = [
         `Question: ${promptText}`,
         `Choices:\n${shuffled.map((c) => `- [${c.id}] ${c.text}`).join("\n")}`,
-        feedbackLines ? `Learner-visible feedback shown before production:\n${feedbackLines}` : null,
-        role === "preliminary" && opts.pairedProduction
-          ? `Paired production problem:\n${opts.pairedProduction.prompt}${opts.pairedProduction.expectedCrux ? `\nScored crux: ${opts.pairedProduction.expectedCrux}` : ""}`
-          : null,
-      ]
-        .filter(Boolean)
-        .join("\n\n");
-      const vRaw = await callModel(verifySys, verifyUser);
+      ].join("\n\n");
+      const vRaw = await this.callPromptHelper(blindVerifySys, blindVerifyUser, 600);
       if (!vRaw) return null;
-      const vParsed = parseJudgeJson<{ chosen_id?: string; leaks_production?: boolean; reason?: string }>(vRaw);
+      const vParsed = parseJudgeJson<{
+        chosen_id?: string;
+        requires_scratch_algebra?: boolean;
+        reason?: string;
+      }>(vRaw);
       if (!vParsed || vParsed.chosen_id?.trim() !== spec.correct_id) return null;
-      if (role === "preliminary" && vParsed.leaks_production === true) return null;
+      if (role === "standalone" && vParsed.requires_scratch_algebra !== false) return null;
+
+      // Step 2 (preliminary gates only): separate non-spoiling leak check against the paired production problem.
+      if (role === "preliminary" && opts.pairedProduction) {
+        const leakSys = `You are a strict blind verifier checking whether a preliminary MCQ gate leaks the answer to its paired production problem.
+${STANDARD_CONVENTIONS}
+Check whether the MCQ stem, ANY choice, OR any learner-visible feedback shown before production leaks/supplies a scored derivation step, formula, or code answer required by the paired production problem.
+Return ONLY valid JSON: {"leaks_production": boolean, "reason": string}`;
+        const feedbackLines = [
+          spec.explanation ? `Feedback explanation: ${spec.explanation}` : null,
+          spec.worked_step ? `Worked step shown on miss: ${spec.worked_step}` : null,
+          ...Object.values(spec.why_wrong).map((w) => `Distractor feedback: ${w}`),
+        ]
+          .filter(Boolean)
+          .join("\n");
+        const leakUser = [
+          `Question: ${promptText}`,
+          `Choices:\n${shuffled.map((c) => `- [${c.id}] ${c.text}`).join("\n")}`,
+          feedbackLines ? `Learner-visible feedback shown before production:\n${feedbackLines}` : null,
+          `Paired production problem:\n${opts.pairedProduction.prompt}${opts.pairedProduction.expectedCrux ? `\nScored crux: ${opts.pairedProduction.expectedCrux}` : ""}`,
+        ]
+          .filter(Boolean)
+          .join("\n\n");
+        const lRaw = await this.callPromptHelper(leakSys, leakUser, 500);
+        if (!lRaw) return null;
+        const lParsed = parseJudgeJson<{ leaks_production?: boolean; reason?: string }>(lRaw);
+        if (!lParsed || lParsed.leaks_production !== false) return null;
+      }
 
       const crux =
         typeof parsed.expected_crux === "string" && parsed.expected_crux.trim().length >= 4

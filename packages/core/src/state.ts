@@ -7,7 +7,7 @@
 //   otherwise ignored; replay never fails on content, only on a malformed or out-of-order log.
 // - Everything a unit has learned (memory, ladders, rebuilt_once) is a fold over its probe evidence,
 //   so a later grade correction recomputes it exactly.
-import type { Depth, EventOf, EventType, Grade, McqOutcome, McqRole, MyelinEvent, Origin, Payload, SlotKind } from "./events.js";
+import type { Depth, EventOf, EventType, EvidenceClass, Grade, McqOutcome, McqRole, MyelinEvent, Origin, Payload, SlotKind } from "./events.js";
 import { isCorrection } from "./events.js";
 import { applyPageEdit, applyPageRun, newPage, PageEditError, type PageState } from "./page.js";
 import type { Scheduler, UnitMemory } from "./scheduler.js";
@@ -87,11 +87,33 @@ export interface Evidence {
   mcq_outcome?: McqOutcome;
   mcq_choice_id?: string;
   companion_credit?: true;
+  evidence_class?: EvidenceClass;
 }
 
 /** True when an evidence record is an MCQ probe rather than a production probe. */
 export function isRecognitionProbe(ev: Evidence | undefined | null): boolean {
-  return Boolean(ev && ev.source === "probe" && ev.modality === "mcq");
+  return Boolean(ev && ev.source === "probe" && (ev.modality === "mcq" || ev.evidence_class === "recognition"));
+}
+
+/** True when an evidence record is a scaffolded/cued production probe (e.g. fill-the-crux or derivation flaw-pick). */
+export function isScaffoldedProbe(ev: Evidence | undefined | null): boolean {
+  return Boolean(ev && ev.source === "probe" && ev.evidence_class === "scaffolded" && ev.modality !== "mcq");
+}
+
+/**
+ * True when an evidence record represents independent unaided/open production (including historical
+ * non-MCQ, non-companion probes before `evidence_class` existed).
+ */
+export function isIndependentProductionProbe(ev: Evidence | undefined | null): ev is Evidence {
+  return Boolean(
+    ev &&
+      ev.source === "probe" &&
+      ev.grade !== null &&
+      ev.modality !== "mcq" &&
+      !ev.companion_credit &&
+      ev.evidence_class !== "recognition" &&
+      ev.evidence_class !== "scaffolded",
+  );
 }
 
 /**
@@ -304,6 +326,14 @@ function learn(u: Unit, ev: Evidence, s: Scheduler): void {
     }
     return;
   }
+  // Scaffolded production (cued blanks or flaw-pick on derivation/use) updates memory conservatively
+  // (`hard` on pass, `again` on miss) without promoting `rebuilt_once`, `first_success_at`, or explain/use ladders.
+  if (isScaffoldedProbe(ev)) {
+    const conservativeGrade: Grade = grade === "again" ? "again" : "hard";
+    u.memory = s.update(u.memory, { grade: conservativeGrade, at: ev.at });
+    u.memory_reviews++;
+    return;
+  }
   if (depth === "recall" || depth === "rebuild") {
     u.memory = s.update(u.memory, { grade, at: ev.at });
     u.memory_reviews++;
@@ -455,6 +485,7 @@ const reducers: { [T in EventType]?: Reducer<T> } = {
       ...(p.mcq_outcome ? { mcq_outcome: p.mcq_outcome } : {}),
       ...(p.mcq_choice_id ? { mcq_choice_id: p.mcq_choice_id } : {}),
       ...(p.companion_credit ? { companion_credit: true as const } : {}),
+      ...(p.evidence_class ? { evidence_class: p.evidence_class } : {}),
     };
     state.evidence[e.id] = ev;
     u.evidence.push(e.id);

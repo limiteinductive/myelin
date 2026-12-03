@@ -355,7 +355,7 @@ describe("MCQ validation, scheduling isolation, and HTTP lifecycle", () => {
       const bodyStr = String(init?.body ?? "");
       if (bodyStr.includes("blind verifier")) {
         return new Response(
-          JSON.stringify({ choices: [{ message: { content: JSON.stringify({ chosen_id: "opt1", reason: "Uniquely true." }) } }] }),
+          JSON.stringify({ choices: [{ message: { content: JSON.stringify({ chosen_id: "opt1", requires_scratch_algebra: false, leaks_production: false, reason: "Uniquely true." }) } }] }),
           { status: 200, headers: { "content-type": "application/json" } },
         );
       }
@@ -607,14 +607,13 @@ describe("MCQ validation, scheduling isolation, and HTTP lifecycle", () => {
     let leakMode = false;
     const mockFetch: typeof fetch = async (_url, init) => {
       const bodyStr = String(init?.body ?? "");
-      if (bodyStr.includes("preliminary MCQ gate before a production problem")) {
+      if (bodyStr.includes("preliminary MCQ gate leaks")) {
         return new Response(
           JSON.stringify({
             choices: [
               {
                 message: {
                   content: JSON.stringify({
-                    chosen_id: "g1",
                     leaks_production: leakMode,
                     reason: leakMode ? "Leaks max-shift formula" : "Clean prerequisite check",
                   }),
@@ -655,8 +654,9 @@ describe("MCQ validation, scheduling isolation, and HTTP lifecycle", () => {
         );
       }
       if (bodyStr.includes("blind verifier")) {
+        const chosenId = bodyStr.includes("[g1]") ? "g1" : "opt1";
         return new Response(
-          JSON.stringify({ choices: [{ message: { content: JSON.stringify({ chosen_id: "opt1", reason: "Unique." }) } }] }),
+          JSON.stringify({ choices: [{ message: { content: JSON.stringify({ chosen_id: chosenId, requires_scratch_algebra: false, leaks_production: false, reason: "Unique." }) } }] }),
           { status: 200, headers: { "content-type": "application/json" } },
         );
       }

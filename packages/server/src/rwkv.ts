@@ -6,7 +6,15 @@
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { fsrsScheduler, type Depth, type Grade, type State, type Unit } from "@myelin/core";
+import {
+  fsrsScheduler,
+  isIndependentProductionProbe,
+  isScaffoldedProbe,
+  type Depth,
+  type Grade,
+  type State,
+  type Unit,
+} from "@myelin/core";
 
 export interface RwkvStreamSpec {
   name: "card_id" | "deck_id" | "note_id" | "preset_id" | "user_id";
@@ -660,10 +668,10 @@ export class RwkvInstantEngine {
     const noteKeyOf = (u: Unit | undefined, fallbackId: string) => (u?.rests_on.length ? `root:${u.rests_on[0]}` : `note:${fallbackId}`);
     const deckKeyOf = (u: Unit | undefined) => `deck:${u?.topic ?? "general"}`;
 
-    // All graded direct production probes in chronological order across the user's whole collection
-    // (recognition-only MCQ probes and synthesis companion credits stay strictly out of the RWKV recurrence).
+    // All graded independent production probes in chronological order across the user's whole collection
+    // (recognition-only MCQ probes, scaffolded reps, and synthesis companion credits stay strictly out of the RWKV recurrence).
     const probes = Object.values(state.evidence)
-      .filter((ev) => ev.source === "probe" && ev.modality !== "mcq" && !ev.companion_credit && ev.grade !== null)
+      .filter((ev) => isIndependentProductionProbe(ev))
       .sort((a, b) => a.at - b.at || a.seq - b.seq);
 
     const firstReviewDay = probes.length > 0 ? Math.floor(probes[0]!.at / DAY_MS) : Math.floor(now / DAY_MS);
@@ -869,8 +877,8 @@ export function unitExposureStats(state: State, unitId: string, depth?: Depth, n
     if (!ev) continue;
     if (ev.at > (lastExposureAt ?? 0)) lastExposureAt = ev.at;
     if (depth && ev.depth === depth) depthExposures++;
-    // Recognition-only MCQ passes and synthesis companion credits never increment direct production pass counters.
-    if (ev.grade !== "again" && ev.modality !== "mcq" && !ev.companion_credit) {
+    // Recognition-only MCQ passes, scaffolded reps, and synthesis companion credits never increment independent production pass counters.
+    if (ev.grade !== "again" && isIndependentProductionProbe(ev)) {
       passes++;
       if (depth && ev.depth === depth) depthPasses++;
     }
@@ -903,9 +911,17 @@ export const MCQ_CLEAN_DELAY_MS = 4 * 60 * 60 * 1000;
 export const MCQ_SHORT_DELAY_MS = 20 * 60 * 1000;
 export const MCQ_RETRY_OVERNIGHT_CAP_MS = 14 * 60 * 60 * 1000;
 
-export type RepModality = "direct" | "fix_bug" | "faded_skeleton" | "contrast" | "synthesis" | "mcq";
+export type RepModality =
+  | "direct"
+  | "fix_bug"
+  | "faded_skeleton"
+  | "fill_steps"
+  | "spot_flaw"
+  | "contrast"
+  | "synthesis"
+  | "mcq";
 
-/** True when unit `u` has a pending production check after an MCQ probe (no newer direct production probe yet). */
+/** True when unit `u` has a pending production check after an MCQ probe (no newer independent production probe yet). */
 export function hasPendingMcqProductionCheck(u: Unit, state: State): boolean {
   let lastProdAt = -1;
   let lastMcqAt = -1;
@@ -914,7 +930,7 @@ export function hasPendingMcqProductionCheck(u: Unit, state: State): boolean {
     if (!ev || ev.source !== "probe" || ev.grade === null) continue;
     if (ev.modality === "mcq") {
       if (ev.at >= lastMcqAt) lastMcqAt = ev.at;
-    } else if (!ev.companion_credit) {
+    } else if (isIndependentProductionProbe(ev)) {
       if (ev.at >= lastProdAt) lastProdAt = ev.at;
     }
   }
@@ -998,10 +1014,7 @@ export function decideMcqRole(
 
   const prodProbes = u.evidence
     .map((id) => state.evidence[id])
-    .filter(
-      (ev): ev is NonNullable<typeof ev> =>
-        Boolean(ev && ev.source === "probe" && ev.modality !== "mcq" && ev.grade !== null && !ev.companion_credit),
-    )
+    .filter((ev): ev is NonNullable<typeof ev> => isIndependentProductionProbe(ev))
     .sort((a, b) => a.at - b.at || a.seq - b.seq);
   const prodPasses = prodProbes.filter((ev) => ev.grade !== "again").length;
   const lastProd = prodProbes.at(-1) ?? null;
@@ -1014,7 +1027,9 @@ export function decideMcqRole(
     depth === "rebuild" ||
     depth === "use" ||
     productionModality === "faded_skeleton" ||
+    productionModality === "fill_steps" ||
     productionModality === "fix_bug" ||
+    productionModality === "spot_flaw" ||
     (isProdPrimaryKind && hasCodeOrFormula);
 
   const needsPreliminaryTriage =
@@ -1124,15 +1139,7 @@ export function computeCalibratedIntervals(
     if (ancestors.size === 0) continue;
     for (const evId of child.evidence) {
       const ev = state.evidence[evId];
-      if (
-        !ev ||
-        ev.source !== "probe" ||
-        ev.modality === "mcq" ||
-        ev.companion_credit ||
-        ev.grade === null ||
-        ev.grade === "again" ||
-        ev.hints > 0
-      ) {
+      if (!isIndependentProductionProbe(ev) || ev.grade === "again" || ev.hints > 0) {
         continue;
       }
       for (const [ancId, hop] of ancestors) {
@@ -1166,27 +1173,36 @@ export function computeCalibratedIntervals(
 
     const fsrsProbes = allUnitProbes
       .filter((ev) => !ev.companion_credit && (ev.modality !== "mcq" || isFsrsStandaloneMcq(ev)))
-      .map((ev) => ({
-        at: ev.at,
-        seq: ev.seq,
-        grade: (ev.modality === "mcq" && ev.grade !== "again" ? "hard" : ev.grade!) as Grade,
-        hints: ev.hints,
-        implicit: false,
-        isStandaloneMcq: ev.modality === "mcq",
-      }));
+      .map((ev) => {
+        const isScaffolded = ev.evidence_class === "scaffolded" && ev.modality !== "mcq";
+        const effectiveGrade: Grade =
+          (ev.modality === "mcq" || isScaffolded) && ev.grade !== "again"
+            ? "hard"
+            : ev.grade!;
+        return {
+          at: ev.at,
+          seq: ev.seq,
+          grade: effectiveGrade,
+          hints: ev.hints,
+          implicit: false,
+          isStandaloneMcq: ev.modality === "mcq",
+          isScaffolded,
+        };
+      });
 
     const contextualProbes = allUnitProbes.filter(
       (ev) => ev.companion_credit === true && ev.modality !== "mcq" && ev.grade !== "again",
     );
 
-    const directProdProbes = fsrsProbes.filter((ev) => !ev.isStandaloneMcq);
+    const directProdProbes = fsrsProbes.filter((ev) => !ev.isStandaloneMcq && !ev.isScaffolded);
     const hasDirectPass = directProdProbes.some((ev) => ev.grade !== "again");
     const lastDirectProdAt = directProdProbes.at(-1)?.at ?? -1;
 
     const nonFsrsMcqProbes = allUnitProbes.filter((ev) => ev.modality === "mcq" && !isFsrsStandaloneMcq(ev));
     const latestNonFsrsMcq = nonFsrsMcqProbes.at(-1) ?? null;
-    const lastFsrsAt = fsrsProbes.at(-1)?.at ?? -1;
-    const pendingMcq = latestNonFsrsMcq && latestNonFsrsMcq.at > lastFsrsAt ? latestNonFsrsMcq : null;
+    // Only an independent production probe clears a pending post-MCQ production check
+    // (never a scaffolded fill_steps/spot_flaw rep or another standalone MCQ).
+    const pendingMcq = latestNonFsrsMcq && latestNonFsrsMcq.at > lastDirectProdAt ? latestNonFsrsMcq : null;
     const latestAnyMcq = allUnitProbes.filter((ev) => ev.modality === "mcq").at(-1) ?? null;
 
     // FIRe-style guarded & discounted downward DAG credit + contextual synthesis credit:
@@ -1196,7 +1212,15 @@ export function computeCalibratedIntervals(
     const implicitRaw = hasDirectPass
       ? (downwardCredits.get(u.id) ?? []).sort((a, b) => a.at - b.at || a.seq - b.seq)
       : [];
-    const merged: { at: number; seq: number; grade: Grade; hints: number; implicit: boolean; isStandaloneMcq: boolean }[] = [...fsrsProbes];
+    const merged: {
+      at: number;
+      seq: number;
+      grade: Grade;
+      hints: number;
+      implicit: boolean;
+      isStandaloneMcq: boolean;
+      isScaffolded?: boolean;
+    }[] = [...fsrsProbes];
     for (const ctxEv of contextualProbes) {
       if (pendingMcq && ctxEv.at >= pendingMcq.at) continue;
       const priorDirect = directProdProbes.filter((e) => e.at <= ctxEv.at);
@@ -1269,6 +1293,7 @@ export function computeCalibratedIntervals(
     let lastProdPassAt: number | null = null;
     let lastProdIntervalMs: number | null = null;
     let lastWasStandaloneMcq = false;
+    let lastWasScaffolded = false;
 
     for (let i = 0; i < merged.length; i++) {
       const ev = merged[i]!;
@@ -1290,7 +1315,7 @@ export function computeCalibratedIntervals(
           // True lapse relearned same-day: keep post-lapse stability/difficulty, advance last_review.
           mem = { ...mem, last_review: ev.at };
         }
-        if (!ev.isStandaloneMcq) {
+        if (!ev.isStandaloneMcq && !ev.isScaffolded && !ev.implicit) {
           lastProdPassAt = ev.at;
           const overnightHours = ev.grade === "hard" ? 14 : ev.grade === "good" ? 20 : 48;
           lastProdIntervalMs = overnightHours * 3600_000;
@@ -1300,7 +1325,7 @@ export function computeCalibratedIntervals(
         priorPasses++;
         lastAgainAt = null;
         sameDayRelearn = false;
-        if (!ev.isStandaloneMcq) {
+        if (!ev.isStandaloneMcq && !ev.isScaffolded && !ev.implicit) {
           lastProdPassAt = ev.at;
           const dueMs = typeof mem.due === "number" ? mem.due : ev.at + 12 * 3600_000;
           lastProdIntervalMs = Math.max(12 * 3600_000, dueMs - ev.at);
@@ -1309,6 +1334,7 @@ export function computeCalibratedIntervals(
       lastAt = ev.at;
       lastGrade = ev.grade;
       lastWasStandaloneMcq = ev.isStandaloneMcq;
+      lastWasScaffolded = Boolean(ev.isScaffolded);
     }
 
     const rawDue = typeof mem.due === "number" ? mem.due : lastAt + 12 * 3600_000;
@@ -1354,18 +1380,19 @@ export function computeCalibratedIntervals(
       scheduleKind = "normal";
     }
 
-    // Bounded recognition maintenance cap: when a standalone MCQ maintains a unit that already has
-    // production history, cap its due date at 2x the last clean production interval from that pass.
+    // Bounded maintenance cap: when a standalone MCQ or scaffolded rep maintains a unit that already has
+    // independent production history, cap its due date at 2x the last clean production interval from that pass.
     if (
       !pendingMcq &&
       scheduleKind !== "override" &&
-      lastWasStandaloneMcq &&
+      (lastWasStandaloneMcq || lastWasScaffolded) &&
       lastGrade !== "again" &&
       lastProdPassAt !== null &&
       lastProdIntervalMs !== null
     ) {
       const maintenanceCapDue = lastProdPassAt + 2 * lastProdIntervalMs;
-      effectiveDue = Math.max(lastAt + 12 * 3600_000, Math.min(effectiveDue, maintenanceCapDue));
+      // Never let a late standalone MCQ or scaffolded pass push due past the 2x cap via a 12h floor.
+      effectiveDue = Math.min(effectiveDue, Math.max(lastAt, maintenanceCapDue));
     }
 
     // If a direct production pass immediately reconstructed an MCQ miss/reveal within 12h,
@@ -1387,8 +1414,9 @@ export function computeCalibratedIntervals(
         : sched.recall(mem, now);
     const lastMerged = merged.at(-1);
     const refreshedViaImplicitOrMcq = Boolean(
-      lastMerged &&
-        (lastMerged.implicit || lastMerged.isStandaloneMcq) &&
+      hasDirectPass &&
+        lastMerged &&
+        (lastMerged.implicit || lastMerged.isStandaloneMcq || lastMerged.isScaffolded) &&
         lastMerged.grade !== "again" &&
         lastMerged.at > lastDirectProdAt,
     );
@@ -1413,13 +1441,50 @@ const CONCEPTUAL_KINDS = new Set(["concept", "pitfall", "fact", "intuition", "kn
 const FORMULA_CUE_RE =
   /(\\frac|\\sum|\\prod|\\partial|\\nabla|\\int|\bO\(|[A-Za-z0-9_)\]]\s*=\s*[^=])/i;
 
+/** Strict symbolic/derivation cue for `fill_steps`: avoids incidental prose `p = 0.05` or `n = 2`. */
+const STRICT_DERIVATION_RE =
+  /(\\frac|\\sum|\\prod|\\partial|\\nabla|\\int|\\sigma|\\mu|\\hat|\\tilde|\\propto|\\approx|\\le|\\ge|\\mapsto|\\mathbb|\bO\([^)]+\)|\b(?:jacobian|vjp|backward\s+pass|closed[- ]form|update\s+rule|recurrence|scaling\s+law|gradient\s+expression|projection|orthogon|variance|covariance|eigen|hessian)\b)/i;
+
+const SPOT_FLAW_EXCLUDED_KINDS = new Set(["definition", "fact"]);
+
+export function getFillStepsEligibility(
+  u: Pick<Unit, "text" | "kind">,
+  depth: Depth,
+): { eligible: boolean; style?: "code" | "derivation" } {
+  const kind = u.kind.trim().toLowerCase();
+  if (kind === "definition" || kind === "fact") return { eligible: false };
+  if (!CONCEPTUAL_KINDS.has(kind) && CODE_CUE_RE.test(u.text)) {
+    return { eligible: true, style: "code" };
+  }
+  if (depth === "recall") return { eligible: false };
+  const hasMathMarkup = /\$[^$\n]+\$|\\(?:frac|sum|prod|partial|nabla|int|sigma|mu|hat|tilde|propto|approx|le|ge)/.test(u.text);
+  if (STRICT_DERIVATION_RE.test(u.text) && (hasMathMarkup || /\b(derive|derivation|backward|jacobian|vjp|formula|equation|identity|scaling)\b/i.test(u.text))) {
+    return { eligible: true, style: "derivation" };
+  }
+  return { eligible: false };
+}
+
+export function getSpotFlawEligibility(
+  u: Pick<Unit, "text" | "kind">,
+  depth: Depth,
+): { eligible: boolean; style?: "code" | "derivation" | "argument" } {
+  const kind = u.kind.trim().toLowerCase();
+  if (SPOT_FLAW_EXCLUDED_KINDS.has(kind)) return { eligible: false };
+  if (depth === "recall" && kind !== "pitfall" && kind !== "boundary") return { eligible: false };
+  if (CODE_CUE_RE.test(u.text)) return { eligible: true, style: "code" };
+  if (STRICT_DERIVATION_RE.test(u.text) && (depth === "rebuild" || depth === "use")) {
+    return { eligible: true, style: "derivation" };
+  }
+  return { eligible: true, style: "argument" };
+}
+
 /**
- * Selects the rep modality for unit `u` based on concept kind and learner stage:
+ * Selects the default rep modality for unit `u` based on concept kind and learner stage:
  * - `synthesis`: when companion due units are bundled into one unified task
  * - `contrast`: boundary/distinction check for `distinction` units
- * - `faded_skeleton`: code scaffold ONLY on acquisition/post-lapse when code implementation is the skill
- * - `fix_bug`: diagnostic bug-fix ONLY for `pitfall` units at mature transfer (`use`/`rebuild`)
- * - `direct`: default open-response retrieval whenever there is no concept-specific reason for a special format
+ * - `faded_skeleton`: legacy code scaffold on first acquisition/post-lapse (steps up to `direct` once a scaffolded pass succeeds or a post-MCQ cold check is pending)
+ * - `fix_bug`: diagnostic bug check for `pitfall` units at mature transfer (`use`/`rebuild`)
+ * - `direct`: default open-response retrieval (the sitting planner upgrades eligible slots to `fill_steps` / `spot_flaw` for sitting rhythm)
  */
 export function pickRepModality(
   u: Unit,
@@ -1431,7 +1496,19 @@ export function pickRepModality(
   const kind = u.kind.trim().toLowerCase();
   if (kind === "distinction") return "contrast";
 
+  // A pending post-MCQ check must always be cleared by independent open production (never a scaffolded skeleton).
+  if (state && hasPendingMcqProductionCheck(u, state)) return "direct";
+
   const probes = state
+    ? u.evidence
+        .map((id) => state.evidence[id])
+        .filter((ev): ev is NonNullable<typeof ev> => isIndependentProductionProbe(ev))
+        .sort((a, b) => a.at - b.at || a.seq - b.seq)
+    : [];
+  const passes = probes.filter((ev) => ev.grade !== "again").length;
+  const lastGrade = probes.at(-1)?.grade ?? null;
+
+  const allNonMcqProbes = state
     ? u.evidence
         .map((id) => state.evidence[id])
         .filter(
@@ -1440,12 +1517,13 @@ export function pickRepModality(
         )
         .sort((a, b) => a.at - b.at || a.seq - b.seq)
     : [];
-  const passes = probes.filter((ev) => ev.grade !== "again").length;
-  const lastGrade = probes.at(-1)?.grade ?? null;
+  const lastNonMcq = allNonMcqProbes.at(-1) ?? null;
+  const justPassedScaffolded = Boolean(lastNonMcq && isScaffoldedProbe(lastNonMcq) && lastNonMcq.grade !== "again");
 
   if (passes === 0 || lastGrade === "again") {
-    // Acquisition / post-lapse: code skeleton ONLY when code implementation is actually the skill.
-    if (!CONCEPTUAL_KINDS.has(kind) && CODE_CUE_RE.test(u.text)) return "faded_skeleton";
+    // Acquisition / post-lapse: code skeleton ONLY when code implementation is the skill AND the learner
+    // did not already pass a scaffolded rep (passing a scaffolded rep steps up to independent `direct`).
+    if (!justPassedScaffolded && !CONCEPTUAL_KINDS.has(kind) && CODE_CUE_RE.test(u.text)) return "faded_skeleton";
     return "direct";
   }
   // Mature transfer on pitfall units can exercise diagnostic bug-finding; otherwise keep open-response direct.
@@ -1457,8 +1535,8 @@ export function pickRepModality(
 
 /**
  * Picks the best active depth for a micro-production drill rep on unit `u`.
- * Promotes depth strictly on demonstrated (non-"again") performance—never on repeated misses—
- * caps pure `definition` units at `explain` (no artificial transfer essays on vocabulary),
+ * Promotes depth strictly on demonstrated (non-"again") independent production—never on repeated misses,
+ * recognition MCQs, companion credit, or scaffolded reps—caps pure `definition` units at `explain`,
  * includes `explain` before promoting to transfer `use`, and steps mature `use` units down
  * to `rebuild`/`explain` for 1 clean rep immediately after an `"again"` lapse.
  */
@@ -1472,14 +1550,7 @@ export function pickDrillDepth(u: Unit, state?: State): Depth {
   }
   const allProdProbes = u.evidence
     .map((id) => state.evidence[id])
-    .filter(
-      (ev): ev is NonNullable<typeof ev> =>
-        ev !== undefined &&
-        ev.source === "probe" &&
-        ev.modality !== "mcq" &&
-        !ev.companion_credit &&
-        ev.grade !== null,
-    )
+    .filter((ev): ev is NonNullable<typeof ev> => isIndependentProductionProbe(ev))
     .sort((a, b) => a.at - b.at || a.seq - b.seq);
   const passingProbes = allProdProbes.filter((ev) => ev.grade !== "again" && (ev.hints ?? 0) < 2);
 

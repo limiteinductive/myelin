@@ -10,6 +10,7 @@ import {
   consumeSseStream,
   currentRun,
   EventError,
+  isIndependentProductionProbe,
   makeEvent,
   marksOf,
   reachesPrerequisite,
@@ -18,6 +19,7 @@ import {
   runLeft,
   uuidv7,
   type Depth,
+  type EvidenceClass,
   type Grade,
   type Mark,
   type McqOutcome,
@@ -32,6 +34,7 @@ import { streamSSE } from "hono/streaming";
 import { FrontierStore, type Frontier } from "./frontiers.js";
 import { FastJudge, PROMPT_POLICY_VERSION, validateMcqSpec, type ClarifyHelpLevel, type JudgeStreamCallbacks } from "./judge.js";
 import {
+  decideAttemptTurn,
   demonstratedCompanionUnitIds,
   initAttemptState,
   normalizeAttemptState,
@@ -41,6 +44,9 @@ import {
   summarizeExerciseCrux,
   synthesizeLegacyExerciseV2,
   type AttemptState,
+  type Deliverable,
+  type ExerciseArcMeta,
+  type ExerciseArtifact,
   type ExerciseV2,
   type ExploreBranch,
   type ExploreCheck,
@@ -48,6 +54,7 @@ import {
   type ServerTurnDecision,
 } from "./learning/exercise-contract.js";
 import {
+  extractPlannedArcs,
   isSynthesisEligibleUnit,
   planPracticeSitting,
   rankDrillCandidates,
@@ -61,6 +68,9 @@ import { RegistryError, type Device, type Registry, type User } from "./registry
 import {
   computeCalibratedIntervals,
   decideMcqRole,
+  getFillStepsEligibility,
+  getSpotFlawEligibility,
+  hasPendingMcqProductionCheck,
   isScoreDue,
   isScoreDueWithin,
   pickDrillDepth,
@@ -412,16 +422,114 @@ const isHttps = (c: Context) => (c.req.header("x-forwarded-proto") ?? new URL(c.
 
 function exercisePromptParts(
   exercise: { v2?: ExerciseV2 | null } | ExerciseV2 | null | undefined,
-): { prompt_setup?: string; prompt_requests?: string[] } {
+): {
+  prompt_setup?: string;
+  prompt_requests?: string[];
+  deliverable?: Deliverable;
+  artifact?: ExerciseArtifact;
+  arc?: ExerciseArcMeta;
+} {
   const v2 = exercise && "public" in exercise ? exercise : exercise?.v2;
   if (!v2?.public) return {};
   const setup = v2.public.setup.trim();
   const reqs = v2.public.requests.map((r) => r.text.trim()).filter(Boolean);
-  if (!setup && reqs.length === 0) return {};
+  const deliverable = v2.public.requests[0]?.deliverable;
+  const artifact = v2.public.artifact;
+  const arc = v2.public.arc;
+  if (!setup && reqs.length === 0 && !artifact && !arc) return {};
   return {
     ...(setup ? { prompt_setup: setup } : {}),
     ...(reqs.length > 0 ? { prompt_requests: reqs } : {}),
+    ...(deliverable ? { deliverable } : {}),
+    ...(artifact ? { artifact } : {}),
+    ...(arc ? { arc } : {}),
   };
+}
+
+function evidenceClassForExercise(
+  ex: ExerciseV2 | null | undefined,
+  depth: Depth,
+  hints: number,
+): EvidenceClass {
+  const mod = ex?.modality;
+  if (mod === "mcq") return "recognition";
+  if (mod === "fill_steps" || mod === "faded_skeleton") return "scaffolded";
+  if (mod === "spot_flaw") {
+    return depth === "rebuild" || depth === "use" || hints > 0 ? "scaffolded" : "independent";
+  }
+  return "independent";
+}
+
+function parseAllowedPlannedFormat(raw: unknown): RepModality | undefined {
+  if (typeof raw !== "string") return undefined;
+  const v = raw.trim();
+  if (
+    v === "direct" ||
+    v === "contrast" ||
+    v === "fill_steps" ||
+    v === "spot_flaw" ||
+    v === "faded_skeleton" ||
+    v === "fix_bug"
+  ) {
+    return v;
+  }
+  return undefined;
+}
+
+function validateClientPlannedFormat(
+  u: Unit,
+  state: State,
+  depth: Depth,
+  requested: RepModality | undefined,
+  fallback: RepModality,
+): RepModality {
+  if (!requested) return fallback;
+  const pendingMcq = hasPendingMcqProductionCheck(u, state);
+  if (requested === "fill_steps") {
+    return !pendingMcq && getFillStepsEligibility(u, depth).eligible ? "fill_steps" : fallback;
+  }
+  if (requested === "spot_flaw") {
+    const allowedDepth = !pendingMcq || depth === "explain" || depth === "recall";
+    return allowedDepth && getSpotFlawEligibility(u, depth).eligible ? "spot_flaw" : fallback;
+  }
+  if (requested === "faded_skeleton") {
+    return pendingMcq ? "direct" : "faded_skeleton";
+  }
+  return requested;
+}
+
+function parseArcFormatsParam(raw: unknown): Record<string, RepModality> | undefined {
+  if (!raw) return undefined;
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (!trimmed) return undefined;
+    try {
+      const parsed = JSON.parse(trimmed) as unknown;
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        const entries = Object.entries(parsed as Record<string, unknown>)
+          .map(([k, v]) => [k.trim(), parseAllowedPlannedFormat(v)] as const)
+          .filter((e): e is [string, RepModality] => Boolean(e[0] && e[1]));
+        return entries.length > 0 ? Object.fromEntries(entries) : undefined;
+      }
+    } catch {
+      const entries = trimmed
+        .split(",")
+        .map((pair) => {
+          const [k, v] = pair.split(":");
+          return [k?.trim() ?? "", parseAllowedPlannedFormat(v)] as const;
+        })
+        .filter((e): e is [string, RepModality] => Boolean(e[0] && e[1]));
+      return entries.length > 0 ? Object.fromEntries(entries) : undefined;
+    }
+    return undefined;
+  }
+  if (typeof raw === "object" && !Array.isArray(raw)) {
+    const entries = Object.entries(raw as Record<string, unknown>)
+      .map(([k, v]) => [k.trim(), parseAllowedPlannedFormat(v)] as const)
+      .filter((e): e is [string, RepModality] => Boolean(e[0] && e[1]));
+    return entries.length > 0 ? Object.fromEntries(entries) : undefined;
+  }
+  return undefined;
 }
 
 export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJudge(), perf, dataDir, toolRegistry }: AppOptions): Hono<Env> {
@@ -435,7 +543,9 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
       if (!prompt) return null;
       const modality =
         typeof p.modality === "string" &&
-        ["direct", "fix_bug", "faded_skeleton", "contrast", "synthesis", "mcq"].includes(p.modality)
+        ["direct", "fix_bug", "faded_skeleton", "fill_steps", "spot_flaw", "contrast", "synthesis", "mcq"].includes(
+          p.modality,
+        )
           ? (p.modality as RepModality)
           : undefined;
       if (modality === "mcq") {
@@ -1039,6 +1149,8 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
     dueOverrides?: ReadonlyMap<string, { due_at: number; created_at: number }>,
   ): { scheduler: string; scores: Map<string, RwkvUnitScore> } {
     const calibrated = computeCalibratedIntervals(state, now, dueOverrides);
+    const hasIndependentProdFor = (u: Unit | undefined) =>
+      Boolean(u && u.evidence.some((id) => isIndependentProductionProbe(state.evidence[id])));
     if (rwkv) {
       const rwkvScores = rwkv.scoreUnits(state, now);
       for (const [id, s] of rwkvScores) {
@@ -1046,11 +1158,15 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
         if (cal) {
           // Keep RWKV's fine-grained p_imm for within-due priority ordering, while using
           // calibrated FSRS-6 (R=0.85, Build-gear-aware, >=4h floor) for due/next_in_ms spacing.
-          // When implicit DAG credit or standalone MCQ refreshed a unit more recently than its last
-          // direct production probe, reconcile p_imm with calibrated FSRS recall so refreshed
-          // foundations don't trigger phantom `shaky` badges or false `hasWeakPrereq` blocks.
+          // - When implicit DAG credit, standalone MCQ, or scaffolded rep refreshed an already-proven unit,
+          //   reconcile p_imm with calibrated FSRS recall.
+          // - When a brand-new unit only has a clean standalone MCQ or scaffolded pass (no independent pass yet),
+          //   cap p_imm at 0.84 (< 0.85 so it stays weak for hasWeakPrereq and not solid, yet >= 0.78 when fresh
+          //   so it does not falsely pollute shaky/atRisk counters or outrank genuine lapses).
           if (cal.refreshed_via_implicit_or_mcq && cal.next_in_ms > 0) {
             s.p_imm = Math.max(s.p_imm, cal.fsrs_recall);
+          } else if (cal.reviews > 0 && !hasIndependentProdFor(state.units[id]) && cal.schedule_kind !== "lapse") {
+            s.p_imm = Math.max(s.p_imm, Math.min(0.84, cal.fsrs_recall));
           }
           s.next_in_ms = cal.next_in_ms;
           s.reviews = cal.reviews;
@@ -1064,7 +1180,17 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
     for (const u of Object.values(state.units)) {
       if (u.status === "split" || u.status === "merged" || u.observe_only) continue;
       const cal = calibrated.get(u.id);
-      const p = cal && cal.reviews > 0 ? cal.fsrs_recall : u.memory_reviews > 0 ? scheduler.recall(u.memory, now) : 0;
+      const hasIndependentProd = hasIndependentProdFor(u);
+      const p =
+        cal && cal.reviews > 0
+          ? hasIndependentProd
+            ? cal.fsrs_recall
+            : cal.schedule_kind !== "lapse"
+              ? Math.min(0.84, cal.fsrs_recall)
+              : 0
+          : u.memory_reviews > 0 && hasIndependentProd
+            ? scheduler.recall(u.memory, now)
+            : 0;
       const due = cal ? cal.next_in_ms : typeof u.memory.due === "number" ? Math.max(0, u.memory.due - now) : null;
       scores.set(u.id, {
         unit_id: u.id,
@@ -1082,7 +1208,7 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
   function latencyTrend(state: State, u: Unit): { prev_ms: number | null; first_ms: number | null } {
     const times = u.evidence
       .map((id) => state.evidence[id])
-      .filter((ev) => ev?.source === "probe" && ev.modality !== "mcq" && ev.grade !== null && ev.grade !== "again" && ev.latency_ms !== null)
+      .filter((ev) => isIndependentProductionProbe(ev) && ev.grade !== "again" && ev.latency_ms !== null)
       .map((ev) => ev!.latency_ms!);
     if (times.length === 0) return { prev_ms: null, first_ms: null };
     return { first_ms: times[0]!, prev_ms: times.at(-1)! };
@@ -2296,6 +2422,38 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
             lockedSittingIds: includeList,
           })
         : freshPlan;
+    // Preserve client-frozen formats and planned arc on locked-sitting queue refreshes so reload/refresh
+    // keeps warming the exact active sitting's structured cards and 2-beat arc.
+    if (includeList.length > 0) {
+      const clientFormats = parseArcFormatsParam(c.req.query("planned_formats"));
+      const qArcId = (c.req.query("arc_id") ?? "").trim() || undefined;
+      const qArcTitle = (c.req.query("arc_title") ?? "").trim() || undefined;
+      const qArcUnits = (c.req.query("arc_units") ?? "")
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean)
+        .slice(0, 2);
+      if (clientFormats) {
+        for (const slot of activeWarmPlan) {
+          const u = state.units[slot.unit_id];
+          const reqFmt = clientFormats[slot.unit_id];
+          if (u && reqFmt) {
+            slot.modality = validateClientPlannedFormat(u, state, slot.depth, reqFmt, slot.modality);
+          }
+        }
+      }
+      if (qArcId && qArcUnits.length === 2) {
+        for (let bi = 0; bi < qArcUnits.length; bi++) {
+          const slot = activeWarmPlan.find((s) => s.unit_id === qArcUnits[bi]);
+          if (slot && slot.planned_role === "none") {
+            slot.arc_id = qArcId;
+            slot.arc_title = qArcTitle || "Connected practice";
+            slot.arc_beat_index = bi;
+            slot.arc_beat_count = 2;
+          }
+        }
+      }
+    }
 
     const page = candidates.slice(0, 100);
     const mustIncludeIds = new Set<string>([
@@ -2313,11 +2471,13 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
     }
 
     const queueLearnerMem = learnerMemoryOf(store);
-    const buildWarmItem = (u: Unit) => {
-      const depth = pickDrillDepth(u, state);
+    const activeSlotByUnit = new Map(activeWarmPlan.map((slot) => [slot.unit_id, slot]));
+    const buildWarmItem = (u: Unit, explicitModality?: RepModality) => {
+      const slot = activeSlotByUnit.get(u.id);
+      const depth = slot?.depth ?? pickDrillDepth(u, state);
       const restsOn = u.rests_on.map((id) => state.units[id]?.text ?? id);
       const stats = unitExposureStats(state, u.id, depth, now);
-      const modality = pickRepModality(u, state, depth);
+      const modality = explicitModality ?? slot?.modality ?? pickRepModality(u, state, depth);
       return {
         userId: user.id,
         unit: u,
@@ -2331,19 +2491,49 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
       };
     };
 
+    const plannedArcs = extractPlannedArcs(activeWarmPlan);
+    const arcBundleSigById = new Map<string, string>();
+    const candById = new Map(candidates.map((u) => [u.id, u]));
+    for (const arc of plannedArcs) {
+      const sigBeats = arc.beats
+        .map((b) => {
+          const bu = candById.get(b.unit_id);
+          if (!bu) return null;
+          const bst = unitExposureStats(state, bu.id, b.depth, now);
+          return { unit: bu, depth: b.depth, variant: bst.depthExposures, modality: b.modality };
+        })
+        .filter((x): x is NonNullable<typeof x> => x !== null);
+      if (sigBeats.length >= 2) {
+        arcBundleSigById.set(arc.arc_id, judge.arcBundleSignature(sigBeats));
+      }
+    }
+
     const items = page.map((u) => {
       const s = scores.get(u.id);
       const pImm = s?.p_imm ?? 0;
       const reviews = s?.reviews ?? 0;
       const nextIn = s?.next_in_ms ?? null;
-      const depth = pickDrillDepth(u, state);
+      const slot = activeSlotByUnit.get(u.id);
+      const depth = slot?.depth ?? pickDrillDepth(u, state);
       const restsOn = u.rests_on.map((id) => state.units[id]?.text ?? id);
       const stats = unitExposureStats(state, u.id, depth, now);
-      const modality = pickRepModality(u, state, depth);
+      const modality = slot?.modality ?? pickRepModality(u, state, depth);
+      const arcPrompt = slot?.arc_id
+        ? judge.peekArcBeat(
+            slot.arc_id,
+            u,
+            depth,
+            stats.depthExposures,
+            modality,
+            user.id,
+            arcBundleSigById.get(slot.arc_id),
+          )?.prompt
+        : null;
       return {
         unit_id: u.id,
         text: u.text,
         prompt:
+          arcPrompt ??
           judge.peekPrompt(u, depth, restsOn, stats.depthExposures, modality, [], user.id) ??
           judge.peekPrompt(u, depth, restsOn, stats.depthExposures, "direct", [], user.id),
         kind: u.kind,
@@ -2357,11 +2547,11 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
       };
     });
 
-    // Role-aware warming order (prevents production prompts from starving planned warm-up MCQs on concurrency=1 queue):
-    // 1. Planned standalone MCQs FIRST (so 1-tap warm-ups open immediately)
-    // 2. Planned preliminary gate pairs SECOND (exact paired production + non-spoiling gate)
-    // 3. Remaining production prompts THIRD
-    const candById = new Map(candidates.map((u) => [u.id, u]));
+    // Role-aware warming order on global concurrency=1 warm queue:
+    // 1. Opening standalone Snap MCQs FIRST (1-tap warm-ups open immediately)
+    // 2. Planned Two-Beat Arc bundles SECOND (shared setup + 2 connected beats warmed atomically)
+    // 3. Preliminary gate pairs THIRD (exact paired production + non-spoiling gate)
+    // 4. Remaining production prompts FOURTH (using each slot's frozen target modality)
     const standaloneWarmItems: {
       userId: string;
       unit: Unit;
@@ -2374,6 +2564,7 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
     const preliminaryWarmUnits: Unit[] = [];
     const prodWarmOrdered: Unit[] = [];
     const prodWarmSeen = new Set<string>();
+    const arcUnitSet = new Set(plannedArcs.flatMap((a) => a.unit_ids));
 
     for (const slot of activeWarmPlan) {
       const u = candById.get(slot.unit_id);
@@ -2393,6 +2584,8 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
       } else if (slot.planned_role === "preliminary") {
         preliminaryWarmUnits.push(u);
         prodWarmSeen.add(u.id);
+      } else if (arcUnitSet.has(u.id)) {
+        prodWarmSeen.add(u.id);
       } else if (!prodWarmSeen.has(u.id)) {
         prodWarmOrdered.push(u);
         prodWarmSeen.add(u.id);
@@ -2400,6 +2593,32 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
     }
     if (standaloneWarmItems.length > 0) {
       judge.warmMcqs(standaloneWarmItems);
+    }
+    for (const arc of plannedArcs) {
+      const beats = arc.beats
+        .map((b) => {
+          const u = candById.get(b.unit_id);
+          if (!u) return null;
+          const st = unitExposureStats(state, u.id, b.depth, now);
+          return {
+            unit: u,
+            restsOn: u.rests_on.map((id) => state.units[id]?.text ?? id),
+            depth: b.depth,
+            variant: st.depthExposures,
+            modality: b.modality,
+            priorPrompts: st.priorPrompts,
+          };
+        })
+        .filter((x): x is NonNullable<typeof x> => x !== null);
+      if (beats.length >= 2) {
+        judge.warmArcBundle({
+          userId: user.id,
+          arcId: arc.arc_id,
+          title: arc.title,
+          beats,
+          learnerMemory: queueLearnerMem,
+        });
+      }
     }
     for (const u of preliminaryWarmUnits) {
       judge.warmPreliminaryPair(buildWarmItem(u));
@@ -2415,7 +2634,7 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
       for (const u of candidates.slice(0, 6)) prodWarmOrdered.push(u);
     }
     if (prodWarmOrdered.length > 0) {
-      judge.warmPrompts(prodWarmOrdered.slice(0, 10).map(buildWarmItem));
+      judge.warmPrompts(prodWarmOrdered.slice(0, 10).map((u) => buildWarmItem(u)));
     }
     return c.json({
       scheduler,
@@ -2463,6 +2682,9 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
                   modality: "mcq" as const,
                   mcq: {
                     role: a.mcq.role ?? "standalone",
+                    ...(a.mcq.premise ? { premise: a.mcq.premise } : {}),
+                    ...(a.mcq.question ? { question: a.mcq.question } : {}),
+                    ...(a.mcq.choice_kind ? { choice_kind: a.mcq.choice_kind } : {}),
                     choices: a.mcq.choices.map((ch) => ({ id: ch.id, text: ch.text })),
                   },
                 }
@@ -3258,6 +3480,36 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
     }, "explore", { externalSignal: exploreRunAc?.signal, onCleanup: exploreCleanup });
   });
 
+  /**
+   * Pins the first arc issuance decision per `(userId, sittingId, arcId)` so:
+   * - If Beat 0 falls back (4.5s timeout or failed bundle), Beat 1 also serves standalone instead of entering an arc cold.
+   * - If Beat 0 succeeds, Beat 1 receives the exact paired beat from the same bundle (never swapping `sharedSetup` on cache miss).
+   */
+  const issuedArcBundles = new Map<
+    string,
+    {
+      beats: Map<string, Awaited<ReturnType<typeof judge.promptEntryFor>>>;
+      fallenBack: boolean;
+      createdAt: number;
+    }
+  >();
+  function rememberArcDecision(
+    key: string,
+    record: {
+      beats: Map<string, Awaited<ReturnType<typeof judge.promptEntryFor>>>;
+      fallenBack: boolean;
+      createdAt: number;
+    },
+  ): void {
+    issuedArcBundles.set(key, record);
+    if (issuedArcBundles.size > 200) {
+      const cutoff = Date.now() - 4 * 3_600_000;
+      for (const [k, v] of issuedArcBundles) {
+        if (v.createdAt < cutoff || issuedArcBundles.size > 200) issuedArcBundles.delete(k);
+      }
+    }
+  }
+
   interface DrillIssueParams {
     requestedId?: string | undefined;
     excludeId?: string | undefined;
@@ -3268,6 +3520,12 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
     isRetry: boolean;
     nextIdsParam: string;
     plannedRole?: "standalone" | "preliminary" | "none" | undefined;
+    plannedFormat?: RepModality | undefined;
+    arcId?: string | undefined;
+    arcTitle?: string | undefined;
+    arcUnitIds?: string[] | undefined;
+    arcFormats?: Record<string, RepModality> | undefined;
+    excludeSynthesisIds?: string[] | undefined;
     allowSynthesis?: boolean | undefined;
   }
 
@@ -3288,6 +3546,12 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
       isRetry,
       nextIdsParam,
       plannedRole,
+      plannedFormat,
+      arcId,
+      arcTitle,
+      arcUnitIds,
+      arcFormats,
+      excludeSynthesisIds,
       allowSynthesis,
     } = params;
     const { scheduler, scores } = scoreAll(state, store.scheduler, now, store.listUnitDueOverrides());
@@ -3318,10 +3582,17 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
     const dueIds = new Set(candidates.filter((u) => isScoreDue(scores.get(u.id))).map((u) => u.id));
     const depth = pickDrillDepth(picked, state);
     const restsOn = picked.rests_on.map((id) => state.units[id]?.text ?? id);
-    // Default to single-target drills so each rep measures one clear retrieval target.
-    const rawModality = pickRepModality(picked, state, depth);
-    // On cold tail retries, always test unaided retrieval instead of re-serving a faded skeleton.
-    const modality: RepModality = isRetry && rawModality === "faded_skeleton" ? "direct" : rawModality;
+    // Honor the sitting's frozen `plannedFormat` ONLY when still eligible and permitted by server policy;
+    // on cold tail retries always use unaided open production.
+    const defaultModality = pickRepModality(picked, state, depth);
+    const rawModality: RepModality =
+      plannedFormat && !isManual
+        ? validateClientPlannedFormat(picked, state, depth, plannedFormat, defaultModality)
+        : defaultModality;
+    const modality: RepModality =
+      isRetry && (rawModality === "faded_skeleton" || rawModality === "fill_steps" || rawModality === "spot_flaw")
+        ? "direct"
+        : rawModality;
     const stats = unitExposureStats(state, picked.id, depth, now);
 
     const respondWithActiveAttempt = (active: DrillAttemptRecord) => {
@@ -3383,6 +3654,9 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
             modality: "mcq" as RepModality,
             mcq: {
               role: active.mcq.role ?? "standalone",
+              ...(active.mcq.premise ? { premise: active.mcq.premise } : {}),
+              ...(active.mcq.question ? { question: active.mcq.question } : {}),
+              ...(active.mcq.choice_kind ? { choice_kind: active.mcq.choice_kind } : {}),
               choices: active.mcq.choices.map((ch) => ({ id: ch.id, text: ch.text })),
             },
             rests_on: restsOn,
@@ -3642,6 +3916,9 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
                   item_id: mcqEntry.mcq!.item_id,
                   version: mcqEntry.mcq!.version,
                   role: mcqRole,
+                  premise: mcqEntry.mcq!.premise ?? null,
+                  question: mcqEntry.mcq!.question ?? null,
+                  choice_kind: mcqEntry.mcq!.choice_kind ?? null,
                   choices: opaqueChoices,
                   correct_id: opaqueCorrectId,
                   explanation: mcqEntry.mcq!.explanation,
@@ -3708,6 +3985,9 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
                 modality: "mcq" as RepModality,
                 mcq: {
                   role: decision.role,
+                  ...(mcqEntry.mcq!.premise ? { premise: mcqEntry.mcq!.premise } : {}),
+                  ...(mcqEntry.mcq!.question ? { question: mcqEntry.mcq!.question } : {}),
+                  ...(mcqEntry.mcq!.choice_kind ? { choice_kind: mcqEntry.mcq!.choice_kind } : {}),
                   choices: opaqueChoices.map((ch) => ({ id: ch.id, text: ch.text })),
                 },
                 rests_on: restsOn,
@@ -3735,23 +4015,110 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
       : [];
 
     // Phase 4: Truthful server-frozen synthesis pairing — only when explicitly enabled, non-manual, non-retry,
-    // due, both primary and companion have prior unaided production passes and no active lapse / pending MCQ check.
+    // non-arc, due, both primary and companion have prior unaided production passes and no active lapse / pending MCQ check.
+    const arcExcludedIds = new Set<string>([picked.id, ...(arcUnitIds ?? []), ...(excludeSynthesisIds ?? [])]);
     let synthesisCompanion: Unit | null = null;
-    if (allowSynthesis && sittingId && !isManual && !isRetry && dueIds.has(picked.id) && !preloadedProdEntry) {
+    if (allowSynthesis && sittingId && !isManual && !isRetry && !arcId && dueIds.has(picked.id) && !preloadedProdEntry) {
       synthesisCompanion = selectSynthesisCompanion(picked, candidates, state, scores, {
         sittingIds: requestedNextIds,
-        excludeIds: new Set([picked.id]),
+        excludeIds: arcExcludedIds,
       });
     }
     const targetBundledUnits = synthesisCompanion ? [synthesisCompanion] : [];
     const targetBundledIds = targetBundledUnits.map((b) => b.id);
     const effectiveModality: RepModality = targetBundledUnits.length > 0 ? "synthesis" : modality;
 
+    // Phase 3: If this slot belongs to a planned 2-beat Mini-Arc, pin the exact bundle issued on Beat 0
+    // so Beat 1 always shares Beat 0's `shared_setup` (and never enters an arc cold if Beat 0 fell back).
+    let arcEntry: Awaited<ReturnType<typeof judge.promptEntryFor>> | null = null;
+    if (arcId && !isRetry && !isManual && !preloadedProdEntry && targetBundledIds.length === 0 && arcUnitIds && arcUnitIds.length >= 2) {
+      const arcSessionKey = `${user.id}:${sittingId ?? "*"}:${arcId}`;
+      const isBeat0 = arcUnitIds[0] === picked.id;
+      const isBeat1 = arcUnitIds[1] === picked.id;
+      const priorDecision = issuedArcBundles.get(arcSessionKey);
+
+      if (priorDecision?.fallenBack) {
+        // Beat 0 already fell back to standalone; keep Beat 1 standalone too.
+        arcEntry = null;
+      } else if (priorDecision?.beats.has(picked.id)) {
+        arcEntry = priorDecision.beats.get(picked.id) ?? null;
+      } else {
+        const arcBeats = arcUnitIds
+          .slice(0, 2)
+          .map((uid) => {
+            const bu = resolveUnit(state, uid);
+            if (!bu) return null;
+            const bd = pickDrillDepth(bu, state);
+            const bst = unitExposureStats(state, bu.id, bd, now);
+            const fallbackMod = bu.id === picked!.id ? effectiveModality : pickRepModality(bu, state, bd);
+            const reqMod = arcFormats?.[bu.id];
+            const bm = validateClientPlannedFormat(bu, state, bd, reqMod, fallbackMod);
+            return {
+              unit: bu,
+              restsOn: bu.rests_on.map((id) => state.units[id]?.text ?? id),
+              depth: bd,
+              variant: bst.depthExposures,
+              modality: bm,
+              priorPrompts: bst.priorPrompts,
+            };
+          })
+          .filter((x): x is NonNullable<typeof x> => x !== null);
+        if (arcBeats.length >= 2) {
+          const bundleSig = judge.arcBundleSignature(arcBeats);
+          const peekedBeats = new Map<string, Awaited<ReturnType<typeof judge.promptEntryFor>>>();
+          for (const b of arcBeats) {
+            const hit = judge.peekArcBeat(arcId, b.unit, b.depth, b.variant, b.modality, user.id, bundleSig);
+            if (hit) peekedBeats.set(b.unit.id, hit);
+          }
+          const beat0Hit = peekedBeats.get(arcBeats[0]!.unit.id);
+          const beat1Hit = peekedBeats.get(arcBeats[1]!.unit.id);
+          const hasMatchingCachedPair =
+            Boolean(beat0Hit && beat1Hit) &&
+            beat0Hit!.exercise?.public.arc?.sharedSetup === beat1Hit!.exercise?.public.arc?.sharedSetup;
+
+          if (hasMatchingCachedPair) {
+            rememberArcDecision(arcSessionKey, { beats: peekedBeats, fallenBack: false, createdAt: now });
+            arcEntry = peekedBeats.get(picked.id) ?? null;
+          } else if (isBeat0) {
+            const arcPromise = judge.generateArcBundle({
+              userId: user.id,
+              arcId,
+              title: arcTitle || picked.topic || "Connected practice",
+              beats: arcBeats,
+              learnerMemory: learnerMemoryOf(store),
+            });
+            let raceTimer: ReturnType<typeof setTimeout> | undefined;
+            const bounded = await Promise.race([
+              arcPromise,
+              new Promise<null>((resolve) => {
+                raceTimer = setTimeout(() => resolve(null), 4_500);
+                raceTimer.unref?.();
+              }),
+            ]).finally(() => {
+              if (raceTimer !== undefined) clearTimeout(raceTimer);
+            });
+            if (bounded && bounded.size >= 2 && bounded.has(picked.id)) {
+              rememberArcDecision(arcSessionKey, { beats: bounded, fallenBack: false, createdAt: now });
+              arcEntry = bounded.get(picked.id) ?? null;
+            } else {
+              rememberArcDecision(arcSessionKey, { beats: new Map(), fallenBack: true, createdAt: now });
+              arcEntry = null;
+            }
+          } else if (isBeat1) {
+            // Beat 1 reached without a pinned/cached Beat 0 bundle (e.g. server restarted after Beat 0
+            // or Beat 0 ran standalone): never generate a brand-new `shared_setup` Beat 0 never saw.
+            arcEntry = null;
+          }
+        }
+      }
+    }
+
     const cachedEntry =
       preloadedProdEntry ??
+      arcEntry ??
       judge.peekPromptEntry(picked, depth, restsOn, stats.depthExposures, effectiveModality, targetBundledIds, user.id);
     const cacheHit = cachedEntry !== null;
-    const promptEntry =
+    let promptEntry =
       cachedEntry ??
       (await judge.promptEntryFor(picked, restsOn, depth, {
         userId: user.id,
@@ -3765,6 +4132,22 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
           ? { bundledUnits: targetBundledUnits.map((b) => ({ id: b.id, text: b.text, kind: b.kind })) }
           : {}),
       }));
+    // If a strict structured format (`fill_steps` / `spot_flaw`) failed validation and returned an uncontracted fallback,
+    // NEVER serve headless structured request text as `direct` — issue a genuine `direct` exercise instead.
+    if ((effectiveModality === "fill_steps" || effectiveModality === "spot_flaw") && !promptEntry.exercise?.public.artifact) {
+      const directCached = judge.peekPromptEntry(picked, depth, restsOn, stats.depthExposures, "direct", [], user.id);
+      promptEntry =
+        directCached ??
+        (await judge.promptEntryFor(picked, restsOn, depth, {
+          userId: user.id,
+          variant: stats.depthExposures,
+          priorPrompts: stats.priorPrompts,
+          delayedTransfer: stats.passes >= 1 && stats.daysSinceLastExposure >= 5,
+          learnerMemory: learnerMemoryOf(store),
+          situationalContext: buildUnitPromptHistoryContext(state, store, picked, now),
+          modality: "direct",
+        }));
+    }
     const prompt = promptEntry.prompt;
     const trend = latencyTrend(state, picked);
     const nextRec: PerfRecord = {
@@ -4026,6 +4409,26 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
   app.get("/api/drill/next", (c) => {
     const pr = (c.req.query("planned_role") ?? "").trim();
     const plannedRole = pr === "standalone" || pr === "preliminary" || pr === "none" ? pr : undefined;
+    const plannedFormat = parseAllowedPlannedFormat(c.req.query("planned_format"));
+    const arcId = (c.req.query("arc_id") ?? "").trim() || undefined;
+    const arcTitle = (c.req.query("arc_title") ?? "").trim() || undefined;
+    const rawArcUnits = (c.req.query("arc_units") ?? "").trim();
+    const arcUnitIds = rawArcUnits
+      ? rawArcUnits
+          .split(",")
+          .map((s) => s.trim())
+          .filter(Boolean)
+          .slice(0, 3)
+      : undefined;
+    const arcFormats = parseArcFormatsParam(c.req.query("arc_formats"));
+    const rawExcludeSynth = (c.req.query("exclude_synthesis_ids") ?? "").trim();
+    const excludeSynthesisIds = rawExcludeSynth
+      ? rawExcludeSynth
+          .split(",")
+          .map((s) => s.trim())
+          .filter(Boolean)
+          .slice(0, 8)
+      : undefined;
     return issueDrillRep(c, {
       requestedId: c.req.query("unit_id"),
       excludeId: c.req.query("exclude"),
@@ -4036,6 +4439,12 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
       isRetry: c.req.query("retry") === "1",
       nextIdsParam: (c.req.query("next_ids") ?? "").trim(),
       plannedRole,
+      plannedFormat,
+      arcId,
+      arcTitle,
+      arcUnitIds,
+      arcFormats,
+      excludeSynthesisIds,
       allowSynthesis: c.req.query("allow_synthesis") === "1",
     });
   });
@@ -4051,6 +4460,12 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
       retry?: boolean;
       next_ids?: string[] | string;
       planned_role?: "standalone" | "preliminary" | "none";
+      planned_format?: string;
+      arc_id?: string;
+      arc_title?: string;
+      arc_unit_ids?: string[];
+      arc_formats?: Record<string, string>;
+      exclude_synthesis_ids?: string[];
       allow_synthesis?: boolean;
     } | null;
     const nextIdsStr = Array.isArray(body?.next_ids)
@@ -4060,6 +4475,21 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
         : (c.req.query("next_ids") ?? "").trim();
     const rawPr = body?.planned_role ?? (c.req.query("planned_role") ?? "").trim();
     const plannedRole = rawPr === "standalone" || rawPr === "preliminary" || rawPr === "none" ? rawPr : undefined;
+    const plannedFormat = parseAllowedPlannedFormat(body?.planned_format ?? c.req.query("planned_format"));
+    const arcId = (typeof body?.arc_id === "string" ? body.arc_id.trim() : (c.req.query("arc_id") ?? "").trim()) || undefined;
+    const arcTitle =
+      (typeof body?.arc_title === "string" ? body.arc_title.trim() : (c.req.query("arc_title") ?? "").trim()) || undefined;
+    const arcUnitIds = Array.isArray(body?.arc_unit_ids)
+      ? body.arc_unit_ids.filter((x): x is string => typeof x === "string" && x.trim().length > 0).slice(0, 3)
+      : undefined;
+    const arcFormats = parseArcFormatsParam(body?.arc_formats ?? c.req.query("arc_formats"));
+    const excludeSynthesisIds = Array.isArray(body?.exclude_synthesis_ids)
+      ? body.exclude_synthesis_ids.filter((x): x is string => typeof x === "string" && x.trim().length > 0).slice(0, 8)
+      : (c.req.query("exclude_synthesis_ids") ?? "")
+            .split(",")
+            .map((s) => s.trim())
+            .filter(Boolean)
+            .slice(0, 8) || undefined;
     return issueDrillRep(c, {
       requestedId: typeof body?.unit_id === "string" && body.unit_id.trim() ? body.unit_id.trim() : c.req.query("unit_id"),
       excludeId: typeof body?.exclude === "string" && body.exclude.trim() ? body.exclude.trim() : c.req.query("exclude"),
@@ -4076,6 +4506,12 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
       isRetry: body?.retry === true || c.req.query("retry") === "1",
       nextIdsParam: nextIdsStr,
       plannedRole,
+      plannedFormat,
+      arcId,
+      arcTitle,
+      arcUnitIds,
+      arcFormats,
+      excludeSynthesisIds: excludeSynthesisIds && excludeSynthesisIds.length > 0 ? excludeSynthesisIds : undefined,
       allowSynthesis: body?.allow_synthesis === true || c.req.query("allow_synthesis") === "1",
     });
   });
@@ -4106,6 +4542,9 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
       show_pivot?: boolean;
       clarify?: boolean;
       submitted_starter?: boolean;
+      hole_entries?: Record<string, string>;
+      hole_note?: string;
+      selected_step_id?: string;
       modality?: RepModality;
       bundled_unit_ids?: string[];
     } | null;
@@ -4458,7 +4897,8 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
       .map((id) => resolveUnit(state, id))
       .filter((x): x is Unit => Boolean(x && x.status === "active" && !x.observe_only && x.id !== u.id));
     const reqModality: RepModality =
-      body.modality && ["direct", "fix_bug", "faded_skeleton", "contrast", "synthesis"].includes(body.modality)
+      body.modality &&
+      ["direct", "fix_bug", "faded_skeleton", "fill_steps", "spot_flaw", "contrast", "synthesis"].includes(body.modality)
         ? body.modality
         : pickRepModality(u, state, depth, bundledUnits);
     const samePrompt = (a: string | null | undefined, b: string | null | undefined) =>
@@ -4515,9 +4955,25 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
     const firstContact = u.told && preStats.passes === 0;
     const showPivot = Boolean(body.show_pivot);
 
+    const rawHoleEntries =
+      body.hole_entries && typeof body.hole_entries === "object" && !Array.isArray(body.hole_entries)
+        ? Object.fromEntries(
+            Object.entries(body.hole_entries)
+              .filter(([k, v]) => typeof k === "string" && typeof v === "string")
+              .map(([k, v]) => [k.trim(), v.trim()]),
+          )
+        : undefined;
+    const rawHoleNote = typeof body.hole_note === "string" ? body.hole_note.trim() : "";
+    const learnerOnlyEvidenceText = rawHoleEntries
+      ? [...Object.values(rawHoleEntries).filter(Boolean), ...(rawHoleNote ? [rawHoleNote] : [])].join(" ").trim()
+      : undefined;
+    const selectedStepId = typeof body.selected_step_id === "string" && body.selected_step_id.trim() ? body.selected_step_id.trim() : undefined;
+    const flawSpec = checkExerciseV2?.modality === "spot_flaw" ? checkExerciseV2.flaw : undefined;
+    const flawSteps = checkExerciseV2?.public.artifact?.kind === "flawed_steps" ? checkExerciseV2.public.artifact.steps : undefined;
+
     const attempt = (body.attempt ?? "").trim();
     const sketch = typeof body.sketch_data_url === "string" && body.sketch_data_url.startsWith("data:image/") ? body.sketch_data_url : null;
-    if (!attempt && !sketch && !showPivot) return c.json({ error: "write an attempt or sketch first" }, 400);
+    if (!attempt && !sketch && !showPivot && !selectedStepId) return c.json({ error: "write an attempt or sketch first" }, 400);
 
     const attemptId = typeof body.attempt_id === "string" && body.attempt_id.trim() ? body.attempt_id.trim() : uuidv7();
     const existingAttempt = store.getAttempt(attemptId);
@@ -4681,49 +5137,153 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
     const activeHabitItems = habits.map((h) => ({ id: h.id, text: h.text }));
 
     return respondMaybeStream(c, async (onText, onPerf, signal, streamEvents) => {
-      const verdict = await judge.check(
-        {
-          sessionKey: `attempt:${user.id}:${attemptId}`,
-          expectedPriorTurns: storedPriorTurns.length,
-          agentContext: {
-            userId: user.id,
-            profile: "drill_coach",
-            mode: showPivot ? "REVEAL" : "CHECK",
-            resource: { kind: "attempt", id: attemptId },
-            expectedRevision: existingAttempt?.revision ?? 0,
+      // Deterministic Spot-the-Flaw boundary:
+      // - Strip leading `"Step N: "` prefix before measuring explanation length or verifying learner quotes.
+      // - Wrong line with trivial/empty explanation (<12 learner chars): record one honest miss + worked correction immediately (zero whack-a-mole).
+      // - Right line, OR wrong line with substantive >=12-char diagnosis: evaluate via judge with `evidenceText: rawLearnerReason`
+      //   so server-injected step context NEVER counts as learner text, verbatim evidence, or grade-length inflation.
+      // - On a wrong line, accept a pass ONLY via affirmative learner-grounded `equivalent_proof`, preserve `clarify_keep_open`
+      //   without spoiling, and otherwise close cleanly as one honest miss with `flawSpec.correction`.
+      const isSpotFlawTurn = Boolean(flawSpec && flawSteps && selectedStepId && !showPivot);
+      const pickedCorrectLine = Boolean(isSpotFlawTurn && selectedStepId === flawSpec!.stepId);
+      const selectedStepIdx = isSpotFlawTurn ? flawSteps!.findIndex((s) => s.id === selectedStepId) : -1;
+      const correctStepIdx = flawSpec && flawSteps ? flawSteps.findIndex((s) => s.id === flawSpec.stepId) : -1;
+      const rawLearnerReason = isSpotFlawTurn
+        ? attempt.replace(/^Step\s+\d+\s*:\s*/i, "").trim()
+        : attempt;
+      const wrongLineShortCircuit = Boolean(isSpotFlawTurn && !pickedCorrectLine && rawLearnerReason.length < 12);
+
+      let verdict: Awaited<ReturnType<typeof judge.check>>;
+      if (wrongLineShortCircuit && flawSpec) {
+        const pickedLabel = selectedStepIdx >= 0 ? `Step ${selectedStepIdx + 1}` : "That step";
+        const correctLabel = correctStepIdx >= 0 ? `Step ${correctStepIdx + 1}` : "the earlier step";
+        const msg = `${pickedLabel} is valid — the first invalid transition is **${correctLabel}**. ${flawSpec.correction}`;
+        onText?.(msg);
+        const closedMissDecision = decideAttemptTurn({
+          mode: "REVEAL",
+          exercise: checkExerciseV2,
+          prevState: checkAttemptState,
+          turnId: checkTurnId,
+          learnerText: rawLearnerReason,
+          latencyMs,
+          clientHints: Math.max(1, hintsUsed),
+        });
+        verdict = {
+          ok: true,
+          grade: "again",
+          message: msg,
+          tier: "system1",
+          decision: closedMissDecision,
+        };
+      } else {
+        const judgeAttemptText = isSpotFlawTurn && flawSpec
+          ? `[Learner selected step ${selectedStepId}${selectedStepIdx >= 0 ? ` (Step ${selectedStepIdx + 1})` : ""}; server target first-flaw step is ${flawSpec.stepId}${correctStepIdx >= 0 ? ` (Step ${correctStepIdx + 1})` : ""}.${pickedCorrectLine ? " Selection matches target step." : " Selection differs from target step—credit met ONLY via equivalent_proof if learner explicitly diagnoses the exact root flaw in the target step."}]\n${rawLearnerReason || "(no explanation provided)"}`
+          : attempt;
+        const effectiveEvidenceText = isSpotFlawTurn ? rawLearnerReason : learnerOnlyEvidenceText;
+        verdict = await judge.check(
+          {
+            sessionKey: `attempt:${user.id}:${attemptId}`,
+            expectedPriorTurns: storedPriorTurns.length,
+            agentContext: {
+              userId: user.id,
+              profile: "drill_coach",
+              mode: showPivot ? "REVEAL" : "CHECK",
+              resource: { kind: "attempt", id: attemptId },
+              expectedRevision: existingAttempt?.revision ?? 0,
+              exercise: checkExerciseV2,
+              attemptState: checkAttemptState,
+              turnId: checkTurnId,
+              latencyMs,
+              clientHints: showPivot ? Math.max(1, hintsUsed) : hintsUsed,
+            },
+            prompt,
+            expectedCrux,
+            firstContact,
+            showPivot,
+            unitId: u.id,
+            unitText: u.text,
+            unitKind: u.kind,
+            depth,
+            attempt: judgeAttemptText,
+            ...(effectiveEvidenceText !== undefined ? { evidenceText: effectiveEvidenceText } : {}),
+            sketchDataUrl: sketch,
+            history,
+            activeHabitItems,
             exercise: checkExerciseV2,
             attemptState: checkAttemptState,
             turnId: checkTurnId,
+            learnerMemory: learnerMemoryOf(store),
             latencyMs,
-            clientHints: showPivot ? Math.max(1, hintsUsed) : hintsUsed,
+            hintsUsed: showPivot ? Math.max(1, hintsUsed) : hintsUsed,
           },
-          prompt,
-          expectedCrux,
-          firstContact,
-          showPivot,
-          unitId: u.id,
-          unitText: u.text,
-          unitKind: u.kind,
-          depth,
-          attempt,
-          sketchDataUrl: sketch,
-          history,
-          activeHabitItems,
-          exercise: checkExerciseV2,
-          attemptState: checkAttemptState,
-          turnId: checkTurnId,
-          learnerMemory: learnerMemoryOf(store),
-          latencyMs,
-          hintsUsed: showPivot ? Math.max(1, hintsUsed) : hintsUsed,
-        },
-        onText,
-        onPerf,
-        signal,
-        streamEvents,
-      );
+          onText,
+          onPerf,
+          signal,
+          streamEvents,
+        );
+        // On a wrong-line pick (excluding clarifications, failed calls, and unscored turns):
+        // require affirmative learner-grounded `equivalent_proof` to pass; otherwise close cleanly as
+        // one honest miss with `flawSpec.correction` (prevents ordinary `met` on a wrong line from passing!).
+        const isClarifyTurn = verdict.decision?.directive.kind === "clarify_keep_open";
+        const earnedEquivalentProof = Boolean(
+          verdict.ok &&
+            verdict.decision?.hasEquivalentProof === true &&
+            verdict.decision.nextState.criteria.some(
+              (crit) =>
+                crit.origin === "observed" &&
+                crit.status === "met" &&
+                crit.evidence.some((e) => Boolean(("quote" in e ? e.quote : e.observation).trim())),
+            ),
+        );
+        if (
+          isSpotFlawTurn &&
+          flawSpec &&
+          !pickedCorrectLine &&
+          !verdict.failed &&
+          !verdict.unscored &&
+          !isClarifyTurn &&
+          !earnedEquivalentProof
+        ) {
+          const correctLabel = correctStepIdx >= 0 ? `Step ${correctStepIdx + 1}` : "the flawed step";
+          const suffix = `\n\n**${correctLabel}:** ${flawSpec.correction}`;
+          const corrMsg = verdict.message?.trim()
+            ? `${verdict.message.trim()}${suffix}`
+            : `The first invalid transition is **${correctLabel}**. ${flawSpec.correction}`;
+          if (verdict.message?.trim()) onText?.(suffix);
+          else onText?.(corrMsg);
+          const closedMissDecision = decideAttemptTurn({
+            mode: "REVEAL",
+            exercise: checkExerciseV2,
+            prevState: checkAttemptState,
+            turnId: checkTurnId,
+            learnerText: rawLearnerReason,
+            latencyMs,
+            clientHints: Math.max(1, hintsUsed),
+          });
+          verdict = {
+            ...verdict,
+            ok: true,
+            grade: "again",
+            message: corrMsg,
+            decision: closedMissDecision,
+          };
+        }
+      }
+      // Never leak the answer or correction if the check failed, returned unscored, clarified, or kept the attempt open.
+      const flawSettled = Boolean(verdict.ok && !verdict.failed && !verdict.unscored);
+      const isClarifyFlawTurn = verdict.decision?.directive.kind === "clarify_keep_open";
+      const flawResult =
+        flawSpec && !verdict.failed && !verdict.unscored && !isClarifyFlawTurn && (isSpotFlawTurn || (showPivot && flawSettled))
+          ? {
+              selected_step_id: selectedStepId ?? "",
+              correct_line: isSpotFlawTurn ? pickedCorrectLine : false,
+              ...(flawSettled ? { correct_step_id: flawSpec.stepId, correction: flawSpec.correction } : {}),
+            }
+          : undefined;
 
       if (signal?.aborted) {
-        return { ...verdict, attempt_id: attemptId, added_units: [], probe_id: null, latency_ms: latencyMs, prev_latency_ms: trend.prev_ms, next_in_ms: null, scheduler };
+        const { decision: _abortedDecision, ...publicAbortedVerdict } = verdict;
+        return { ...publicAbortedVerdict, attempt_id: attemptId, added_units: [], probe_id: null, latency_ms: latencyMs, prev_latency_ms: trend.prev_ms, next_in_ms: null, scheduler };
       }
 
       const addedUnits: { unit_id: string; text: string; kind: string; observe_only: boolean }[] = [];
@@ -4739,6 +5299,7 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
       const attemptedCompanionIds: string[] = [];
       let finalGradeCheck: Grade = verdict.grade;
       let storedAssistanceCheck = hintsUsed;
+      let checkEvidenceClass: EvidenceClass = "independent";
       let committedRevision = 0;
 
       const commitOutcome = store.runInTransaction(() => {
@@ -4771,6 +5332,7 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
             storedAssistanceCheck = resolved.effectiveHints;
           }
 
+          checkEvidenceClass = evidenceClassForExercise(checkExerciseV2, depth, storedAssistanceCheck);
           const ev = makeEvent(
             "unit.probed",
             {
@@ -4785,6 +5347,7 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
               latency_ms: latencyMs,
               scheduler,
               predicted_recall: preScore ? preScore.p_imm : null,
+              ...(checkEvidenceClass !== "independent" ? { evidence_class: checkEvidenceClass } : {}),
             },
             { id: uuidv7(now), device_id: DRILL_DEVICE, ts: now },
           );
@@ -4956,15 +5519,22 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
           }),
         );
         if (!verdict.unscored) {
-          const cleanUnassisted = (finalGradeCheck === "good" || finalGradeCheck === "easy") && (verdict.decision?.effectiveHints ?? 0) === 0;
+          const cleanUnassisted =
+            checkEvidenceClass === "independent" &&
+            (finalGradeCheck === "good" || finalGradeCheck === "easy") &&
+            (verdict.decision?.effectiveHints ?? 0) === 0;
           if (cleanUnassisted) store.recordCleanUnitPassForDiagnostics(u.id, now + 2);
           else if (finalGradeCheck === "again" || finalGradeCheck === "hard") store.resetDiagnosticStreakForUnit(u.id, now + 2);
         }
         scheduleIdleDream(user.id, store);
       }
 
+      // Explicitly strip server-internal `decision` (which carries private `directive.accepts`) from HTTP payloads,
+      // and gate `reference_steps` strictly on scored settlement (never on open, failed, or unscored turns).
+      const { decision: _internalCheckDecision, ...publicCheckVerdict } = verdict;
+      const scoredSettlementCheck = Boolean(verdict.ok && !verdict.failed && !verdict.unscored);
       const payload = {
-        ...verdict,
+        ...publicCheckVerdict,
         grade: finalGradeCheck,
         attempt_id: attemptId,
         revision: committedRevision,
@@ -4979,7 +5549,8 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
         scheduled_interval_ms: scheduledIntervalMs,
         ...(scheduleKind ? { schedule_kind: scheduleKind } : {}),
         ...(nextDepth ? { next_depth: nextDepth } : {}),
-        ...(verdict.ok && !verdict.failed && checkExerciseV2?.referenceSteps && checkExerciseV2.referenceSteps.length > 0
+        ...(flawResult ? { flaw_result: flawResult } : {}),
+        ...(scoredSettlementCheck && checkExerciseV2?.referenceSteps && checkExerciseV2.referenceSteps.length > 0
           ? { reference_steps: checkExerciseV2.referenceSteps }
           : {}),
         scheduler,
@@ -5019,6 +5590,9 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
       show_pivot?: boolean;
       clarify?: boolean;
       submitted_starter?: boolean;
+      hole_entries?: Record<string, string>;
+      hole_note?: string;
+      selected_step_id?: string;
       modality?: RepModality;
       bundled_unit_ids?: string[];
       sketch_data_url?: string | null;
@@ -5060,7 +5634,8 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
       .map((id) => resolveUnit(state, id))
       .filter((x): x is Unit => Boolean(x && x.status === "active" && !x.observe_only && x.id !== u.id));
     const reqModality: RepModality =
-      body.modality && ["direct", "fix_bug", "faded_skeleton", "contrast", "synthesis"].includes(body.modality)
+      body.modality &&
+      ["direct", "fix_bug", "faded_skeleton", "fill_steps", "spot_flaw", "contrast", "synthesis"].includes(body.modality)
         ? body.modality
         : pickRepModality(u, state, depth, bundledUnits);
     const sameFollowupPrompt = (a: string | null | undefined, b: string | null | undefined) =>
@@ -5407,6 +5982,23 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
     );
     const followupHabitItems = habits.map((h) => ({ id: h.id, text: h.text }));
 
+    const rawFollowupHoleEntries =
+      body.hole_entries && typeof body.hole_entries === "object" && !Array.isArray(body.hole_entries)
+        ? Object.fromEntries(
+            Object.entries(body.hole_entries)
+              .filter(([k, v]) => typeof k === "string" && typeof v === "string")
+              .map(([k, v]) => [k.trim(), v.trim()]),
+          )
+        : undefined;
+    const rawFollowupHoleNote = typeof body.hole_note === "string" ? body.hole_note.trim() : "";
+    const followupLearnerOnlyEvidenceText = rawFollowupHoleEntries
+      ? [...Object.values(rawFollowupHoleEntries).filter(Boolean), ...(rawFollowupHoleNote ? [rawFollowupHoleNote] : [])].join(" ").trim()
+      : undefined;
+    const followupSelectedStepId =
+      typeof body.selected_step_id === "string" && body.selected_step_id.trim()
+        ? body.selected_step_id.trim()
+        : undefined;
+
     return respondMaybeStream(c, async (onText, onPerf, signal, streamEvents) => {
       const verdict = await judge.continueRep(
         {
@@ -5441,6 +6033,7 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
           feedback: effectiveFirstFeedback,
           turns,
           reply: questionText,
+          ...(followupLearnerOnlyEvidenceText !== undefined ? { evidenceText: followupLearnerOnlyEvidenceText } : {}),
           revisedAttempt: Boolean(body.revised_attempt),
           sketchDataUrl: sketch,
           latencyMs,
@@ -5453,7 +6046,8 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
       );
 
       if (signal?.aborted) {
-        return { ...verdict, attempt_id: attemptId, added_units: [], probe_id: null, latency_ms: latencyMs, prev_latency_ms: trend.prev_ms, next_in_ms: null, scheduler };
+        const { decision: _abortedFollowupDecision, ...publicAbortedFollowup } = verdict;
+        return { ...publicAbortedFollowup, attempt_id: attemptId, added_units: [], probe_id: null, latency_ms: latencyMs, prev_latency_ms: trend.prev_ms, next_in_ms: null, scheduler };
       }
 
       const addedUnits: { unit_id: string; text: string; kind: string; observe_only: boolean }[] = [];
@@ -5469,6 +6063,7 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
       const attemptedFollowupCompanions: string[] = [];
       let finalGrade: Grade = verdict.grade;
       let storedAssistanceForUpsert = assistanceCount;
+      let followupEvidenceClass: EvidenceClass = "independent";
       let committedFollowupRevision = 0;
 
       const followupCommit = store.runInTransaction(() => {
@@ -5505,6 +6100,7 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
             storedAssistanceForUpsert = resolved.effectiveHints;
             storedHints = resolved.effectiveHints;
           }
+          followupEvidenceClass = evidenceClassForExercise(followupExerciseV2, depth, storedHints);
           const ev = makeEvent(
             "unit.probed",
             {
@@ -5519,6 +6115,7 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
               latency_ms: latencyMs,
               scheduler,
               predicted_recall: preScore ? preScore.p_imm : null,
+              ...(followupEvidenceClass !== "independent" ? { evidence_class: followupEvidenceClass } : {}),
             },
             { id: uuidv7(now), device_id: DRILL_DEVICE, ts: now },
           );
@@ -5691,15 +6288,36 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
           }),
         );
         if (!verdict.unscored) {
-          const cleanUnassisted = (finalGrade === "good" || finalGrade === "easy") && (verdict.decision?.effectiveHints ?? 0) === 0;
+          const cleanUnassisted =
+            followupEvidenceClass === "independent" &&
+            (finalGrade === "good" || finalGrade === "easy") &&
+            (verdict.decision?.effectiveHints ?? 0) === 0;
           if (cleanUnassisted) store.recordCleanUnitPassForDiagnostics(u.id, now + 2);
           else if (finalGrade === "again" || finalGrade === "hard") store.resetDiagnosticStreakForUnit(u.id, now + 2);
         }
         scheduleIdleDream(user.id, store);
       }
 
+      const followupFlawSpec = followupExerciseV2?.modality === "spot_flaw" ? followupExerciseV2.flaw : undefined;
+      const followupFlawSettled = Boolean(verdict.ok && !verdict.failed && !verdict.unscored);
+      const followupFlawResult =
+        followupFlawSpec && followupFlawSettled
+          ? {
+              selected_step_id: followupSelectedStepId ?? (showPivot ? "" : followupFlawSpec.stepId),
+              correct_line: Boolean(
+                !showPivot &&
+                  (followupSelectedStepId
+                    ? followupSelectedStepId === followupFlawSpec.stepId
+                    : finalGrade !== "again"),
+              ),
+              correct_step_id: followupFlawSpec.stepId,
+              correction: followupFlawSpec.correction,
+            }
+          : undefined;
+
+      const { decision: _internalFollowupDecision, ...publicFollowupVerdict } = verdict;
       const payload = {
-        ...verdict,
+        ...publicFollowupVerdict,
         grade: finalGrade,
         attempt_id: attemptId,
         revision: committedFollowupRevision,
@@ -5714,7 +6332,8 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
         scheduled_interval_ms: scheduledIntervalMs,
         ...(scheduleKind ? { schedule_kind: scheduleKind } : {}),
         ...(nextDepth ? { next_depth: nextDepth } : {}),
-        ...(verdict.ok && !verdict.failed && followupExerciseV2?.referenceSteps && followupExerciseV2.referenceSteps.length > 0
+        ...(followupFlawResult ? { flaw_result: followupFlawResult } : {}),
+        ...(followupFlawSettled && followupExerciseV2?.referenceSteps && followupExerciseV2.referenceSteps.length > 0
           ? { reference_steps: followupExerciseV2.referenceSteps }
           : {}),
         scheduler,
@@ -5752,12 +6371,18 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
         ? {
             role: attempt.mcq.role ?? "standalone",
             phase: attempt.mcq.phase ?? "gate",
+            ...(attempt.mcq.premise ? { premise: attempt.mcq.premise } : {}),
+            ...(attempt.mcq.question ? { question: attempt.mcq.question } : {}),
+            ...(attempt.mcq.choice_kind ? { choice_kind: attempt.mcq.choice_kind } : {}),
             choices: attempt.mcq.choices.map((ch) => ({ id: ch.id, text: ch.text })),
             assisted: Boolean(attempt.mcq.assisted),
           }
         : {
             role: attempt.mcq.role ?? "standalone",
             phase: attempt.mcq.phase ?? "settled",
+            ...(attempt.mcq.premise ? { premise: attempt.mcq.premise } : {}),
+            ...(attempt.mcq.question ? { question: attempt.mcq.question } : {}),
+            ...(attempt.mcq.choice_kind ? { choice_kind: attempt.mcq.choice_kind } : {}),
             choices: attempt.mcq.choices.map((ch) => ({ id: ch.id, text: ch.text })),
             assisted: Boolean(attempt.mcq.assisted),
             selected_choice_id: attempt.mcq.selected_choice_id ?? null,
@@ -5775,6 +6400,7 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
       ? {
           ...(attempt.exercise.id ? { id: attempt.exercise.id } : {}),
           prompt: attempt.exercise.prompt,
+          ...exercisePromptParts(attempt.exercise),
           starter: attempt.exercise.starter ?? null,
           modality: attempt.exercise.modality ?? null,
           ...(!isActive && attempt.exercise.expected_crux ? { expected_crux: attempt.exercise.expected_crux } : {}),
@@ -5838,10 +6464,21 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
 
     const now = Date.now();
     const unit = resolveUnit(store.state, attempt.unit_id);
-    const originCoach =
-      attempt.mcq && attempt.mcq.choices.length > 0
-        ? `${attempt.prompt}\n\n${attempt.mcq.choices.map((ch, idx) => `${idx + 1}. ${ch.text}`).join("\n")}`
-        : attempt.prompt;
+    const promotedExV2 = attempt.exercise?.v2;
+    const promotedParts: string[] = [];
+    if (promotedExV2?.public.arc?.sharedSetup) {
+      promotedParts.push(promotedExV2.public.arc.sharedSetup);
+    }
+    promotedParts.push(attempt.prompt);
+    if (attempt.mcq && attempt.mcq.choices.length > 0) {
+      promotedParts.push(attempt.mcq.choices.map((ch, idx) => `${idx + 1}. ${ch.text}`).join("\n"));
+    } else if (promotedExV2?.public.artifact?.kind === "flawed_steps") {
+      promotedParts.push(promotedExV2.public.artifact.steps.map((s, idx) => `${idx + 1}. ${s.text}`).join("\n"));
+    } else if (promotedExV2?.public.artifact?.kind === "fill_steps") {
+      const linesBlock = promotedExV2.public.artifact.lines.join("\n");
+      promotedParts.push(promotedExV2.public.artifact.style === "code" ? `\`\`\`\n${linesBlock}\n\`\`\`` : linesBlock);
+    }
+    const originCoach = promotedParts.filter(Boolean).join("\n\n");
 
     const promotedTurns: ExplorationRecord["turns"] = [{ user: "", coach: originCoach }];
     for (const t of attempt.turns) {
@@ -6060,6 +6697,9 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
       modality?: RepModality;
       bundled_unit_ids?: string[];
       submitted_starter?: boolean;
+      hole_entries?: Record<string, string>;
+      hole_note?: string;
+      selected_step_id?: string;
     } | null;
 
     if (!body?.intent || !["clarify", "check", "hint", "reveal", "post_rep"].includes(body.intent)) {
@@ -6090,6 +6730,9 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
           intent: body.intent,
           unit_id: unitId,
           text: body.text ?? "",
+          ...(body.selected_step_id ? { selected_step_id: body.selected_step_id } : {}),
+          ...(body.hole_entries ? { hole_entries: body.hole_entries } : {}),
+          ...(body.hole_note ? { hole_note: body.hole_note } : {}),
           choice_id: body.choice_id ?? null,
           idk: Boolean(body.idk),
           reveal: Boolean(body.reveal),
@@ -6251,6 +6894,9 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
           show_pivot: isReveal,
           revised_attempt: Boolean(body.revised_attempt),
           submitted_starter: Boolean(body.submitted_starter),
+          ...(body.hole_entries ? { hole_entries: body.hole_entries } : {}),
+          ...(body.hole_note ? { hole_note: body.hole_note } : {}),
+          ...(body.selected_step_id ? { selected_step_id: body.selected_step_id } : {}),
           sketch_data_url: body.sketch_data_url ?? null,
           latency_ms: body.latency_ms ?? null,
           hints_used: body.hints_used ?? 0,
@@ -6271,6 +6917,9 @@ export function createApp({ registry, stores, webRoot, rwkv, judge = new FastJud
           attempt: body.text ?? "",
           show_pivot: isReveal,
           submitted_starter: Boolean(body.submitted_starter),
+          ...(body.hole_entries ? { hole_entries: body.hole_entries } : {}),
+          ...(body.hole_note ? { hole_note: body.hole_note } : {}),
+          ...(body.selected_step_id ? { selected_step_id: body.selected_step_id } : {}),
           sketch_data_url: body.sketch_data_url ?? null,
           latency_ms: body.latency_ms ?? null,
           hints_used: body.hints_used ?? 0,

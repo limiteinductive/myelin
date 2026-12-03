@@ -123,6 +123,9 @@ export interface StoredMcqAttempt {
   item_id: string;
   version: number;
   role?: McqRole;
+  premise?: string | null;
+  question?: string | null;
+  choice_kind?: "expression" | "verdict" | "statement" | null;
   choices: StoredMcqChoice[];
   correct_id: string;
   explanation: string;

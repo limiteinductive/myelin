@@ -990,8 +990,11 @@ for await (const line of rl) {
     expect(entry).toBeNull();
     expect(bodies[0]).toContain("Prefer grad_x notation");
     expect(bodies[0]).not.toContain("Should not leak here");
-    expect(bodies[1]).toContain("Worked step shown on miss: Take mean over the last dimension D.");
-    expect(bodies[1]).toContain("Feedback explanation: LayerNorm reduces over the feature dimension.");
+    // Call 1 is strictly blind (never sees feedback explanation or worked step); Call 2 audits leaks.
+    expect(bodies[1]).not.toContain("Worked step shown on miss:");
+    expect(bodies[1]).not.toContain("Feedback explanation:");
+    expect(bodies[2]).toContain("Worked step shown on miss: Take mean over the last dimension D.");
+    expect(bodies[2]).toContain("Feedback explanation: LayerNorm reduces over the feature dimension.");
   });
 
   it("separates prose from trailing JSON affordances without leaking raw JSON during streaming or final parse", () => {
